@@ -75,17 +75,45 @@ jobs:
       - name: Build with the pilot profile
         if: github.event_name == 'pull_request'
         shell: bash
+        env:
+          NEARIC_HAS_PILOT: ${{ github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != '' }}
+          NEARIC_PILOT_HTTPS_HOST: ${{ vars.NEARIC_PILOT_HTTPS_HOST }}
+          NEARIC_PILOT_CA_PEM: ${{ vars.NEARIC_PILOT_CA_PEM }}
+          NEARIC_PILOT_ROUGHTIME_HOST: ${{ vars.NEARIC_PILOT_ROUGHTIME_HOST }}
+          NEARIC_PILOT_ROUGHTIME_PORT: ${{ vars.NEARIC_PILOT_ROUGHTIME_PORT }}
+          NEARIC_PILOT_ROUGHTIME_KEY: ${{ vars.NEARIC_PILOT_ROUGHTIME_KEY }}
+          NEARIC_PILOT_VERSION: ${{ vars.NEARIC_PILOT_VERSION }}
         run: |
           source /opt/esp/idf/export.sh
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Nearic CI fixture' \
-            -keyout "$RUNNER_TEMP/nearic-fixture-key.pem" -out "$RUNNER_TEMP/nearic-fixture-ca.pem" 2>/dev/null
-          python scripts/make-pilot-profile.py --output "$RUNNER_TEMP/nearic-fixture-profile.h" \
-            --https-host nearic.fixture.invalid --https-port 443 --https-ca "$RUNNER_TEMP/nearic-fixture-ca.pem" \
-            --https-timeout-ms 5000 --roughtime-host time.fixture.invalid --roughtime-port 2002 \
-            --roughtime-root-key-hex d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a \
+          nearic_ca_file="$RUNNER_TEMP/nearic-pilot-ca.pem"
+          nearic_header="$RUNNER_TEMP/nearic-pilot-profile.h"
+          nearic_version_args=()
+          if [[ "$NEARIC_HAS_PILOT" == 'true' ]]; then
+            https_host="$NEARIC_PILOT_HTTPS_HOST"
+            printf '%s\n' "${NEARIC_PILOT_CA_PEM:?Missing public pilot CA}" > "$nearic_ca_file"
+            roughtime_host="${NEARIC_PILOT_ROUGHTIME_HOST:?Missing pilot Roughtime host}"
+            roughtime_port="${NEARIC_PILOT_ROUGHTIME_PORT:?Missing pilot Roughtime port}"
+            roughtime_key="${NEARIC_PILOT_ROUGHTIME_KEY:?Missing public pilot Roughtime key}"
+            if [[ -n "$NEARIC_PILOT_VERSION" ]]; then
+              version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
+              [[ "$NEARIC_PILOT_VERSION" =~ $version_pattern && ${#NEARIC_PILOT_VERSION} -lt 32 ]]
+              nearic_version_args=(-D "PROJECT_VER=$NEARIC_PILOT_VERSION")
+            fi
+          else
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Nearic CI fixture' \
+              -keyout "$RUNNER_TEMP/nearic-fixture-key.pem" -out "$nearic_ca_file" 2>/dev/null
+            https_host=nearic.fixture.invalid
+            roughtime_host=time.fixture.invalid
+            roughtime_port=2002
+            roughtime_key=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+          fi
+          python scripts/make-pilot-profile.py --output "$nearic_header" \
+            --https-host "$https_host" --https-port 443 --https-ca "$nearic_ca_file" \
+            --https-timeout-ms 5000 --roughtime-host "$roughtime_host" --roughtime-port "$roughtime_port" \
+            --roughtime-root-key-hex "$roughtime_key" \
             --roughtime-max-radius-seconds 2 --roughtime-max-round-trip-ms 2000 \
-            --registration-url https://nearic.fixture.invalid/box
-          idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$RUNNER_TEMP/nearic-fixture-profile.h" build
+            --registration-url "https://$https_host/box"
+          idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$nearic_header" "${nearic_version_args[@]}" build
           test -s firmware/build/nearic.bin
 
       - name: Verify USB and OTA release packaging
@@ -100,6 +128,21 @@ jobs:
             --version "$image_version" --output "$RUNNER_TEMP/nearic-fixture-release"
           test -s "$RUNNER_TEMP/nearic-fixture-release/flash_args"
           test -s "$RUNNER_TEMP/nearic-fixture-release/ota.json"
+
+      - name: Archive inputs for offline pilot signing
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != ''
+        run: |
+          tar -C firmware/build -czf "$RUNNER_TEMP/nearic-box-unsigned.tar.gz" \
+            flasher_args.json bootloader/bootloader.bin partition_table/partition-table.bin \
+            ota_data_initial.bin nearic.bin
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != ''
+        with:
+          name: nearic-box-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/nearic-box-unsigned.tar.gz
+          if-no-files-found: error
+          retention-days: 7
 
   spec-kit:
     name: Spec Kit tests

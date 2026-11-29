@@ -63,6 +63,22 @@ idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$nearic_profile_dir/nearic-pilot.h" 
 после USB-подготовки и проверки времени. Для локальной сборки без сервиса
 оставьте `NEARIC_PILOT_PROFILE` пустым при конфигурации чистого каталога сборки.
 
+### Сборочный архив из CI
+
+Для PR из самого репозитория CI может собрать пилотный образ по открытым GitHub
+Actions variables. `NEARIC_PILOT_HTTPS_HOST` включает этот режим и задаёт
+DNS-имя HTTPS origin на порту 443. Передайте PEM доверенного CA в
+`NEARIC_PILOT_CA_PEM`. Источник времени задают `NEARIC_PILOT_ROUGHTIME_HOST`,
+`NEARIC_PILOT_ROUGHTIME_PORT` и `NEARIC_PILOT_ROUGHTIME_KEY` с открытым ключом
+в hex. Необязательный `NEARIC_PILOT_VERSION` задаёт версию приложения.
+
+Успешный прогон публикует `nearic-box-unsigned-<SHA сборки>` с архивом
+`nearic-box-unsigned.tar.gz`. Внутри пять файлов сборки с путями из
+`flasher_args.json`. Распакуйте их и передайте каталог в `--build-dir`
+[упаковщика комплекта](../../specs/001-device-connection/quickstart.md#комплект-usb-и-ota-из-одной-сборки).
+Оператор подписывает образ своим ключом вне CI. Первую USB-установку и OTA
+выполняют одним подписанным образом из готового комплекта.
+
 Если порт не обнаружен, проверьте разъём, поддержку передачи данных кабелем и разрешения операционной системы и браузера на доступ к устройству. При необходимости зажмите BOOT, кратко нажмите RESET и отпустите BOOT. Кнопка Connect устанавливает соединение; запись запускается отдельно. [Инструкция Espressif](https://github.com/espressif/esp-box/blob/master/docs/firmware_update.md).
 
 ## Заводские демонстрационные прошивки
