@@ -34,6 +34,7 @@ static lv_obj_t *qr_frame;
 static lv_obj_t *registration_qr;
 static lv_obj_t *registration_code;
 static lv_obj_t *registration_countdown;
+static lv_obj_t *registration_hint;
 static lv_obj_t *registration_address;
 static lv_obj_t *renew_button;
 static lv_obj_t *settings_button;
@@ -212,6 +213,7 @@ static void hide_registration(void)
     indicate(qr_frame, false);
     indicate(registration_code, false);
     indicate(registration_countdown, false);
+    indicate(registration_hint, false);
     indicate(registration_address, false);
     indicate(renew_button, false);
     indicate(firmware_label, true);
@@ -282,10 +284,13 @@ esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t ac
     lv_obj_align(registration_code, LV_ALIGN_TOP_LEFT, 166, 83);
     registration_countdown = create_label(screen, &nearic_setup_regular, COLOR_MUTED);
     lv_obj_align(registration_countdown, LV_ALIGN_TOP_LEFT, 166, 124);
+    registration_hint = create_label(screen, &nearic_setup_regular, COLOR_MUTED);
+    lv_label_set_text(registration_hint, "Верните телефон в интернет.");
+    lv_obj_align(registration_hint, LV_ALIGN_TOP_LEFT, 12, 196);
     registration_address = create_label(screen, &nearic_setup_regular, COLOR_TEXT);
     lv_obj_set_width(registration_address, 296);
     lv_label_set_long_mode(registration_address, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
-    lv_obj_align(registration_address, LV_ALIGN_TOP_LEFT, 12, 193);
+    lv_obj_align(registration_address, LV_ALIGN_TOP_LEFT, 12, 217);
 
     renew_button = lv_button_create(screen);
     lv_obj_set_size(renew_button, 142, 44);
@@ -431,6 +436,7 @@ esp_err_t nearic_display_registration(const nearic_registration_t *registration,
         }
         indicate(qr_frame, qr_url == url);
         indicate(firmware_label, false);
+        indicate(registration_hint, true);
         lv_label_set_text_static(registration_address, url + sizeof("https://") - 1);
         indicate(registration_address, true);
         lv_obj_set_width(status_label, 142);

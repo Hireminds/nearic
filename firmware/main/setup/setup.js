@@ -115,10 +115,12 @@ function renderPassword() {
 }
 
 function render() {
-  if (!reachable) {
-    showProgress('Вернитесь в сеть BOX', connecting
-      ? 'Проверьте подключение на BOX. Если сеть колонки ещё доступна, вернитесь в неё. Страница обновится.'
-      : 'Подключите телефон к временной сети BOX. Страница обновится автоматически.');
+  if (!reachable && (connecting || status?.state === 'closing' || status?.state === 'connected')) {
+    showProgress('Продолжите на BOX',
+      'Если на экране BOX появился QR-код, верните телефон в сеть с интернетом и отсканируйте его.');
+  } else if (!reachable) {
+    showProgress('Вернитесь в сеть BOX',
+      'Подключите телефон к временной сети BOX. Страница обновится автоматически.');
   } else if (connecting || status?.state === 'connecting') {
     showProgress('Подключаем BOX…', selected ? networkName(selected) : 'Проверьте следующий шаг на колонке.');
   } else if (!status || status.state === 'opening' || status.state === 'scanning') {
