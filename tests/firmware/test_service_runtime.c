@@ -4,6 +4,7 @@
 
 #include "device_access.h"
 #include "device_bootstrap.h"
+#include "esp_app_desc.h"
 #include "freertos/task.h"
 #include "service_runtime.h"
 #include "service_sync.h"
@@ -17,6 +18,14 @@ static unsigned access_calls;
 static unsigned sync_calls;
 static unsigned waits;
 static unsigned clear_calls;
+static unsigned first_uptime_ms;
+static unsigned second_uptime_ms;
+
+const esp_app_desc_t *esp_app_get_description(void)
+{
+    static const esp_app_desc_t description = { .version = "0.1.0-fixture" };
+    return &description;
+}
 
 int xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
                 unsigned priority, TaskHandle_t *task)
@@ -69,17 +78,28 @@ esp_err_t nearic_device_access_clear(void)
     return ESP_OK;
 }
 
+static void expect_result(const cJSON *result, const char *operation, const char *binding, unsigned uptime_ms)
+{
+    assert(cJSON_IsObject(result));
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "operationId")), operation) == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "bindingId")), binding) == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "firmwareVersion")), "0.1.0-fixture") == 0);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(result, "uptimeMs")) == uptime_ms);
+}
+
 esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_endpoint_t *endpoint,
                               const nearic_service_sync_input_t *input,
                               nearic_service_sync_output_t *output)
 {
     assert(clock_calls == 2 && access_calls == 1);
     assert(input->can_update == NULL && !ota->staged);
+    assert(input->capability_count == 2 && strcmp(input->capabilities[0], "status") == 0);
+    assert(strcmp(input->capabilities[1], "pairing_display") == 0);
     assert(strcmp(endpoint->access_token, "placeholder-grant") == 0);
     *output = (nearic_service_sync_output_t){ .http_status = 200 };
     switch (++sync_calls) {
     case 1:
-        assert(input->renew_registration_code == NULL);
+        assert(input->renew_registration_code == NULL && input->operation_result == NULL);
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"pending\","
             "\"registrationCode\":{\"value\":\"123456\",\"remainingSeconds\":3},"
             "\"registrationCodeRevision\":\"revision-fixture\"}");
@@ -90,10 +110,44 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         // Reconfigure the radio before this response is delivered.
         nearic_service_runtime_set_online(false);
         nearic_service_runtime_set_online(true);
-        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"stale\"}");
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"stale\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-stale\",\"bindingId\":\"stale\"}}");
         break;
     case 3:
-        assert(input->renew_registration_code == NULL);
+        assert(input->renew_registration_code == NULL && input->operation_result == NULL);
+        first_uptime_ms = now / 1000;
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"a\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"a\"}}");
+        break;
+    case 4:
+        expect_result(input->operation_result, "op-1", "a", first_uptime_ms);
+        output->http_status = 0;
+        return ESP_FAIL;
+    case 5:
+        expect_result(input->operation_result, "op-1", "a", first_uptime_ms);
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"acknowledgedOperationId\":\"op-other\"}");
+        break;
+    case 6:
+        expect_result(input->operation_result, "op-1", "a", first_uptime_ms);
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"acknowledgedOperationId\":\"op-1\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"b\"}}");
+        break;
+    case 7:
+        assert(input->operation_result == NULL);
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"a\"}}");
+        break;
+    case 8:
+        assert(input->operation_result == NULL);
+        second_uptime_ms = now / 1000;
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"b\"}}");
+        break;
+    case 9:
+        assert(second_uptime_ms > first_uptime_ms);
+        expect_result(input->operation_result, "op-2", "b", second_uptime_ms);
         output->http_status = 403;
         return ESP_FAIL;
     default:
@@ -125,14 +179,27 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
         assert(sync_calls == 2 && registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
     case 4:
-        assert(sync_calls == 3 && registration.phase == NEARIC_REGISTRATION_WAITING);
+        assert(sync_calls == 3 && registration.phase == NEARIC_REGISTRATION_BOUND);
         break;
     case 5:
-        assert(sync_calls == 3 && clear_calls == 1 && delay == portMAX_DELAY);
+        assert(sync_calls == 4 && registration.phase == NEARIC_REGISTRATION_WAITING);
+        break;
+    case 6:
+    case 7:
+    case 8:
+    case 9:
+        assert(sync_calls == waits - 1 && registration.phase == NEARIC_REGISTRATION_BOUND);
+        break;
+    case 10:
+        assert(sync_calls == 9 && registration.phase == NEARIC_REGISTRATION_WAITING);
+        break;
+    case 11:
+        assert(sync_calls == 9 && clear_calls == 1 && delay == portMAX_DELAY);
         longjmp(finished, 1);
     default:
         assert(false);
     }
+    now += INT64_C(2000000);
     return 0;
 }
 

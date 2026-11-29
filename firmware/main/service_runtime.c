@@ -4,10 +4,12 @@
 
 #include "device_access.h"
 #include "device_bootstrap.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "service_status.h"
 #include "service_sync.h"
 
 #ifdef NEARIC_HAS_PILOT_PROFILE
@@ -84,10 +86,12 @@ static void publish_registration(uint32_t generation, const nearic_registration_
 
 static void poll_service(void *context)
 {
+    static const char *const capabilities[] = {"status", "pairing_display"};
     const nearic_pilot_profile_t *profile = context;
     nearic_update_endpoint_t endpoint = profile->origin;
     nearic_device_grant_t grant = {0};
     nearic_service_ota_t ota = {0};
+    nearic_service_status_t status = {0};
     bool time_verified = false;
     bool grant_rejected = false;
     unsigned delay_ms = SERVICE_POLL_MS;
@@ -120,17 +124,28 @@ static void poll_service(void *context)
         nearic_registration_t registration = {0};
         latest_link = read_link();
         if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
+            cJSON *result = nearic_service_status_result(&status, esp_app_get_description()->version);
             nearic_service_sync_input_t input = {
+                .capabilities = capabilities,
+                .capability_count = sizeof(capabilities) / sizeof(capabilities[0]),
+                .operation_result = result,
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
             };
-            nearic_service_sync_output_t output;
-            error = nearic_service_sync(&ota, &endpoint, &input, &output);
+            nearic_service_sync_output_t output = {0};
+            error = status.pending && result == NULL ? ESP_ERR_NO_MEM
+                : nearic_service_sync(&ota, &endpoint, &input, &output);
+            cJSON_Delete(result);
             if (error == ESP_OK && !nearic_registration_parse(output.snapshot, &registration)) {
                 error = ESP_ERR_INVALID_RESPONSE;
+            }
+            latest_link = read_link();
+            if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
+                nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
             }
             cJSON_Delete(output.snapshot);
             if (output.http_status == 401 || output.http_status == 403) {
                 explicit_bzero(&grant, sizeof(grant));
+                status = (nearic_service_status_t){0};
                 endpoint.access_token = NULL;
                 grant_rejected = true;
                 const esp_err_t clear_error = nearic_device_access_clear();

@@ -7,22 +7,11 @@
 
 static bool read_ascii_token(const cJSON *item, char *out, size_t capacity)
 {
-    const char *text = cJSON_GetStringValue(item);
+    const char *text = nearic_json_ascii_token(item, capacity - 1);
     if (text == NULL) {
         return false;
     }
-    size_t length = 0;
-    while (length < capacity && text[length] != '\0') {
-        unsigned char character = (unsigned char)text[length];
-        if (character < 0x21 || character > 0x7e) {
-            return false;
-        }
-        ++length;
-    }
-    if (length == 0 || length == capacity) {
-        return false;
-    }
-    memcpy(out, text, length + 1);
+    strcpy(out, text);
     return true;
 }
 

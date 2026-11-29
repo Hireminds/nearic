@@ -35,7 +35,8 @@ jobs:
             -lm -o "$RUNNER_TEMP/nearic-registration-test"
           "$RUNNER_TEMP/nearic-registration-test"
           cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_runtime.c \
-            firmware/main/service_runtime.c "${sources[@]}" -lm -o "$RUNNER_TEMP/nearic-service-runtime-test"
+            firmware/main/service_runtime.c firmware/main/service_status.c \
+            "${sources[@]}" -lm -o "$RUNNER_TEMP/nearic-service-runtime-test"
           "$RUNNER_TEMP/nearic-service-runtime-test"
           mbedtls_dir=/opt/esp/idf/components/mbedtls/mbedtls
           make -C "$mbedtls_dir" -j2 lib
