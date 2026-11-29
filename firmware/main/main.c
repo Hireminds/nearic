@@ -14,6 +14,7 @@
 #include "nvs_flash.h"
 #include "service_runtime.h"
 #include "update.h"
+#include "usb_preparation.h"
 
 static const char *TAG = "nearic";
 static atomic_bool wifi_setup_requested;
@@ -33,7 +34,7 @@ static void restart_unconfirmed_image(void *arg)
     esp_restart();
 }
 
-static esp_err_t check_startup(bool *configured)
+static esp_err_t check_startup(bool pending_update, bool *configured)
 {
     esp_err_t error = nearic_display_init(esp_app_get_description()->version, wifi_setup_action,
                                           nearic_service_runtime_renew_code);
@@ -41,6 +42,9 @@ static esp_err_t check_startup(bool *configured)
         error = nvs_flash_init();
     }
     if (error == ESP_OK) {
+        if (!pending_update) {
+            nearic_usb_prepare_if_requested();
+        }
         error = nearic_network_init(configured);
     }
     return error;
@@ -68,7 +72,7 @@ void app_main(void)
 
     bool configured = false;
     if (error == ESP_OK) {
-        error = check_startup(&configured);
+        error = check_startup(pending, &configured);
     }
     if (error == ESP_OK && pending) {
         error = configured ? esp_ota_mark_app_valid_cancel_rollback() : ESP_ERR_INVALID_STATE;

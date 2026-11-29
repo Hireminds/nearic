@@ -20,6 +20,12 @@ typedef struct {
 esp_err_t nearic_device_prepare_identity(const uint8_t id[NEARIC_DEVICE_ID_SIZE],
                                           nearic_device_public_identity_t *identity);
 
+// The trusted USB mode is the sole caller on the BOX. Replaying the same
+// request exports the same committed key. Pass "-" for an initial identity.
+esp_err_t nearic_device_prepare_usb_identity(const char *device_id, const char *operation_id,
+                                              const char *previous_key_sha256,
+                                              nearic_device_public_identity_t *identity);
+
 // Use with trusted UTC, an active Wi-Fi radio and one service owner. A saved
 // grant belongs to the prepared identity. Save a newly issued grant before use.
 esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *endpoint,

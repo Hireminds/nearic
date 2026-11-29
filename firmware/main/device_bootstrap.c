@@ -12,10 +12,10 @@
 #include "nvs.h"
 
 enum {
-    IDENTITY_FORMAT = 2,
-    GRANT_FORMAT = 2,
-    IDENTITY_KEY_OFFSET = 1 + NEARIC_DEVICE_ID_SIZE,
-    IDENTITY_RECORD_SIZE = IDENTITY_KEY_OFFSET + 256,
+    IDENTITY_FORMAT = 3,
+    GRANT_FORMAT = 3,
+    PREVIOUS_IDENTITY_FORMAT = 2,
+    KEY_HASH_SIZE = 32,
     CHALLENGE_ID_SIZE = 16,
     CHALLENGE_SIZE = 32,
 };
@@ -23,8 +23,26 @@ static const char transcript_domain[] = "nearic-box-bootstrap-v2";
 
 typedef struct {
     uint8_t version;
+    uint8_t key_hash[KEY_HASH_SIZE];
     nearic_device_grant_t grant;
 } grant_record_t;
+
+typedef struct {
+    uint8_t device_id[NEARIC_DEVICE_ID_SIZE];
+    uint8_t operation_id[16];
+    uint8_t use_previous_key;
+    uint8_t previous_key_hash[KEY_HASH_SIZE];
+} preparation_t;
+
+typedef struct {
+    uint8_t version;
+    preparation_t preparation;
+    uint8_t key_hash[KEY_HASH_SIZE];
+    uint8_t private_der[256];
+} identity_record_t;
+
+enum { PRIVATE_KEY_OFFSET = offsetof(identity_record_t, private_der) };
+_Static_assert(PRIVATE_KEY_OFFSET == 98, "NVS identity layout changed");
 
 static int random_bytes(void *context, unsigned char *output, size_t size)
 {
@@ -97,63 +115,142 @@ static bool valid_grant(const nearic_device_grant_t *grant)
     return valid;
 }
 
-static esp_err_t load_grant(const char *device_id, nearic_device_grant_t *grant)
+static esp_err_t load_grant(const char *device_id, const uint8_t key_hash[KEY_HASH_SIZE],
+                            nearic_device_grant_t *grant)
 {
     grant_record_t record;
     size_t size;
     esp_err_t error = nearic_device_access_read(&record, sizeof(record), &size);
     if (error == ESP_OK) {
         if (size == sizeof(record) && record.version == GRANT_FORMAT && valid_grant(&record.grant) &&
-            strcmp(record.grant.device_id, device_id) == 0) {
+            strcmp(record.grant.device_id, device_id) == 0 &&
+            memcmp(record.key_hash, key_hash, sizeof(record.key_hash)) == 0) {
             *grant = record.grant;
         } else {
-            error = ESP_ERR_INVALID_STATE;
+            // Unbound grants from earlier images or a previous key are never reused.
+            error = nearic_device_access_clear();
+            if (error == ESP_OK) {
+                error = ESP_ERR_NVS_NOT_FOUND;
+            }
         }
     }
     explicit_bzero(&record, sizeof(record));
     return error;
 }
 
-static esp_err_t load_identity(mbedtls_pk_context *key, uint8_t id[NEARIC_DEVICE_ID_SIZE])
+static bool public_key_hash(const mbedtls_pk_context *key, uint8_t hash[KEY_HASH_SIZE])
 {
-    uint8_t blob[IDENTITY_RECORD_SIZE];
-    size_t size;
-    esp_err_t error = nearic_device_identity_read(blob, sizeof(blob), &size);
-    if (error == ESP_OK) {
-        if (size <= IDENTITY_KEY_OFFSET || blob[0] != IDENTITY_FORMAT ||
-            mbedtls_pk_parse_key(key, blob + IDENTITY_KEY_OFFSET, size - IDENTITY_KEY_OFFSET,
-                                  NULL, 0, random_bytes, NULL) != 0 ||
-            mbedtls_pk_get_type(key) != MBEDTLS_PK_ECKEY ||
-            mbedtls_ecp_keypair_get_group_id(mbedtls_pk_ec(*key)) != MBEDTLS_ECP_DP_SECP256R1) {
-            error = ESP_ERR_INVALID_STATE;
-        } else {
-            memcpy(id, blob + 1, NEARIC_DEVICE_ID_SIZE);
-        }
-    }
-    explicit_bzero(blob, sizeof(blob));
-    return error;
+    uint8_t der[128];
+    const int length = mbedtls_pk_write_pubkey_der(key, der, sizeof(der));
+    return length > 0 && mbedtls_sha256(der + sizeof(der) - length, (size_t)length, hash, 0) == 0;
 }
 
-static esp_err_t create_identity(mbedtls_pk_context *key, const uint8_t id[NEARIC_DEVICE_ID_SIZE])
+static bool parse_private_key(mbedtls_pk_context *key, const uint8_t *der, size_t size)
+{
+    return mbedtls_pk_parse_key(key, der, size, NULL, 0, random_bytes, NULL) == 0 &&
+           mbedtls_pk_get_type(key) == MBEDTLS_PK_ECKEY &&
+           mbedtls_ecp_keypair_get_group_id(mbedtls_pk_ec(*key)) == MBEDTLS_ECP_DP_SECP256R1;
+}
+
+static esp_err_t load_identity(identity_record_t *record, mbedtls_pk_context *key, bool *key_ready)
+{
+    size_t size = 0;
+    esp_err_t error = nearic_device_identity_read(record, sizeof(*record), &size);
+    *key_ready = false;
+    if (error != ESP_OK) {
+        return error;
+    }
+    if (record->version == PREVIOUS_IDENTITY_FORMAT) {
+        // The initial v2 bootstrap draft stored only a device ID and DER key.
+        enum { LEGACY_PREFIX = 1 + NEARIC_DEVICE_ID_SIZE };
+        if (size <= LEGACY_PREFIX || size - LEGACY_PREFIX > sizeof(record->private_der)) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        const size_t der_size = size - LEGACY_PREFIX;
+        memmove(record->private_der, (const uint8_t *)record + LEGACY_PREFIX, der_size);
+        memset((uint8_t *)record + LEGACY_PREFIX, 0, PRIVATE_KEY_OFFSET - LEGACY_PREFIX);
+        *key_ready = parse_private_key(key, record->private_der, der_size) &&
+                     public_key_hash(key, record->key_hash);
+        return *key_ready ? ESP_OK : ESP_ERR_INVALID_STATE;
+    }
+    if (record->version != IDENTITY_FORMAT || size < PRIVATE_KEY_OFFSET ||
+        record->preparation.use_previous_key > 1) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t actual_hash[KEY_HASH_SIZE];
+    *key_ready = size > PRIVATE_KEY_OFFSET &&
+                 parse_private_key(key, record->private_der, size - PRIVATE_KEY_OFFSET) &&
+                 public_key_hash(key, actual_hash) &&
+                 memcmp(actual_hash, record->key_hash, sizeof(actual_hash)) == 0;
+    return ESP_OK;
+}
+
+static esp_err_t create_identity(mbedtls_pk_context *key, const preparation_t *preparation)
 {
     if (mbedtls_pk_setup(key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) != 0 ||
         mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(*key), random_bytes, NULL) != 0) {
         return ESP_FAIL;
     }
-    uint8_t blob[IDENTITY_RECORD_SIZE];
-    const int length = mbedtls_pk_write_key_der(key, blob + IDENTITY_KEY_OFFSET,
-                                                 sizeof(blob) - IDENTITY_KEY_OFFSET);
+    identity_record_t record = {.version = IDENTITY_FORMAT, .preparation = *preparation};
+    const int length = mbedtls_pk_write_key_der(key, record.private_der, sizeof(record.private_der));
     esp_err_t error = ESP_FAIL;
-    if (length > 0) {
-        memmove(blob + IDENTITY_KEY_OFFSET, blob + sizeof(blob) - length, (size_t)length);
-        blob[0] = IDENTITY_FORMAT;
-        memcpy(blob + 1, id, NEARIC_DEVICE_ID_SIZE);
+    if (length > 0 && public_key_hash(key, record.key_hash)) {
+        memmove(record.private_der, record.private_der + sizeof(record.private_der) - length, (size_t)length);
+        // Complete the grant removal before committing a new key. The key
+        // fingerprint also prevents any recovered old grant from being used.
         error = nearic_device_access_clear();
         if (error == ESP_OK) {
-            error = nearic_device_identity_save(blob, IDENTITY_KEY_OFFSET + (size_t)length);
+            error = nearic_device_identity_save(&record, PRIVATE_KEY_OFFSET + (size_t)length);
         }
     }
-    explicit_bzero(blob, sizeof(blob));
+    explicit_bzero(&record, sizeof(record));
+    return error;
+}
+
+static esp_err_t prepare_identity(const preparation_t *preparation, nearic_device_public_identity_t *identity)
+{
+    memset(identity, 0, sizeof(*identity));
+    mbedtls_pk_context key;
+    mbedtls_pk_init(&key);
+    identity_record_t record;
+    bool key_ready;
+    esp_err_t error = load_identity(&record, &key, &key_ready);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        error = create_identity(&key, preparation);
+    } else if (error == ESP_OK) {
+        const preparation_t *saved = &record.preparation;
+        if (memcmp(saved->device_id, preparation->device_id, sizeof(saved->device_id)) != 0) {
+            error = ESP_ERR_INVALID_STATE;
+        } else if (memcmp(saved->operation_id, preparation->operation_id, sizeof(saved->operation_id)) == 0) {
+            if (!key_ready || saved->use_previous_key != preparation->use_previous_key ||
+                memcmp(saved->previous_key_hash, preparation->previous_key_hash,
+                       sizeof(saved->previous_key_hash)) != 0) {
+                error = ESP_ERR_INVALID_STATE;
+            }
+        } else if (preparation->use_previous_key == 1 &&
+                   memcmp(record.key_hash, preparation->previous_key_hash, sizeof(record.key_hash)) == 0) {
+            mbedtls_pk_free(&key);
+            mbedtls_pk_init(&key);
+            error = create_identity(&key, preparation);
+        } else {
+            error = ESP_ERR_INVALID_STATE;
+        }
+    }
+    explicit_bzero(&record, sizeof(record));
+
+    if (error == ESP_OK) {
+        uint8_t der[128];
+        const int length = mbedtls_pk_write_pubkey_der(&key, der, sizeof(der));
+        if (length <= 0 ||
+            !encode_url(der + sizeof(der) - length, (size_t)length,
+                        identity->public_key, sizeof(identity->public_key)) ||
+            !encode_url(preparation->device_id, sizeof(preparation->device_id),
+                        identity->device_id, sizeof(identity->device_id))) {
+            memset(identity, 0, sizeof(*identity));
+            error = ESP_FAIL;
+        }
+    }
+    mbedtls_pk_free(&key);
     return error;
 }
 
@@ -163,30 +260,27 @@ esp_err_t nearic_device_prepare_identity(const uint8_t id[NEARIC_DEVICE_ID_SIZE]
     if (id == NULL || identity == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    memset(identity, 0, sizeof(*identity));
-    mbedtls_pk_context key;
-    mbedtls_pk_init(&key);
-    uint8_t saved_id[NEARIC_DEVICE_ID_SIZE];
-    esp_err_t error = load_identity(&key, saved_id);
-    if (error == ESP_ERR_NVS_NOT_FOUND) {
-        error = create_identity(&key, id);
-    } else if (error == ESP_OK && memcmp(saved_id, id, sizeof(saved_id)) != 0) {
-        error = ESP_ERR_INVALID_STATE;
-    }
+    preparation_t preparation = {0};
+    memcpy(preparation.device_id, id, sizeof(preparation.device_id));
+    return prepare_identity(&preparation, identity);
+}
 
-    if (error == ESP_OK) {
-        uint8_t der[128];
-        const int length = mbedtls_pk_write_pubkey_der(&key, der, sizeof(der));
-        if (length <= 0 ||
-            !encode_url(der + sizeof(der) - length, (size_t)length,
-                        identity->public_key, sizeof(identity->public_key)) ||
-            !encode_url(id, NEARIC_DEVICE_ID_SIZE, identity->device_id, sizeof(identity->device_id))) {
-            memset(identity, 0, sizeof(*identity));
-            error = ESP_FAIL;
-        }
+esp_err_t nearic_device_prepare_usb_identity(const char *device_id, const char *operation_id,
+                                              const char *previous_key_sha256,
+                                              nearic_device_public_identity_t *identity)
+{
+    if (identity == NULL || previous_key_sha256 == NULL) {
+        return ESP_ERR_INVALID_ARG;
     }
-    mbedtls_pk_free(&key);
-    return error;
+    preparation_t preparation = {0};
+    preparation.use_previous_key = strcmp(previous_key_sha256, "-") != 0;
+    if (!decode_url(device_id, preparation.device_id, sizeof(preparation.device_id)) ||
+        !decode_url(operation_id, preparation.operation_id, sizeof(preparation.operation_id)) ||
+        (preparation.use_previous_key &&
+         !decode_url(previous_key_sha256, preparation.previous_key_hash, sizeof(preparation.previous_key_hash)))) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return prepare_identity(&preparation, identity);
 }
 
 static bool make_proof(mbedtls_pk_context *key, const cJSON *challenge, const char *id,
@@ -218,9 +312,11 @@ static bool make_proof(mbedtls_pk_context *key, const cJSON *challenge, const ch
     return ok;
 }
 
-static esp_err_t save_grant(cJSON *reply, const char *device_id, nearic_device_grant_t *grant)
+static esp_err_t save_grant(cJSON *reply, const char *device_id, const uint8_t key_hash[KEY_HASH_SIZE],
+                            nearic_device_grant_t *grant)
 {
     grant_record_t record = {.version = GRANT_FORMAT};
+    memcpy(record.key_hash, key_hash, sizeof(record.key_hash));
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply, "deviceId"));
     char *token = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply, "accessToken"));
     esp_err_t error = ESP_ERR_INVALID_RESPONSE;
@@ -243,7 +339,8 @@ static esp_err_t save_grant(cJSON *reply, const char *device_id, nearic_device_g
 }
 
 static esp_err_t request_grant(const nearic_update_endpoint_t *origin, mbedtls_pk_context *key,
-                               const char *device_id, nearic_device_grant_t *grant, int *http_status)
+                               const char *device_id, const uint8_t key_hash[KEY_HASH_SIZE],
+                               nearic_device_grant_t *grant, int *http_status)
 {
     uint8_t der[128];
     int length = mbedtls_pk_write_pubkey_der(key, der, sizeof(der));
@@ -268,7 +365,7 @@ static esp_err_t request_grant(const nearic_update_endpoint_t *origin, mbedtls_p
             cJSON_Delete(reply);
             error = nearic_https_post_json(origin, "/device/v1/bootstrap", payload, http_status, &reply);
             if (error == ESP_OK) {
-                error = save_grant(reply, device_id, grant);
+                error = save_grant(reply, device_id, key_hash, grant);
             }
         }
     }
@@ -288,17 +385,26 @@ esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *endpoint,
     *http_status = 0;
     mbedtls_pk_context key;
     mbedtls_pk_init(&key);
-    uint8_t id[NEARIC_DEVICE_ID_SIZE];
+    identity_record_t record;
+    bool key_ready;
     char device_id[sizeof(grant->device_id)];
-    esp_err_t error = load_identity(&key, id);
+    esp_err_t error = load_identity(&record, &key, &key_ready);
     if (error == ESP_OK) {
-        error = encode_url(id, sizeof(id), device_id, sizeof(device_id))
-            ? load_grant(device_id, grant) : ESP_FAIL;
-        if (error == ESP_ERR_NVS_NOT_FOUND) {
-            error = nearic_https_valid_origin(endpoint) && endpoint->access_token == NULL
-                ? request_grant(endpoint, &key, device_id, grant, http_status) : ESP_ERR_INVALID_ARG;
+        if (!key_ready) {
+            error = ESP_ERR_INVALID_STATE;
+        } else if (encode_url(record.preparation.device_id, sizeof(record.preparation.device_id),
+                              device_id, sizeof(device_id))) {
+            error = load_grant(device_id, record.key_hash, grant);
+            if (error == ESP_ERR_NVS_NOT_FOUND) {
+                error = nearic_https_valid_origin(endpoint) && endpoint->access_token == NULL
+                    ? request_grant(endpoint, &key, device_id, record.key_hash, grant, http_status)
+                    : ESP_ERR_INVALID_ARG;
+            }
+        } else {
+            error = ESP_FAIL;
         }
     }
+    explicit_bzero(&record, sizeof(record));
     mbedtls_pk_free(&key);
     return error;
 }

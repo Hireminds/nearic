@@ -16,7 +16,8 @@ static const uint8_t raw_id[NEARIC_DEVICE_ID_SIZE] = {
 static const char encoded_id[] = "8PHy8_T19vf4-fr7_P3-_w";
 static const char access_token[] = "__________________________________________8";
 static const char *const challenges[] = {
-    "AAECAwQFBgcICQoLDA0ODw", "EBESExQVFhcYGRobHB0eHw", "ICEiIyQlJicoKSorLC0uLw",
+    "AAECAwQFBgcICQoLDA0ODw", "EBESExQVFhcYGRobHB0eHw",
+    "ICEiIyQlJicoKSorLC0uLw", "MDEyMzQ1Njc4OTo7PD0-Pw",
 };
 static nearic_device_public_identity_t prepared;
 static uint8_t stored_identity[NEARIC_DEVICE_ACCESS_MAX_SIZE];
@@ -25,6 +26,8 @@ static size_t identity_size;
 static size_t grant_size;
 static unsigned challenge_requests;
 static unsigned proof_requests;
+static bool fail_before_identity_write;
+static bool fail_after_identity_write;
 
 void esp_fill_random(void *buffer, size_t size)
 {
@@ -41,10 +44,13 @@ esp_err_t nearic_device_identity_read(void *record, size_t capacity, size_t *siz
 
 esp_err_t nearic_device_identity_save(const void *record, size_t size)
 {
-    assert(identity_size == 0 && size <= sizeof(stored_identity));
+    assert(grant_size == 0 && size <= sizeof(stored_identity));
+    if (fail_before_identity_write) {
+        return ESP_FAIL;
+    }
     memcpy(stored_identity, record, size);
     identity_size = size;
-    return ESP_OK;
+    return fail_after_identity_write ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t nearic_device_access_read(void *record, size_t capacity, size_t *size)
@@ -89,6 +95,21 @@ static size_t decode_fixture(const char *base64url, uint8_t *buffer, size_t capa
     size_t decoded;
     assert(mbedtls_base64_decode(buffer, capacity, &decoded, (const uint8_t *)padded, size) == 0);
     return decoded;
+}
+
+static void encode_public_key_hash(const nearic_device_public_identity_t *identity, char encoded[45])
+{
+    uint8_t spki[128];
+    uint8_t digest[32];
+    const size_t size = decode_fixture(identity->public_key, spki, sizeof(spki));
+    assert(mbedtls_sha256(spki, size, digest, 0) == 0);
+    size_t written;
+    assert(mbedtls_base64_encode((uint8_t *)encoded, 45, &written, digest, sizeof(digest)) == 0);
+    assert(written == 44 && encoded[43] == '=');
+    encoded[43] = '\0';
+    for (size_t i = 0; i < 43; ++i) {
+        encoded[i] = encoded[i] == '+' ? '-' : encoded[i] == '/' ? '_' : encoded[i];
+    }
 }
 
 static void verify_proof(const char *proof, unsigned challenge_index)
@@ -180,5 +201,47 @@ int main(void)
     assert(nearic_device_get_access(&origin, &grant, &status) == ESP_OK);
     assert(status == 0 && challenge_requests == 3);
     assert(strcmp(grant.access_token, access_token) == 0);
+
+    const size_t old_grant_size = grant_size;
+    char previous_hash[45];
+    encode_public_key_hash(&prepared, previous_hash);
+    nearic_device_public_identity_t replacement;
+    const char *operation = challenges[0];
+
+    // Failure after erasing the old grant but before saving the new identity.
+    fail_before_identity_write = true;
+    assert(nearic_device_prepare_usb_identity(encoded_id, operation, previous_hash, &replacement) == ESP_FAIL);
+    assert(grant_size == 0);
+    assert(nearic_device_prepare_identity(raw_id, &repeated) == ESP_OK);
+    assert(strcmp(prepared.public_key, repeated.public_key) == 0);
+    fail_before_identity_write = false;
+
+    // Identity commit succeeded but the station saw no successful response.
+    fail_after_identity_write = true;
+    assert(nearic_device_prepare_usb_identity(encoded_id, operation, previous_hash, &replacement) == ESP_FAIL);
+    fail_after_identity_write = false;
+    assert(nearic_device_prepare_usb_identity(encoded_id, operation, previous_hash, &replacement) == ESP_OK);
+    assert(nearic_device_prepare_usb_identity(encoded_id, operation, previous_hash, &repeated) == ESP_OK);
+    assert(strcmp(replacement.device_id, encoded_id) == 0);
+    assert(strcmp(replacement.public_key, prepared.public_key) != 0);
+    assert(strcmp(replacement.public_key, repeated.public_key) == 0);
+    assert(nearic_device_prepare_usb_identity(encoded_id, operation, "-", &repeated) == ESP_ERR_INVALID_STATE);
+    assert(nearic_device_prepare_usb_identity(challenges[1], operation, previous_hash, &repeated) ==
+           ESP_ERR_INVALID_STATE);
+    assert(nearic_device_prepare_usb_identity(encoded_id, challenges[1], previous_hash, &repeated) ==
+           ESP_ERR_INVALID_STATE);
+
+    // Even if the old flash entry reappears, a grant bound to the old key
+    // cannot be used with the replacement. The next request signs as the new key.
+    grant_size = old_grant_size;
+    prepared = replacement;
+    assert(nearic_device_get_access(&origin, &grant, &status) == ESP_OK);
+    assert(status == 200 && challenge_requests == 4 && proof_requests == 4);
+
+    // The station can recover a lost credential using the stable BOX ID.
+    encode_public_key_hash(&prepared, previous_hash);
+    identity_size = 0;
+    assert(nearic_device_prepare_usb_identity(encoded_id, challenges[1], previous_hash, &replacement) == ESP_OK);
+    assert(grant_size == 0 && strcmp(replacement.device_id, encoded_id) == 0);
     return 0;
 }
