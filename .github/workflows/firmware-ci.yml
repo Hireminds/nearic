@@ -67,6 +67,22 @@ jobs:
             fi
           fi
 
+      - name: Build with the pilot profile
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Nearic CI fixture' \
+            -keyout "$RUNNER_TEMP/nearic-fixture-key.pem" -out "$RUNNER_TEMP/nearic-fixture-ca.pem" 2>/dev/null
+          python scripts/make-pilot-profile.py --output "$RUNNER_TEMP/nearic-fixture-profile.h" \
+            --https-host nearic.fixture.invalid --https-port 443 --https-ca "$RUNNER_TEMP/nearic-fixture-ca.pem" \
+            --https-timeout-ms 5000 --roughtime-host time.fixture.invalid --roughtime-port 2002 \
+            --roughtime-root-key-hex d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a \
+            --roughtime-max-radius-seconds 2 --roughtime-max-round-trip-ms 2000 \
+            --registration-url https://nearic.fixture.invalid/box
+          idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$RUNNER_TEMP/nearic-fixture-profile.h" build
+          test -s firmware/build/nearic.bin
+
   spec-kit:
     name: Spec Kit tests
     if: github.event_name == 'pull_request'

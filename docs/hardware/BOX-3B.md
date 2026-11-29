@@ -39,6 +39,30 @@ SubjectPublicKeyInfo в base64url.
 открытого ключа и передаётся как 32 байта в base64url. При потере ответа войдите
 в режим USB-подготовки повторно и отправьте те же три значения.
 
+### Сборка для стенда
+
+Подготовьте HTTPS-адрес сервиса и его CA в PEM, адрес и порт Roughtime,
+32 байта корневого публичного ключа Ed25519 в hex и публичную HTTPS-ссылку
+на `/box`. Выполните команды из корня репозитория в среде ESP-IDF v5.5.6.
+Укажите параметры своего стенда. Значения таймаутов ниже приведены для примера.
+
+```bash
+nearic_profile_dir=$(mktemp -d)
+python scripts/make-pilot-profile.py --output "$nearic_profile_dir/nearic-pilot.h" \
+  --https-host "$SERVICE_HOST" --https-port 443 --https-ca "$SERVICE_CA_PEM" \
+  --https-timeout-ms 5000 --roughtime-host "$ROUGHTIME_HOST" --roughtime-port "$ROUGHTIME_PORT" \
+  --roughtime-root-key-hex "$ROUGHTIME_PUBLIC_KEY_HEX" \
+  --roughtime-max-radius-seconds 2 --roughtime-max-round-trip-ms 2000 \
+  --registration-url "$REGISTRATION_URL"
+
+idf.py -C firmware set-target esp32s3
+idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$nearic_profile_dir/nearic-pilot.h" build
+```
+
+Профиль содержит только открытые параметры. BOX получает свой токен по сети
+после USB-подготовки и проверки времени. Для локальной сборки без сервиса
+оставьте `NEARIC_PILOT_PROFILE` пустым при конфигурации чистого каталога сборки.
+
 Если порт не обнаружен, проверьте разъём, поддержку передачи данных кабелем и разрешения операционной системы и браузера на доступ к устройству. При необходимости зажмите BOOT, кратко нажмите RESET и отпустите BOOT. Кнопка Connect устанавливает соединение; запись запускается отдельно. [Инструкция Espressif](https://github.com/espressif/esp-box/blob/master/docs/firmware_update.md).
 
 ## Заводские демонстрационные прошивки

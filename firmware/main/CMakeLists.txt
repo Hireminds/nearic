@@ -11,7 +11,7 @@ idf_component_register(
     EMBED_FILES "setup/index.html" "setup/setup.css" "setup/setup.js"
 )
 
-if(DEFINED NEARIC_PILOT_PROFILE)
+if(NEARIC_PILOT_PROFILE)
     configure_file("${NEARIC_PILOT_PROFILE}" "${CMAKE_CURRENT_BINARY_DIR}/nearic_pilot_profile.h" COPYONLY)
     target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NEARIC_HAS_PILOT_PROFILE=1)
