@@ -30,8 +30,10 @@
 python scripts/prepare-box.py --port "$PORT" --device-id "$DEVICE_ID" --operation-id "$OPERATION_ID"
 ```
 
-Станция передаёт `deviceId` и открытый ключ `publicKey` из JSON-ответа в сервисную
-операцию подготовки. `publicKey` содержит DER SubjectPublicKeyInfo в base64url.
+Станция передаёт JSON-ответ в сервисную операцию подготовки. В нём есть
+`deviceId`, `operationId`, `previousKeySha256` и `publicKey`. При первом
+запуске `previousKeySha256` равен `null`. `publicKey` содержит DER
+SubjectPublicKeyInfo в base64url.
 При замене передайте тот же `DEVICE_ID`, новый `OPERATION_ID` и
 `--previous-key-sha256 "$PREVIOUS_KEY_SHA256"`. Хеш вычисляется от DER прежнего
 открытого ключа и передаётся как 32 байта в base64url. При потере ответа войдите

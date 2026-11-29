@@ -37,7 +37,12 @@ def exchange(port, device_id, operation_id, previous_key, timeout):
                 if len(words) == 2 and words[0] == "NEARIC_PREPARE_ERROR_V1":
                     raise RuntimeError(f"BOX rejected preparation ({words[1]})")
                 if len(words) == 4 and words[:3] == ["NEARIC_PREPARED_V1", device_id, operation_id]:
-                    return {"deviceId": device_id, "publicKey": canonical_field(words[3], 91)}
+                    return {
+                        "deviceId": device_id,
+                        "operationId": operation_id,
+                        "previousKeySha256": None if previous_key == "-" else previous_key,
+                        "publicKey": canonical_field(words[3], 91),
+                    }
             line.clear()
             oversized = False
         elif len(line) == 256:
