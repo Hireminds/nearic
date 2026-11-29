@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <string.h>
 
+#include "audio_volume.h"
 #include "display.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -88,6 +89,11 @@ void app_main(void)
             esp_ota_mark_app_invalid_rollback_and_reboot();
         }
         return;
+    }
+
+    error = nearic_audio_volume_init();
+    if (error != ESP_OK) {
+        ESP_LOGW(TAG, "Speaker volume unavailable: %s", esp_err_to_name(error));
     }
 
     error = nearic_update_read_rollback(NULL);

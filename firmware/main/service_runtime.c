@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "audio_volume.h"
 #include "device_access.h"
 #include "device_bootstrap.h"
 #include "esp_app_desc.h"
@@ -107,7 +108,8 @@ static void publish_registration(uint32_t generation, const nearic_registration_
 
 static void poll_service(void *context)
 {
-    static const char *const capabilities[] = {"status", "pairing_display", "ota"};
+    static const char *const capabilities[] = {"status", "pairing_display", "ota", "volume"};
+    const bool volume_available = nearic_audio_volume_available();
     const nearic_pilot_profile_t *profile = context;
     nearic_update_endpoint_t endpoint = profile->origin;
     nearic_device_grant_t grant = {0};
@@ -115,6 +117,7 @@ static void poll_service(void *context)
     nearic_service_status_t status = {0};
     bool time_verified = false;
     bool grant_rejected = false;
+    bool volume_negotiated = false;
     unsigned delay_ms = SERVICE_POLL_MS;
 
     while (true) {
@@ -146,12 +149,15 @@ static void poll_service(void *context)
         latest_link = read_link();
         if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
             cJSON *result = nearic_service_status_result(&status, esp_app_get_description()->version);
+            nearic_volume_change_t volume_change;
+            const bool sending_volume = volume_negotiated && nearic_audio_volume_prepare(&volume_change);
             update_context_t update = { .generation = current.generation, .ota = &ota };
             nearic_service_sync_input_t input = {
                 .capabilities = capabilities,
-                .capability_count = sizeof(capabilities) / sizeof(capabilities[0]),
+                .capability_count = volume_available ? 4 : 3,
                 .operation_result = result,
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
+                .volume_change = sending_volume ? &volume_change : NULL,
                 .can_update = can_update,
                 .context = &update,
             };
@@ -160,9 +166,16 @@ static void poll_service(void *context)
                 : nearic_service_sync(&ota, &endpoint, &input, &output);
             cJSON_Delete(result);
             latest_link = read_link();
+            if (sending_volume && output.http_status == 400) {
+                volume_negotiated = false;
+            }
             if (error == ESP_OK) {
                 registration = output.registration;
                 if (latest_link.online && latest_link.generation == current.generation) {
+                    volume_negotiated = volume_available && output.volume_available;
+                    if (volume_negotiated) {
+                        nearic_audio_volume_receive(&output.volume);
+                    }
                     nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
                 }
             }
