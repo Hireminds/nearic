@@ -42,6 +42,7 @@ static TaskHandle_t worker;
 static service_link_t service_link;
 static nearic_registration_t latest_registration;
 static int64_t sampled_at;
+static bool service_reachable;
 
 const nearic_pilot_profile_t *nearic_service_pilot_profile(void)
 {
@@ -89,15 +90,18 @@ static bool can_update(void *context)
 }
 
 static void publish_registration(uint32_t generation, const nearic_registration_t *registration,
-                                 int64_t request_started)
+                                 int64_t request_started, bool received, bool rejected)
 {
     portENTER_CRITICAL(&service_lock);
     // An in-flight HTTPS response from a previous Wi-Fi connection cannot
-    // replace the screen after setup starts or the device changes network.
-    if (service_link.online && service_link.generation == generation) {
-        latest_registration = *registration;
-        sampled_at = request_started;
-        if (registration->phase >= NEARIC_REGISTRATION_REGISTERED ||
+    // replace the screen. Rejection still invalidates the same device grant.
+    if (rejected || (service_link.online && service_link.generation == generation)) {
+        service_reachable = received;
+        if (received || rejected || latest_registration.phase < NEARIC_REGISTRATION_REGISTERED) {
+            latest_registration = *registration;
+            sampled_at = request_started;
+        }
+        if (rejected || registration->phase >= NEARIC_REGISTRATION_REGISTERED ||
             (registration->revision[0] != '\0' &&
              strcmp(registration->revision, service_link.renewal) != 0)) {
             memset(service_link.renewal, 0, sizeof(service_link.renewal));
@@ -199,7 +203,7 @@ static void poll_service(void *context)
                 }
             }
         }
-        publish_registration(current.generation, &registration, started);
+        publish_registration(current.generation, &registration, started, error == ESP_OK, grant_rejected);
         explicit_bzero(&registration, sizeof(registration));
 
         if (error == ESP_OK) {
@@ -235,7 +239,10 @@ static bool change_link(bool online)
     }
     service_link.online = online;
     ++service_link.generation;
-    explicit_bzero(&latest_registration, sizeof(latest_registration));
+    service_reachable = false;
+    if (latest_registration.phase < NEARIC_REGISTRATION_REGISTERED) {
+        explicit_bzero(&latest_registration, sizeof(latest_registration));
+    }
     memset(service_link.renewal, 0, sizeof(service_link.renewal));
     sampled_at = 0;
     return true;
@@ -279,12 +286,14 @@ static void read_registration(nearic_registration_t *registration, int64_t now)
     }
 }
 
-void nearic_service_runtime_get_registration(nearic_registration_t *registration)
+bool nearic_service_runtime_get_registration(nearic_registration_t *registration)
 {
     const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&service_lock);
     read_registration(registration, now);
+    const bool reachable = service_reachable;
     portEXIT_CRITICAL(&service_lock);
+    return reachable;
 }
 
 void nearic_service_runtime_renew_code(void)

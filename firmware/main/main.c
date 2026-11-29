@@ -115,6 +115,7 @@ void app_main(void)
     bool shown_profile = false;
     bool shown_phone_page_active = false;
     bool showing_registration = false;
+    bool shown_service_reachable = false;
     nearic_registration_t shown_registration = {0};
     while (true) {
         if (atomic_exchange(&wifi_setup_requested, false)) {
@@ -136,18 +137,22 @@ void app_main(void)
         bool setting_up = setup.phase >= NEARIC_SETUP_OPENING && setup.phase <= NEARIC_SETUP_CLOSING;
         bool online = !setting_up && nearic_network_poll_address();
         nearic_service_runtime_set_online(online);
-        if (online) {
-            nearic_registration_t registration;
-            nearic_service_runtime_get_registration(&registration);
+        nearic_registration_t registration;
+        const bool service_reachable = nearic_service_runtime_get_registration(&registration);
+        const bool known_home = registration.phase >= NEARIC_REGISTRATION_REGISTERED &&
+            (setup.phase == NEARIC_SETUP_IDLE || setup.phase == NEARIC_SETUP_CONNECTED ||
+             setup.phase == NEARIC_SETUP_CANCELLED);
+        if (online || known_home) {
             if ((!showing_registration || shown_registration.phase != registration.phase ||
                  shown_registration.remaining_seconds != registration.remaining_seconds ||
+                 shown_service_reachable != service_reachable ||
                  strcmp(shown_registration.code, registration.code) != 0) &&
-                nearic_display_registration(&registration,
-                                             profile == NULL ? NULL : profile->registration_url) == ESP_OK) {
+                nearic_display_registration(&registration, profile == NULL ? NULL : profile->registration_url,
+                                             service_reachable) == ESP_OK) {
                 showing_registration = true;
                 shown_registration = registration;
+                shown_service_reachable = service_reachable;
             }
-            explicit_bzero(&registration, sizeof(registration));
         } else if ((showing_registration || shown_phase != (int)setup.phase || shown_profile != configured ||
                     shown_phone_page_active != setup.phone_page_active) &&
                    nearic_display_wifi(&setup, online, configured) == ESP_OK) {
@@ -157,6 +162,7 @@ void app_main(void)
             shown_profile = configured;
             shown_phone_page_active = setup.phone_page_active;
         }
+        explicit_bzero(&registration, sizeof(registration));
         explicit_bzero(&setup, sizeof(setup));
 
         // The radio and session controller have one owner, including during a

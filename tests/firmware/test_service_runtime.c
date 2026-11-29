@@ -195,6 +195,11 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
     case 9:
         assert(second_uptime_ms > first_uptime_ms);
         expect_result(input->operation_result, "op-2", "b", second_uptime_ms);
+        // Setup may take the link offline while the server rejects the grant.
+        assert(nearic_service_runtime_begin_setup());
+        nearic_registration_t registration;
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_BOUND);
         output->http_status = 403;
         return ESP_FAIL;
     default:
@@ -209,7 +214,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
 {
     assert(clear == pdTRUE);
     nearic_registration_t registration;
-    nearic_service_runtime_get_registration(&registration);
+    const bool reachable = nearic_service_runtime_get_registration(&registration);
     switch (++waits) {
     case 1:
         assert(delay == 4000 && clock_calls == 1 && sync_calls == 0 && access_calls == 0);
@@ -227,19 +232,28 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
         assert(sync_calls == 2 && registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
     case 4:
-        assert(sync_calls == 3 && registration.phase == NEARIC_REGISTRATION_BOUND);
+        assert(sync_calls == 3 && reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
         break;
     case 5:
-        assert(sync_calls == 4 && registration.phase == NEARIC_REGISTRATION_WAITING);
+        assert(sync_calls == 4 && !reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
+        nearic_service_runtime_set_online(false);
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_BOUND);
+        nearic_service_runtime_set_online(true);
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_BOUND);
         break;
     case 6:
     case 7:
     case 8:
     case 9:
-        assert(sync_calls == waits - 1 && registration.phase == NEARIC_REGISTRATION_BOUND);
+        assert(sync_calls == waits - 1 && reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
         break;
     case 10:
-        assert(sync_calls == 9 && registration.phase == NEARIC_REGISTRATION_WAITING);
+        assert(sync_calls == 9 && !reachable && registration.phase == NEARIC_REGISTRATION_WAITING);
+        nearic_service_runtime_set_online(true);
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
     case 11:
         assert(sync_calls == 9 && clear_calls == 1 && delay == portMAX_DELAY);
