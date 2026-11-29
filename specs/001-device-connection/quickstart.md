@@ -31,6 +31,31 @@ esptool.py --chip esp32s3 image_info --version 2 firmware/build/nearic.bin
 `flasher_args.json` должен быть подписанный образ. После установки образа
 оставьте `nearic_cfg` отдельным от двух слотов приложения. [Руководство Espressif по подписанию](https://docs.espressif.com/projects/esp-idf/en/release-v5.5/esp32s3/security/secure-boot-v2.html#signed-app-verification-without-hardware-secure-boot)
 
+### Комплект USB и OTA из одной сборки
+
+В активированной среде ESP-IDF упакуйте готовую сборку. Укажите ожидаемую
+версию и путь к ключу выпуска. Каталог комплекта создаётся процедурой упаковки.
+
+```bash
+python scripts/package-box-release.py --version 0.1.1 \
+  --signing-key "$nearic_release_key" --output nearic-box-0.1.1
+```
+
+Упаковщик сверяет версию приложения и адреса записи BOX-3B, создаёт подписанный
+`nearic.bin` и проверяет его подпись. Передайте сервису этот файл и `ota.json`
+с точными версией, размером и SHA-256. Сервис добавляет неизменяемый `path`.
+Для следующего OTA-релиза используйте тот же ключ выпуска.
+
+При первой установке или USB-восстановлении подключите основной блок BOX и
+запустите запись из каталога комплекта. Файлы записываются по отдельным адресам,
+сохраняя `nvs` и `nearic_cfg`. Запись `ota-data.bin` выбирает первый слот через
+пустой OTA-селектор.
+
+```bash
+cd nearic-box-0.1.1
+python -m esptool --chip esp32s3 --port "$nearic_usb_port" write_flash @flash_args
+```
+
 ### Диагностика подписи и отката
 
 Тестовое приложение ESP-IDF v5.5.6 на ESP-Emulator 1.2.0 загрузилось из `ota_0`
