@@ -31,10 +31,20 @@ body {
   font: var(--type-body)/1.4 system-ui, sans-serif;
 }
 header {
-  padding: var(--space-inset);
+  display: flex;
+  align-items: center;
+  gap: var(--space-gap);
+  min-height: 55px;
+  padding-inline: var(--space-inset);
   border-bottom: 1px solid var(--colors-line);
   font-size: 22px;
-  font-weight: 700;
+  font-weight: 720;
+  line-height: 1;
+  letter-spacing: -.035em;
+}
+header svg {
+  flex: none;
+  color: var(--colors-accent);
 }
 main {
   padding: var(--space-inset);
