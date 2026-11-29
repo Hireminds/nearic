@@ -11,7 +11,7 @@
 
 - [x] T003 [P] Инициализировать экран статуса и восстановление при сбое загрузки в `firmware/main/main.c` и `firmware/main/display.c`.
 - [x] T004 [P] Реализовать загрузку персональной конфигурации и восстановление Wi-Fi в `firmware/main/network.c` и `firmware/main/wifi_settings.c`. Подготовить локальное хранение DeviceAccess в `firmware/main/device_access.c` согласно [модели](data-model.md).
-- [ ] T005 Сверить схему HTTPS, идентификацию устройства, состояния привязки и форматы OTA с сервисом и зафиксировать результат в `specs/001-device-connection/contracts/device-service.md`.
+- [x] T005 Сверить схему HTTPS, идентификацию устройства, состояния привязки и форматы OTA с сервисом и зафиксировать результат в `specs/001-device-connection/contracts/device-service.md`.
 
 ## Сценарий 1. Устройство и привязка (P1)
 
