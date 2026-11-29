@@ -25,6 +25,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test registration state and service worker
+        shell: bash
+        run: |
+          cjson_dir=/opt/esp/idf/components/json/cJSON
+          flags=(-std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$cjson_dir" -I firmware/main)
+          sources=(firmware/main/registration.c firmware/main/json_object.c "$cjson_dir/cJSON.c")
+          cc "${flags[@]}" tests/firmware/test_registration.c "${sources[@]}" \
+            -lm -o "$RUNNER_TEMP/nearic-registration-test"
+          "$RUNNER_TEMP/nearic-registration-test"
+          cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_runtime.c \
+            firmware/main/service_runtime.c "${sources[@]}" -lm -o "$RUNNER_TEMP/nearic-service-runtime-test"
+          "$RUNNER_TEMP/nearic-service-runtime-test"
+
       - name: Build for ESP32-S3
         shell: bash
         run: |

@@ -5,6 +5,7 @@
 
 #include "cJSON.h"
 #include "esp_http_client.h"
+#include "json_object.h"
 
 typedef struct {
     const char *host;
@@ -17,7 +18,6 @@ typedef struct {
 bool nearic_https_valid_path(const char *path);
 bool nearic_https_valid_origin(const nearic_update_endpoint_t *endpoint);
 bool nearic_https_valid_endpoint(const nearic_update_endpoint_t *endpoint);
-bool nearic_json_unique_keys(const cJSON *object);
 
 // Initialize one request to the configured origin after the device has verified UTC.
 esp_err_t nearic_https_request(const nearic_update_endpoint_t *endpoint, const char *path,

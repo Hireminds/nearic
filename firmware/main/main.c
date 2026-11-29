@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "network.h"
 #include "nvs_flash.h"
+#include "service_runtime.h"
 #include "update.h"
 
 static const char *TAG = "nearic";
@@ -34,7 +35,8 @@ static void restart_unconfirmed_image(void *arg)
 
 static esp_err_t check_startup(bool *configured)
 {
-    esp_err_t error = nearic_display_init(esp_app_get_description()->version, wifi_setup_action);
+    esp_err_t error = nearic_display_init(esp_app_get_description()->version, wifi_setup_action,
+                                          nearic_service_runtime_renew_code);
     if (error == ESP_OK) {
         error = nvs_flash_init();
     }
@@ -89,12 +91,22 @@ void app_main(void)
         ESP_LOGW(TAG, "OTA journal unavailable: %s", esp_err_to_name(error));
     }
 
+    const nearic_pilot_profile_t *profile = nearic_service_pilot_profile();
+    if (profile != NULL) {
+        error = nearic_service_runtime_start(profile);
+        if (error != ESP_OK) {
+            ESP_LOGW(TAG, "Service worker unavailable: %s", esp_err_to_name(error));
+        }
+    }
+
     atomic_store(&wifi_setup_requested, !configured);
     int shown_phase = -1;
-    bool shown_online = false;
     bool shown_profile = false;
+    bool showing_registration = false;
+    nearic_registration_t shown_registration = {0};
     while (true) {
         if (atomic_exchange(&wifi_setup_requested, false)) {
+            nearic_service_runtime_set_online(false);
             error = nearic_provisioning_start();
             if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) {
                 ESP_LOGW(TAG, "Could not open Wi-Fi setup: %s", esp_err_to_name(error));
@@ -108,10 +120,24 @@ void app_main(void)
         }
         bool setting_up = setup.phase >= NEARIC_SETUP_OPENING && setup.phase <= NEARIC_SETUP_CLOSING;
         bool online = !setting_up && nearic_network_poll_address();
-        if ((shown_phase != (int)setup.phase || shown_online != online || shown_profile != configured) &&
-            nearic_display_wifi(&setup, online, configured) == ESP_OK) {
+        nearic_service_runtime_set_online(online);
+        if (online) {
+            nearic_registration_t registration;
+            nearic_service_runtime_get_registration(&registration);
+            if ((!showing_registration || shown_registration.phase != registration.phase ||
+                 shown_registration.remaining_seconds != registration.remaining_seconds ||
+                 strcmp(shown_registration.code, registration.code) != 0) &&
+                nearic_display_registration(&registration,
+                                             profile == NULL ? NULL : profile->registration_url) == ESP_OK) {
+                showing_registration = true;
+                shown_registration = registration;
+            }
+            explicit_bzero(&registration, sizeof(registration));
+        } else if ((showing_registration || shown_phase != (int)setup.phase || shown_profile != configured) &&
+                   nearic_display_wifi(&setup, online, configured) == ESP_OK) {
+            showing_registration = false;
+            explicit_bzero(&shown_registration, sizeof(shown_registration));
             shown_phase = setup.phase;
-            shown_online = online;
             shown_profile = configured;
         }
         explicit_bzero(&setup, sizeof(setup));

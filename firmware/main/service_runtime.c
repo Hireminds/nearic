@@ -1,0 +1,218 @@
+#include "service_runtime.h"
+
+#include <string.h>
+
+#include "device_bootstrap.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "service_sync.h"
+
+#ifdef NEARIC_HAS_PILOT_PROFILE
+#include "nearic_pilot_profile.h"
+#endif
+
+enum {
+    SERVICE_POLL_MS = 2000,
+    SERVICE_RETRY_LIMIT_MS = 30000,
+    SERVICE_STACK_BYTES = 12288,
+};
+
+typedef struct {
+    bool online;
+    uint32_t generation;
+    char renewal[sizeof(((nearic_registration_t *)0)->revision)];
+} service_link_t;
+
+static portMUX_TYPE service_lock = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t worker;
+static service_link_t link;
+static nearic_registration_t latest_registration;
+static int64_t sampled_at;
+
+const nearic_pilot_profile_t *nearic_service_pilot_profile(void)
+{
+#ifdef NEARIC_HAS_PILOT_PROFILE
+    return &nearic_pilot_profile;
+#else
+    return NULL;
+#endif
+}
+
+static bool valid_registration_url(const char *url)
+{
+    if (url == NULL || strncmp(url, "https://", 8) != 0 ||
+        url[8] == '\0' || url[8] == '/' || strlen(url) > 96) {
+        return false;
+    }
+    // It is the public page address, with no user info, code, or fragment.
+    for (const unsigned char *ch = (const unsigned char *)url + 8; *ch; ++ch) {
+        if (*ch <= 0x20 || *ch >= 0x7f || strchr("@?#\\", *ch) != NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static service_link_t read_link(void)
+{
+    portENTER_CRITICAL(&service_lock);
+    service_link_t current = link;
+    portEXIT_CRITICAL(&service_lock);
+    return current;
+}
+
+static void publish_registration(uint32_t generation, const nearic_registration_t *registration,
+                                 int64_t request_started)
+{
+    portENTER_CRITICAL(&service_lock);
+    // An in-flight HTTPS response from a previous Wi-Fi connection cannot
+    // replace the screen after setup starts or the device changes network.
+    if (link.online && link.generation == generation) {
+        latest_registration = *registration;
+        sampled_at = request_started;
+        if (registration->phase >= NEARIC_REGISTRATION_REGISTERED ||
+            (registration->revision[0] != '\0' &&
+             strcmp(registration->revision, link.renewal) != 0)) {
+            memset(link.renewal, 0, sizeof(link.renewal));
+        }
+    }
+    portEXIT_CRITICAL(&service_lock);
+}
+
+static void poll_service(void *context)
+{
+    const nearic_pilot_profile_t *profile = context;
+    nearic_update_endpoint_t endpoint = profile->origin;
+    nearic_device_grant_t grant = {0};
+    nearic_service_ota_t ota = {0};
+    bool time_verified = false;
+    bool grant_rejected = false;
+    unsigned delay_ms = SERVICE_POLL_MS;
+
+    while (true) {
+        service_link_t current = read_link();
+        if (!current.online || grant_rejected) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+
+        esp_err_t error = ESP_OK;
+        if (!time_verified) {
+            error = nearic_clock_sync(&profile->clock);
+            time_verified = error == ESP_OK;
+        }
+        if (error == ESP_OK && endpoint.access_token == NULL) {
+            int http_status;
+            error = nearic_device_get_access(&endpoint, NULL, &grant, &http_status);
+            if (error == ESP_OK) {
+                endpoint.access_token = grant.access_token;
+            }
+        }
+
+        const int64_t started = esp_timer_get_time();
+        nearic_registration_t registration = {0};
+        service_link_t latest_link = read_link();
+        if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
+            nearic_service_sync_input_t input = {
+                .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
+            };
+            nearic_service_sync_output_t output;
+            error = nearic_service_sync(&ota, &endpoint, &input, &output);
+            if (error == ESP_OK && !nearic_registration_parse(output.snapshot, &registration)) {
+                error = ESP_ERR_INVALID_RESPONSE;
+            }
+            cJSON_Delete(output.snapshot);
+            if (output.http_status == 401 || output.http_status == 403) {
+                explicit_bzero(&grant, sizeof(grant));
+                endpoint.access_token = NULL;
+                grant_rejected = true;
+            }
+        }
+        publish_registration(current.generation, &registration, started);
+        explicit_bzero(&registration, sizeof(registration));
+
+        if (error == ESP_OK) {
+            delay_ms = SERVICE_POLL_MS;
+        } else if (delay_ms < SERVICE_RETRY_LIMIT_MS) {
+            delay_ms *= 2;
+            if (delay_ms > SERVICE_RETRY_LIMIT_MS) {
+                delay_ms = SERVICE_RETRY_LIMIT_MS;
+            }
+        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(delay_ms));
+    }
+}
+
+esp_err_t nearic_service_runtime_start(const nearic_pilot_profile_t *profile)
+{
+    if (worker != NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (profile == NULL || !nearic_https_valid_origin(&profile->origin) ||
+        profile->origin.access_token != NULL || profile->origin.timeout_ms <= 0 ||
+        !valid_registration_url(profile->registration_url)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return xTaskCreate(poll_service, "nearic_service", SERVICE_STACK_BYTES, (void *)profile,
+                       tskIDLE_PRIORITY + 1, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+void nearic_service_runtime_set_online(bool online)
+{
+    if (worker == NULL) {
+        return;
+    }
+    portENTER_CRITICAL(&service_lock);
+    bool changed = online != link.online;
+    if (changed) {
+        link.online = online;
+        ++link.generation;
+        explicit_bzero(&latest_registration, sizeof(latest_registration));
+        memset(link.renewal, 0, sizeof(link.renewal));
+        sampled_at = 0;
+    }
+    portEXIT_CRITICAL(&service_lock);
+    if (changed) {
+        xTaskNotifyGive(worker);
+    }
+}
+
+static void read_registration(nearic_registration_t *registration, int64_t now)
+{
+    *registration = latest_registration;
+    const int64_t elapsed = (now - sampled_at) / INT64_C(1000000);
+    if (elapsed > 0) {
+        nearic_registration_elapse(registration,
+                                   elapsed < UINT32_MAX ? (uint32_t)elapsed : UINT32_MAX);
+    }
+}
+
+void nearic_service_runtime_get_registration(nearic_registration_t *registration)
+{
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&service_lock);
+    read_registration(registration, now);
+    portEXIT_CRITICAL(&service_lock);
+}
+
+void nearic_service_runtime_renew_code(void)
+{
+    if (worker == NULL) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    nearic_registration_t current;
+    portENTER_CRITICAL(&service_lock);
+    read_registration(&current, now);
+    const bool requested = link.online && link.renewal[0] == '\0' &&
+                           current.phase == NEARIC_REGISTRATION_CODE_EXPIRED;
+    if (requested) {
+        memcpy(link.renewal, current.revision, sizeof(link.renewal));
+    }
+    portEXIT_CRITICAL(&service_lock);
+    explicit_bzero(&current, sizeof(current));
+    if (requested) {
+        xTaskNotifyGive(worker);
+    }
+}

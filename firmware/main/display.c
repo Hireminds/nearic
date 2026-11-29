@@ -1,5 +1,6 @@
 #include "display.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -24,16 +25,32 @@ static lv_obj_t *heading;
 static lv_obj_t *status_label;
 static lv_obj_t *setup_button;
 static lv_obj_t *setup_button_text;
+static lv_obj_t *firmware_label;
+static lv_obj_t *qr_frame;
+static lv_obj_t *registration_qr;
+static lv_obj_t *registration_code;
+static lv_obj_t *registration_countdown;
+static lv_obj_t *registration_address;
+static lv_obj_t *renew_button;
 static nearic_wifi_setup_action_t request_action;
+static void (*request_renewal)(void);
 static bool cancels_setup;
 // LVGL refers to this buffer rather than keeping a separate heap copy of the
 // credentials. Every screen transition clears it under the display lock.
 static char details[128];
+static char rendered_code[sizeof(((nearic_registration_t *)0)->code)];
+static const char *qr_url;
 
 static void wifi_button_clicked(lv_event_t *event)
 {
     (void)event;
     request_action(cancels_setup);
+}
+
+static void renew_button_clicked(lv_event_t *event)
+{
+    (void)event;
+    request_renewal();
 }
 
 static lv_obj_t *create_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color)
@@ -44,7 +61,44 @@ static lv_obj_t *create_label(lv_obj_t *parent, const lv_font_t *font, uint32_t 
     return label;
 }
 
-esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t action)
+static void indicate(lv_obj_t *object, bool visible)
+{
+    if (visible) {
+        lv_obj_remove_flag(object, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void use_setup_button(const char *title, bool secondary, bool cancel, bool compact)
+{
+    cancels_setup = cancel;
+    indicate(setup_button, title != NULL && request_action != NULL);
+    if (title == NULL) {
+        return;
+    }
+    lv_obj_set_size(setup_button, compact ? 142 : 296, 44);
+    lv_obj_align(setup_button, LV_ALIGN_TOP_LEFT, compact ? 166 : 12, compact ? 151 : 164);
+    lv_obj_set_style_bg_color(setup_button, lv_color_hex(secondary ? COLOR_ACTION : COLOR_ACCENT), 0);
+    lv_obj_set_style_text_color(setup_button_text, lv_color_hex(secondary ? COLOR_TEXT : COLOR_ON_ACCENT), 0);
+    lv_label_set_text(setup_button_text, title);
+}
+
+static void hide_registration(void)
+{
+    explicit_bzero(rendered_code, sizeof(rendered_code));
+    indicate(qr_frame, false);
+    indicate(registration_code, false);
+    indicate(registration_countdown, false);
+    indicate(registration_address, false);
+    indicate(renew_button, false);
+    indicate(firmware_label, true);
+    lv_obj_set_width(status_label, lv_pct(92));
+    lv_obj_align(status_label, LV_ALIGN_TOP_LEFT, 12, 43);
+}
+
+esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t action,
+                              void (*renew_code)(void))
 {
     if (bsp_display_start() == NULL) {
         return ESP_FAIL;
@@ -57,6 +111,7 @@ esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t ac
     lv_obj_set_style_bg_color(screen, lv_color_hex(COLOR_CANVAS), 0);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
     request_action = action;
+    request_renewal = renew_code;
 
     icon = create_label(screen, LV_FONT_DEFAULT, COLOR_NETWORK);
     lv_label_set_text(icon, LV_SYMBOL_WIFI);
@@ -83,9 +138,46 @@ esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t ac
     setup_button_text = create_label(setup_button, &nearic_setup_bold, COLOR_ON_ACCENT);
     lv_obj_center(setup_button_text);
 
-    lv_obj_t *firmware = create_label(screen, LV_FONT_DEFAULT, COLOR_MUTED);
-    lv_label_set_text_fmt(firmware, "Firmware %s", version);
-    lv_obj_align(firmware, LV_ALIGN_BOTTOM_LEFT, 12, -8);
+    firmware_label = create_label(screen, LV_FONT_DEFAULT, COLOR_MUTED);
+    lv_label_set_text_fmt(firmware_label, "Firmware %s", version);
+    lv_obj_align(firmware_label, LV_ALIGN_BOTTOM_LEFT, 12, -8);
+
+    qr_frame = lv_obj_create(screen);
+    lv_obj_remove_style_all(qr_frame);
+    lv_obj_set_size(qr_frame, 142, 142);
+    lv_obj_align(qr_frame, LV_ALIGN_TOP_LEFT, 12, 40);
+    lv_obj_set_style_bg_color(qr_frame, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(qr_frame, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(qr_frame, LV_OBJ_FLAG_SCROLLABLE);
+    registration_qr = lv_qrcode_create(qr_frame);
+    lv_qrcode_set_size(registration_qr, 110);
+    lv_qrcode_set_dark_color(registration_qr, lv_color_black());
+    lv_qrcode_set_light_color(registration_qr, lv_color_white());
+    lv_obj_center(registration_qr);
+
+    registration_code = create_label(screen, &lv_font_montserrat_28, COLOR_TEXT);
+    lv_obj_set_width(registration_code, 142);
+    lv_obj_align(registration_code, LV_ALIGN_TOP_LEFT, 166, 83);
+    registration_countdown = create_label(screen, &nearic_setup_regular, COLOR_MUTED);
+    lv_obj_align(registration_countdown, LV_ALIGN_TOP_LEFT, 166, 124);
+    registration_address = create_label(screen, &nearic_setup_regular, COLOR_TEXT);
+    lv_obj_set_width(registration_address, 296);
+    lv_label_set_long_mode(registration_address, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+    lv_obj_align(registration_address, LV_ALIGN_TOP_LEFT, 12, 193);
+
+    renew_button = lv_button_create(screen);
+    lv_obj_set_size(renew_button, 142, 44);
+    lv_obj_align(renew_button, LV_ALIGN_TOP_LEFT, 166, 96);
+    lv_obj_set_style_radius(renew_button, 11, 0);
+    lv_obj_set_style_shadow_width(renew_button, 0, 0);
+    lv_obj_set_style_bg_color(renew_button, lv_color_hex(COLOR_ACCENT), 0);
+    lv_obj_t *renew = create_label(renew_button, &nearic_setup_bold, COLOR_ON_ACCENT);
+    lv_label_set_text(renew, "Новый код");
+    lv_obj_center(renew);
+    if (renew_code != NULL) {
+        lv_obj_add_event_cb(renew_button, renew_button_clicked, LV_EVENT_CLICKED, NULL);
+    }
+    hide_registration();
 
     bsp_display_unlock();
     return bsp_display_backlight_on();
@@ -101,6 +193,7 @@ esp_err_t nearic_display_status(const char *status)
     }
 
     explicit_bzero(details, sizeof(details));
+    hide_registration();
     lv_label_set_text(status_label, status);
     lv_obj_add_flag(setup_button, LV_OBJ_FLAG_HIDDEN);
     bsp_display_unlock();
@@ -122,6 +215,7 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     bool warning = false;
     bool cancel = false;
     explicit_bzero(details, sizeof(details));
+    hide_registration();
     switch (setup->phase) {
     case NEARIC_SETUP_SCANNING:
     case NEARIC_SETUP_READY:
@@ -175,15 +269,72 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
         lv_label_set_text(status_label, description);
     }
     lv_obj_set_style_text_line_space(status_label, 13, 0);
+    lv_obj_set_style_text_color(status_label, lv_color_hex(COLOR_MUTED), 0);
 
-    cancels_setup = cancel;
-    if (button == NULL || request_action == NULL) {
-        lv_obj_add_flag(setup_button, LV_OBJ_FLAG_HIDDEN);
+    use_setup_button(button, cancel, cancel, false);
+    bsp_display_unlock();
+    return ESP_OK;
+}
+
+esp_err_t nearic_display_registration(const nearic_registration_t *registration, const char *url)
+{
+    if (status_label == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!bsp_display_lock(1000)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    explicit_bzero(details, sizeof(details));
+    hide_registration();
+    const bool ready = registration->phase == NEARIC_REGISTRATION_CODE_READY;
+    const bool expired = registration->phase == NEARIC_REGISTRATION_CODE_EXPIRED;
+    lv_label_set_text(icon, expired ? LV_SYMBOL_WARNING : LV_SYMBOL_WIFI);
+    lv_obj_set_style_text_color(icon, lv_color_hex(expired ? COLOR_WARNING : COLOR_NETWORK), 0);
+    lv_obj_set_style_text_color(status_label, lv_color_hex(expired ? COLOR_WARNING : COLOR_MUTED), 0);
+    lv_obj_set_style_text_line_space(status_label, 0, 0);
+
+    if ((ready || expired) && url != NULL) {
+        lv_label_set_text(heading, "Добавьте BOX в Nearic");
+        if (qr_url != url && lv_qrcode_update(registration_qr, url, strlen(url)) == LV_RESULT_OK) {
+            qr_url = url;
+        }
+        indicate(qr_frame, qr_url == url);
+        indicate(firmware_label, false);
+        lv_label_set_text_static(registration_address, url + sizeof("https://") - 1);
+        indicate(registration_address, true);
+        lv_obj_set_width(status_label, 142);
+        lv_obj_align(status_label, LV_ALIGN_TOP_LEFT, 166, ready ? 45 : 64);
+        lv_label_set_text(status_label, ready ? "Код подтверждения" : "Код истёк");
+        if (ready) {
+            bool compact_code = strlen(registration->code) == 6 &&
+                                strspn(registration->code, "0123456789") == 6;
+            if (compact_code) {
+                snprintf(rendered_code, sizeof(rendered_code), "%.3s %s",
+                         registration->code, registration->code + 3);
+            } else {
+                memcpy(rendered_code, registration->code, sizeof(rendered_code));
+            }
+            lv_obj_set_style_text_font(registration_code,
+                                       compact_code ? &lv_font_montserrat_28 : &nearic_setup_bold, 0);
+            lv_label_set_text_static(registration_code, rendered_code);
+            lv_label_set_text_fmt(registration_countdown, "Ещё %" PRIu32 ":%02" PRIu32,
+                                  registration->remaining_seconds / 60, registration->remaining_seconds % 60);
+            indicate(registration_code, true);
+            indicate(registration_countdown, true);
+        } else {
+            indicate(renew_button, request_renewal != NULL);
+        }
+        use_setup_button("Сменить сеть", true, false, true);
     } else {
-        lv_obj_set_style_bg_color(setup_button, lv_color_hex(cancel ? COLOR_ACTION : COLOR_ACCENT), 0);
-        lv_obj_set_style_text_color(setup_button_text, lv_color_hex(cancel ? COLOR_TEXT : COLOR_ON_ACCENT), 0);
-        lv_label_set_text(setup_button_text, button);
-        lv_obj_remove_flag(setup_button, LV_OBJ_FLAG_HIDDEN);
+        if (registration->phase >= NEARIC_REGISTRATION_REGISTERED) {
+            lv_label_set_text(heading, "BOX добавлен");
+            lv_label_set_text(status_label, registration->phase == NEARIC_REGISTRATION_BOUND
+                              ? "Привязан к разговору" : "Готов к привязке");
+        } else {
+            lv_label_set_text(heading, "Wi-Fi подключён");
+            lv_label_set_text(status_label, "Ожидаем связь с Nearic");
+        }
+        use_setup_button("Сменить сеть Wi-Fi", false, false, false);
     }
     bsp_display_unlock();
     return ESP_OK;
