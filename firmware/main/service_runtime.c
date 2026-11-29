@@ -26,7 +26,7 @@ typedef struct {
 
 static portMUX_TYPE service_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t worker;
-static service_link_t link;
+static service_link_t service_link;
 static nearic_registration_t latest_registration;
 static int64_t sampled_at;
 
@@ -57,7 +57,7 @@ static bool valid_registration_url(const char *url)
 static service_link_t read_link(void)
 {
     portENTER_CRITICAL(&service_lock);
-    service_link_t current = link;
+    service_link_t current = service_link;
     portEXIT_CRITICAL(&service_lock);
     return current;
 }
@@ -68,13 +68,13 @@ static void publish_registration(uint32_t generation, const nearic_registration_
     portENTER_CRITICAL(&service_lock);
     // An in-flight HTTPS response from a previous Wi-Fi connection cannot
     // replace the screen after setup starts or the device changes network.
-    if (link.online && link.generation == generation) {
+    if (service_link.online && service_link.generation == generation) {
         latest_registration = *registration;
         sampled_at = request_started;
         if (registration->phase >= NEARIC_REGISTRATION_REGISTERED ||
             (registration->revision[0] != '\0' &&
-             strcmp(registration->revision, link.renewal) != 0)) {
-            memset(link.renewal, 0, sizeof(link.renewal));
+             strcmp(registration->revision, service_link.renewal) != 0)) {
+            memset(service_link.renewal, 0, sizeof(service_link.renewal));
         }
     }
     portEXIT_CRITICAL(&service_lock);
@@ -164,12 +164,12 @@ void nearic_service_runtime_set_online(bool online)
         return;
     }
     portENTER_CRITICAL(&service_lock);
-    bool changed = online != link.online;
+    bool changed = online != service_link.online;
     if (changed) {
-        link.online = online;
-        ++link.generation;
+        service_link.online = online;
+        ++service_link.generation;
         explicit_bzero(&latest_registration, sizeof(latest_registration));
-        memset(link.renewal, 0, sizeof(link.renewal));
+        memset(service_link.renewal, 0, sizeof(service_link.renewal));
         sampled_at = 0;
     }
     portEXIT_CRITICAL(&service_lock);
@@ -205,10 +205,10 @@ void nearic_service_runtime_renew_code(void)
     nearic_registration_t current;
     portENTER_CRITICAL(&service_lock);
     read_registration(&current, now);
-    const bool requested = link.online && link.renewal[0] == '\0' &&
+    const bool requested = service_link.online && service_link.renewal[0] == '\0' &&
                            current.phase == NEARIC_REGISTRATION_CODE_EXPIRED;
     if (requested) {
-        memcpy(link.renewal, current.revision, sizeof(link.renewal));
+        memcpy(service_link.renewal, current.revision, sizeof(service_link.renewal));
     }
     portEXIT_CRITICAL(&service_lock);
     explicit_bzero(&current, sizeof(current));
