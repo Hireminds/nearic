@@ -63,6 +63,19 @@ idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$nearic_profile_dir/nearic-pilot.h" 
 после USB-подготовки и проверки времени. Для локальной сборки без сервиса
 оставьте `NEARIC_PILOT_PROFILE` пустым при конфигурации чистого каталога сборки.
 
+Сборочная станция может включить согласованную иллюстрацию для экрана «Мой BOX».
+Передайте абсолютный путь к локальному C-файлу LVGL 9.4, который определяет
+`const lv_image_dsc_t nearic_home_character`. Изображение должно укладываться в
+поле 296 × 155 px. Профиль и иллюстрацию можно передать в одной команде.
+
+```bash
+idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$nearic_profile_dir/nearic-pilot.h" \
+  -D "NEARIC_HOME_CHARACTER_SOURCE=$nearic_home_character_source" build
+```
+
+Без параметра `NEARIC_HOME_CHARACTER_SOURCE` действуют заголовок, статус и настройки.
+Для сборки с иллюстрацией используйте выделенный каталог сборки станции.
+
 ### Сборочный архив из CI
 
 Для PR из самого репозитория CI может собрать пилотный образ по открытым GitHub
