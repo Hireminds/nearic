@@ -71,10 +71,8 @@ static esp_err_t post_sync(const nearic_update_endpoint_t *endpoint, const char 
     }
 
     cJSON *json = output->snapshot;
-    const char *registration = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "registrationStatus"));
     const cJSON *command = cJSON_GetObjectItemCaseSensitive(json, "command");
-    if (output->http_status != 200 || registration == NULL ||
-        (strcmp(registration, "pending") != 0 && strcmp(registration, "registered") != 0) ||
+    if (output->http_status != 200 || !nearic_registration_parse(json, &output->registration) ||
         (command != NULL && !cJSON_IsNull(command) && !nearic_json_unique_keys(command))) {
         cJSON_Delete(json);
         output->snapshot = NULL;
@@ -141,6 +139,10 @@ static esp_err_t apply_update(nearic_service_ota_t *ota, const nearic_update_end
             return ESP_OK;
         }
         return nearic_update_acknowledge_rollback(ack);
+    }
+
+    if (output->registration.phase < NEARIC_REGISTRATION_REGISTERED) {
+        return discard_offer(ota);
     }
 
     const cJSON *offer = cJSON_GetObjectItemCaseSensitive(output->snapshot, "update");

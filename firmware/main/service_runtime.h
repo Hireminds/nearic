@@ -18,5 +18,7 @@ const nearic_pilot_profile_t *nearic_service_pilot_profile(void);
 // Call once from app_main. The profile and all referenced data must stay valid.
 esp_err_t nearic_service_runtime_start(const nearic_pilot_profile_t *profile);
 void nearic_service_runtime_set_online(bool online);
+// Reserve the link for local setup unless the verified OTA is being activated.
+bool nearic_service_runtime_begin_setup(void);
 void nearic_service_runtime_get_registration(nearic_registration_t *registration);
 void nearic_service_runtime_renew_code(void);

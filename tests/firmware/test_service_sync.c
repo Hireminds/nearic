@@ -1,0 +1,153 @@
+#include <assert.h>
+#include <string.h>
+
+#include "esp_app_desc.h"
+#include "service_sync.h"
+
+#define IMAGE_SHA "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define OFFER "\"update\":{\"version\":\"0.1.1\",\"size\":4096," \
+              "\"sha256\":\"" IMAGE_SHA "\",\"path\":\"/release/0.1.1.bin\"}"
+
+static const nearic_update_endpoint_t origin = { .access_token = "fixture-token" };
+static const char *response;
+static int status = 200;
+static bool report_pending;
+static unsigned downloads;
+static unsigned activations;
+static unsigned discards;
+
+const esp_app_desc_t *esp_app_get_description(void)
+{
+    static const esp_app_desc_t description = { .version = "0.1.0" };
+    return &description;
+}
+
+bool nearic_https_valid_endpoint(const nearic_update_endpoint_t *endpoint)
+{
+    return endpoint == &origin;
+}
+
+bool nearic_https_valid_path(const char *path)
+{
+    return path != NULL && strcmp(path, "/release/0.1.1.bin") == 0;
+}
+
+esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const char *path,
+                                const char *body, int *http_status, cJSON **reply)
+{
+    assert(endpoint == &origin && strcmp(path, "/device/v1/sync") == 0);
+    cJSON *request = cJSON_Parse(body);
+    assert(request != NULL);
+    const cJSON *report = cJSON_GetObjectItemCaseSensitive(request, "otaResult");
+    if (report_pending) {
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(report, "sha256")), IMAGE_SHA) == 0);
+    } else {
+        assert(cJSON_IsNull(report));
+    }
+    cJSON_Delete(request);
+    *http_status = status;
+    *reply = response == NULL ? NULL : cJSON_Parse(response);
+    return status == 200 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+esp_err_t nearic_update_read_rollback(uint8_t hash[NEARIC_UPDATE_SHA256_SIZE])
+{
+    if (!report_pending) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    const uint8_t pattern[] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    for (size_t i = 0; i < NEARIC_UPDATE_SHA256_SIZE; i += sizeof(pattern)) {
+        memcpy(hash + i, pattern, sizeof(pattern));
+    }
+    return ESP_OK;
+}
+
+esp_err_t nearic_update_acknowledge_rollback(const uint8_t hash[NEARIC_UPDATE_SHA256_SIZE])
+{
+    uint8_t expected[NEARIC_UPDATE_SHA256_SIZE];
+    assert(nearic_update_read_rollback(expected) == ESP_OK);
+    assert(memcmp(hash, expected, sizeof(expected)) == 0);
+    report_pending = false;
+    return ESP_OK;
+}
+
+esp_err_t nearic_update_download(const nearic_update_endpoint_t *endpoint, const char *path,
+                                 const nearic_update_image_t *image, esp_partition_subtype_t *slot,
+                                 int *http_status)
+{
+    assert(endpoint == &origin && nearic_https_valid_path(path));
+    assert(strcmp(image->version, "0.1.1") == 0 && image->size == 4096);
+    assert(image->sha256[0] == 0x01 && image->sha256[31] == 0xef);
+    ++downloads;
+    *slot = 1;
+    *http_status = 200;
+    return ESP_OK;
+}
+
+esp_err_t nearic_update_activate(void)
+{
+    ++activations;
+    return ESP_OK;
+}
+
+esp_err_t nearic_update_discard(void)
+{
+    ++discards;
+    return ESP_OK;
+}
+
+static bool permitted(void *context)
+{
+    return *(bool *)context;
+}
+
+static nearic_service_sync_output_t sync(nearic_service_ota_t *ota, const nearic_service_sync_input_t *input,
+                                         const char *snapshot, esp_err_t expected)
+{
+    response = snapshot;
+    nearic_service_sync_output_t output;
+    assert(nearic_service_sync(ota, &origin, input, &output) == expected);
+    cJSON_Delete(output.snapshot);
+    output.snapshot = NULL;
+    return output;
+}
+
+int main(void)
+{
+    const char registered_offer[] = "{\"registrationStatus\":\"registered\"," OFFER "}";
+    bool idle = true;
+    nearic_service_sync_input_t input = { .can_update = permitted, .context = &idle };
+    nearic_service_ota_t ota = {0};
+
+    sync(&ota, &input, "{\"registrationStatus\":\"pending\"," OFFER "}", ESP_OK);
+    sync(&ota, &input, "{\"registrationStatus\":\"registered\",\"registrationCode\":{}," OFFER "}", ESP_ERR_INVALID_RESPONSE);
+    sync(&ota, &input, "{\"registrationStatus\":\"registered\",\"command\":{}," OFFER "}", ESP_OK);
+    input.operation_result = cJSON_CreateObject();
+    sync(&ota, &input, registered_offer, ESP_OK);
+    cJSON_Delete((cJSON *)input.operation_result);
+    input.operation_result = NULL;
+    assert(downloads == 0 && activations == 0);
+
+    const nearic_service_sync_output_t staged = sync(&ota, &input, registered_offer, ESP_OK);
+    assert(ota.staged && !staged.reboot_ready && staged.file_status == 200 && downloads == 1);
+    idle = false;
+    assert(!sync(&ota, &input, registered_offer, ESP_OK).reboot_ready);
+    assert(ota.staged && activations == 0);
+
+    status = 403;
+    sync(&ota, &input, NULL, ESP_ERR_INVALID_RESPONSE);
+    assert(!ota.staged && discards == 1);
+    status = 200;
+    idle = true;
+
+    report_pending = true;
+    sync(&ota, &input, registered_offer, ESP_OK);
+    assert(report_pending && downloads == 1);
+    sync(&ota, &input, "{\"registrationStatus\":\"registered\",\"acknowledgedOtaSha256\":\"" IMAGE_SHA "\"," OFFER "}", ESP_OK);
+    assert(!report_pending && downloads == 1);
+
+    assert(!sync(&ota, &input, registered_offer, ESP_OK).reboot_ready);
+    assert(sync(&ota, &input, registered_offer, ESP_OK).reboot_ready);
+    assert(downloads == 2 && activations == 1 && !ota.staged);
+    return 0;
+}

@@ -110,10 +110,13 @@ void app_main(void)
     nearic_registration_t shown_registration = {0};
     while (true) {
         if (atomic_exchange(&wifi_setup_requested, false)) {
-            nearic_service_runtime_set_online(false);
-            error = nearic_provisioning_start();
-            if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(TAG, "Could not open Wi-Fi setup: %s", esp_err_to_name(error));
+            if (nearic_service_runtime_begin_setup()) {
+                error = nearic_provisioning_start();
+                if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) {
+                    ESP_LOGW(TAG, "Could not open Wi-Fi setup: %s", esp_err_to_name(error));
+                }
+            } else {
+                atomic_store(&wifi_setup_requested, true);
             }
         }
 

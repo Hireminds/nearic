@@ -6,6 +6,7 @@
 #include "device_bootstrap.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,9 +25,16 @@ enum {
 
 typedef struct {
     bool online;
+    bool activating;
     uint32_t generation;
     char renewal[sizeof(((nearic_registration_t *)0)->revision)];
 } service_link_t;
+
+typedef struct {
+    uint32_t generation;
+    const nearic_service_ota_t *ota;
+    bool reserved_activation;
+} update_context_t;
 
 static portMUX_TYPE service_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t worker;
@@ -66,6 +74,19 @@ static service_link_t read_link(void)
     return current;
 }
 
+static bool can_update(void *context)
+{
+    update_context_t *update = context;
+    portENTER_CRITICAL(&service_lock);
+    const bool allowed = service_link.online && service_link.generation == update->generation;
+    if (allowed && update->ota->staged) {
+        service_link.activating = true;
+        update->reserved_activation = true;
+    }
+    portEXIT_CRITICAL(&service_lock);
+    return allowed;
+}
+
 static void publish_registration(uint32_t generation, const nearic_registration_t *registration,
                                  int64_t request_started)
 {
@@ -86,7 +107,7 @@ static void publish_registration(uint32_t generation, const nearic_registration_
 
 static void poll_service(void *context)
 {
-    static const char *const capabilities[] = {"status", "pairing_display"};
+    static const char *const capabilities[] = {"status", "pairing_display", "ota"};
     const nearic_pilot_profile_t *profile = context;
     nearic_update_endpoint_t endpoint = profile->origin;
     nearic_device_grant_t grant = {0};
@@ -125,24 +146,35 @@ static void poll_service(void *context)
         latest_link = read_link();
         if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
             cJSON *result = nearic_service_status_result(&status, esp_app_get_description()->version);
+            update_context_t update = { .generation = current.generation, .ota = &ota };
             nearic_service_sync_input_t input = {
                 .capabilities = capabilities,
                 .capability_count = sizeof(capabilities) / sizeof(capabilities[0]),
                 .operation_result = result,
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
+                .can_update = can_update,
+                .context = &update,
             };
             nearic_service_sync_output_t output = {0};
             error = status.pending && result == NULL ? ESP_ERR_NO_MEM
                 : nearic_service_sync(&ota, &endpoint, &input, &output);
             cJSON_Delete(result);
-            if (error == ESP_OK && !nearic_registration_parse(output.snapshot, &registration)) {
-                error = ESP_ERR_INVALID_RESPONSE;
-            }
             latest_link = read_link();
-            if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
-                nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
+            if (error == ESP_OK) {
+                registration = output.registration;
+                if (latest_link.online && latest_link.generation == current.generation) {
+                    nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
+                }
             }
             cJSON_Delete(output.snapshot);
+            if (output.reboot_ready) {
+                esp_restart();
+            }
+            if (update.reserved_activation) {
+                portENTER_CRITICAL(&service_lock);
+                service_link.activating = false;
+                portEXIT_CRITICAL(&service_lock);
+            }
             if (output.http_status == 401 || output.http_status == 403) {
                 explicit_bzero(&grant, sizeof(grant));
                 status = (nearic_service_status_t){0};
@@ -183,24 +215,45 @@ esp_err_t nearic_service_runtime_start(const nearic_pilot_profile_t *profile)
                        tskIDLE_PRIORITY + 1, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
+static bool change_link(bool online)
+{
+    if (online == service_link.online) {
+        return false;
+    }
+    service_link.online = online;
+    ++service_link.generation;
+    explicit_bzero(&latest_registration, sizeof(latest_registration));
+    memset(service_link.renewal, 0, sizeof(service_link.renewal));
+    sampled_at = 0;
+    return true;
+}
+
 void nearic_service_runtime_set_online(bool online)
 {
     if (worker == NULL) {
         return;
     }
     portENTER_CRITICAL(&service_lock);
-    bool changed = online != service_link.online;
-    if (changed) {
-        service_link.online = online;
-        ++service_link.generation;
-        explicit_bzero(&latest_registration, sizeof(latest_registration));
-        memset(service_link.renewal, 0, sizeof(service_link.renewal));
-        sampled_at = 0;
-    }
+    const bool changed = change_link(online);
     portEXIT_CRITICAL(&service_lock);
     if (changed) {
         xTaskNotifyGive(worker);
     }
+}
+
+bool nearic_service_runtime_begin_setup(void)
+{
+    if (worker == NULL) {
+        return true;
+    }
+    portENTER_CRITICAL(&service_lock);
+    const bool allowed = !service_link.activating;
+    const bool changed = allowed && change_link(false);
+    portEXIT_CRITICAL(&service_lock);
+    if (changed) {
+        xTaskNotifyGive(worker);
+    }
+    return allowed;
 }
 
 static void read_registration(nearic_registration_t *registration, int64_t now)

@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test registration, service worker and BOX identity
+      - name: Test registration, service worker, BOX identity and OTA exchange
         shell: bash
         run: |
           cjson_dir=/opt/esp/idf/components/json/cJSON
@@ -38,6 +38,10 @@ jobs:
             firmware/main/service_runtime.c firmware/main/service_status.c \
             "${sources[@]}" -lm -o "$RUNNER_TEMP/nearic-service-runtime-test"
           "$RUNNER_TEMP/nearic-service-runtime-test"
+          cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_sync.c \
+            firmware/main/service_sync.c "${sources[@]}" \
+            -lm -o "$RUNNER_TEMP/nearic-service-sync-test"
+          "$RUNNER_TEMP/nearic-service-sync-test"
           mbedtls_dir=/opt/esp/idf/components/mbedtls/mbedtls
           make -C "$mbedtls_dir" -j2 lib
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \

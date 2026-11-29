@@ -5,6 +5,7 @@
 #include "device_access.h"
 #include "device_bootstrap.h"
 #include "esp_app_desc.h"
+#include "esp_system.h"
 #include "freertos/task.h"
 #include "service_runtime.h"
 #include "service_sync.h"
@@ -25,6 +26,11 @@ const esp_app_desc_t *esp_app_get_description(void)
 {
     static const esp_app_desc_t description = { .version = "0.1.0-fixture" };
     return &description;
+}
+
+void esp_restart(void)
+{
+    assert(false);
 }
 
 int xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
@@ -92,9 +98,10 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
                               nearic_service_sync_output_t *output)
 {
     assert(clock_calls == 2 && access_calls == 1);
-    assert(input->can_update == NULL && !ota->staged);
-    assert(input->capability_count == 2 && strcmp(input->capabilities[0], "status") == 0);
+    assert(input->can_update != NULL && !ota->staged);
+    assert(input->capability_count == 3 && strcmp(input->capabilities[0], "status") == 0);
     assert(strcmp(input->capabilities[1], "pairing_display") == 0);
+    assert(strcmp(input->capabilities[2], "ota") == 0);
     assert(strcmp(endpoint->access_token, "placeholder-grant") == 0);
     *output = (nearic_service_sync_output_t){ .http_status = 200 };
     switch (++sync_calls) {
@@ -110,11 +117,13 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         // Reconfigure the radio before this response is delivered.
         nearic_service_runtime_set_online(false);
         nearic_service_runtime_set_online(true);
+        assert(!input->can_update(input->context));
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"stale\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-stale\",\"bindingId\":\"stale\"}}");
         break;
     case 3:
         assert(input->renew_registration_code == NULL && input->operation_result == NULL);
+        assert(input->can_update(input->context));
         first_uptime_ms = now / 1000;
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"a\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"a\"}}");
@@ -141,6 +150,11 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         break;
     case 8:
         assert(input->operation_result == NULL);
+        // A failed activation must release the reservation for future setup.
+        ota->staged = true;
+        assert(input->can_update(input->context));
+        assert(!nearic_service_runtime_begin_setup());
+        ota->staged = false;
         second_uptime_ms = now / 1000;
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"b\"}}");
@@ -154,6 +168,7 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         assert(false);
     }
     assert(output->snapshot != NULL);
+    assert(nearic_registration_parse(output->snapshot, &output->registration));
     return ESP_OK;
 }
 
@@ -195,6 +210,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
         break;
     case 11:
         assert(sync_calls == 9 && clear_calls == 1 && delay == portMAX_DELAY);
+        assert(nearic_service_runtime_begin_setup());
         longjmp(finished, 1);
     default:
         assert(false);

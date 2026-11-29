@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cJSON.h"
+#include "registration.h"
 #include "update_download.h"
 
 typedef struct {
@@ -21,6 +22,7 @@ typedef struct {
 
 typedef struct {
     cJSON *snapshot;
+    nearic_registration_t registration;
     int http_status;
     int file_status;
     esp_err_t ota_error;
