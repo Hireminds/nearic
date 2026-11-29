@@ -7,9 +7,11 @@
 #define IMAGE_SHA "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #define OFFER "\"update\":{\"version\":\"0.1.1\",\"size\":4096," \
               "\"sha256\":\"" IMAGE_SHA "\",\"path\":\"/release/0.1.1.bin\"}"
+#define CHANGE_ID "00112233445566778899aabbccddeeff"
 
 static const nearic_update_endpoint_t origin = { .access_token = "fixture-token" };
 static const char *response;
+static const nearic_volume_change_t *expected_volume_change;
 static int status = 200;
 static bool report_pending;
 static unsigned downloads;
@@ -43,6 +45,18 @@ esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const
         assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(report, "sha256")), IMAGE_SHA) == 0);
     } else {
         assert(cJSON_IsNull(report));
+    }
+    const cJSON *volume = cJSON_GetObjectItemCaseSensitive(request, "volumeChange");
+    if (expected_volume_change != NULL) {
+        assert(cJSON_IsObject(volume));
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(volume, "id")),
+                      expected_volume_change->id) == 0);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(volume, "baseRevision")) ==
+               (double)expected_volume_change->base_revision);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(volume, "value")) ==
+               expected_volume_change->value);
+    } else {
+        assert(volume == NULL);
     }
     cJSON_Delete(request);
     *http_status = status;
@@ -112,8 +126,34 @@ static nearic_service_sync_output_t sync(nearic_service_ota_t *ota, const nearic
     return output;
 }
 
+static void test_volume_wire(void)
+{
+    nearic_service_ota_t ota = {0};
+    const nearic_volume_change_t change = {
+        .active = true, .id = CHANGE_ID, .value = 45, .base_revision = NEARIC_VOLUME_MAX_REVISION - 1,
+    };
+    expected_volume_change = &change;
+    const nearic_service_sync_input_t input = {.volume_change = &change};
+    const nearic_service_sync_output_t output = sync(&ota, &input,
+        "{\"registrationStatus\":\"registered\",\"volume\":{\"value\":45,\"revision\":9007199254740991},"
+        "\"volumeAck\":{\"id\":\"" CHANGE_ID "\",\"outcome\":\"applied\"}}", ESP_OK);
+    assert(output.volume_available && output.volume.value == 45 && output.volume.ack == NEARIC_VOLUME_APPLIED);
+    assert(output.volume.revision == NEARIC_VOLUME_MAX_REVISION && strcmp(output.volume.change_id, CHANGE_ID) == 0);
+    expected_volume_change = NULL;
+
+    const nearic_service_sync_input_t idle = {0};
+    assert(!sync(&ota, &idle, "{\"registrationStatus\":\"registered\"}", ESP_OK).volume_available);
+    assert(!sync(&ota, &idle,
+        "{\"registrationStatus\":\"registered\",\"volume\":{\"value\":48.5,\"revision\":1},\"volumeAck\":null}",
+        ESP_OK).volume_available);
+    assert(!sync(&ota, &idle,
+        "{\"registrationStatus\":\"registered\",\"volume\":{\"value\":50,\"value\":51,\"revision\":1},\"volumeAck\":null}",
+        ESP_OK).volume_available);
+}
+
 int main(void)
 {
+    test_volume_wire();
     const char registered_offer[] = "{\"registrationStatus\":\"registered\"," OFFER "}";
     bool idle = true;
     nearic_service_sync_input_t input = { .can_update = permitted, .context = &idle };
