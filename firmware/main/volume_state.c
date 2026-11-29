@@ -2,6 +2,13 @@
 
 #include <string.h>
 
+bool nearic_volume_valid_change_id(const char *change_id)
+{
+    const size_t id_digits = NEARIC_VOLUME_CHANGE_ID_SIZE - 1;
+    return change_id != NULL && strlen(change_id) == id_digits &&
+           strspn(change_id, "0123456789abcdef") == id_digits;
+}
+
 bool nearic_volume_set(nearic_volume_state_t *state, uint8_t value)
 {
     if (value > NEARIC_VOLUME_MAX || value == state->value) {
@@ -14,9 +21,8 @@ bool nearic_volume_set(nearic_volume_state_t *state, uint8_t value)
 
 bool nearic_volume_begin(nearic_volume_state_t *state, const char *change_id)
 {
-    const size_t id_digits = NEARIC_VOLUME_CHANGE_ID_SIZE - 1;
     if (!state->dirty || state->sent.active || state->revision >= NEARIC_VOLUME_MAX_REVISION ||
-        strlen(change_id) != id_digits || strspn(change_id, "0123456789abcdef") != id_digits) {
+        !nearic_volume_valid_change_id(change_id)) {
         return false;
     }
     state->sent.base_revision = state->revision;

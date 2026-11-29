@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "esp_app_desc.h"
+#include "volume_wire.h"
 
 static const char sync_path[] = "/device/v1/sync";
 static const char hex[] = "0123456789abcdef";
@@ -54,7 +55,9 @@ static char *make_request(const nearic_service_sync_input_t *input, const rollba
                  cJSON_Duplicate(input->operation_result, true)) &&
         add_json(json, "otaResult", make_rollback(report)) &&
         (input->renew_registration_code == NULL ||
-         cJSON_AddStringToObject(json, "renewRegistrationCode", input->renew_registration_code))) {
+         cJSON_AddStringToObject(json, "renewRegistrationCode", input->renew_registration_code)) &&
+        (input->volume_change == NULL ||
+         add_json(json, "volumeChange", nearic_volume_encode_change(input->volume_change)))) {
         body = cJSON_PrintUnformatted(json);
     }
     cJSON_Delete(json);
@@ -77,6 +80,9 @@ static esp_err_t post_sync(const nearic_update_endpoint_t *endpoint, const char 
         cJSON_Delete(json);
         output->snapshot = NULL;
         return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (output->registration.phase >= NEARIC_REGISTRATION_REGISTERED) {
+        output->volume_available = nearic_volume_parse_snapshot(json, &output->volume);
     }
     return ESP_OK;
 }

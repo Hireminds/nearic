@@ -3,6 +3,7 @@
 #include "cJSON.h"
 #include "registration.h"
 #include "update_download.h"
+#include "volume_state.h"
 
 typedef struct {
     bool staged;
@@ -16,6 +17,7 @@ typedef struct {
     int capability_count;
     const cJSON *operation_result;
     const char *renew_registration_code;
+    const nearic_volume_change_t *volume_change;
     bool (*can_update)(void *context);
     void *context;
 } nearic_service_sync_input_t;
@@ -23,6 +25,8 @@ typedef struct {
 typedef struct {
     cJSON *snapshot;
     nearic_registration_t registration;
+    nearic_volume_snapshot_t volume;
+    bool volume_available;
     int http_status;
     int file_status;
     esp_err_t ota_error;

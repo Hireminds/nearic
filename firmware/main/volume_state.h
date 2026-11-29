@@ -38,6 +38,7 @@ typedef struct {
     char change_id[NEARIC_VOLUME_CHANGE_ID_SIZE];
 } nearic_volume_snapshot_t;
 
+bool nearic_volume_valid_change_id(const char *change_id);
 bool nearic_volume_set(nearic_volume_state_t *state, uint8_t value);
 bool nearic_volume_begin(nearic_volume_state_t *state, const char *change_id);
 bool nearic_volume_reconcile(nearic_volume_state_t *state, const nearic_volume_snapshot_t *snapshot);
