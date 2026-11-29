@@ -2,7 +2,9 @@
 
 #include <string.h>
 
+#include "device_access.h"
 #include "device_bootstrap.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -102,9 +104,13 @@ static void poll_service(void *context)
             error = nearic_clock_sync(&profile->clock);
             time_verified = error == ESP_OK;
         }
+        service_link_t latest_link = read_link();
+        if (!latest_link.online || latest_link.generation != current.generation) {
+            continue;
+        }
         if (error == ESP_OK && endpoint.access_token == NULL) {
             int http_status;
-            error = nearic_device_get_access(&endpoint, NULL, &grant, &http_status);
+            error = nearic_device_get_access(&endpoint, &grant, &http_status);
             if (error == ESP_OK) {
                 endpoint.access_token = grant.access_token;
             }
@@ -112,7 +118,7 @@ static void poll_service(void *context)
 
         const int64_t started = esp_timer_get_time();
         nearic_registration_t registration = {0};
-        service_link_t latest_link = read_link();
+        latest_link = read_link();
         if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
             nearic_service_sync_input_t input = {
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
@@ -127,6 +133,10 @@ static void poll_service(void *context)
                 explicit_bzero(&grant, sizeof(grant));
                 endpoint.access_token = NULL;
                 grant_rejected = true;
+                const esp_err_t clear_error = nearic_device_access_clear();
+                if (clear_error != ESP_OK) {
+                    ESP_LOGW("nearic_service", "Could not clear the rejected grant: %s", esp_err_to_name(clear_error));
+                }
             }
         }
         publish_registration(current.generation, &registration, started);

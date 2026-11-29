@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test registration state and service worker
+      - name: Test registration, service worker and BOX identity
         shell: bash
         run: |
           cjson_dir=/opt/esp/idf/components/json/cJSON
@@ -37,6 +37,13 @@ jobs:
           cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_runtime.c \
             firmware/main/service_runtime.c "${sources[@]}" -lm -o "$RUNNER_TEMP/nearic-service-runtime-test"
           "$RUNNER_TEMP/nearic-service-runtime-test"
+          mbedtls_dir=/opt/esp/idf/components/mbedtls/mbedtls
+          make -C "$mbedtls_dir" -j2 lib
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_device_bootstrap.c firmware/main/device_bootstrap.c \
+            "$cjson_dir/cJSON.c" "$mbedtls_dir/library/libmbedcrypto.a" \
+            -lm -o "$RUNNER_TEMP/nearic-device-bootstrap-test"
+          "$RUNNER_TEMP/nearic-device-bootstrap-test"
 
       - name: Build for ESP32-S3
         shell: bash

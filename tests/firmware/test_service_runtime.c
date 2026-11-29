@@ -2,6 +2,7 @@
 #include <setjmp.h>
 #include <string.h>
 
+#include "device_access.h"
 #include "device_bootstrap.h"
 #include "freertos/task.h"
 #include "service_runtime.h"
@@ -15,6 +16,7 @@ static unsigned clock_calls;
 static unsigned access_calls;
 static unsigned sync_calls;
 static unsigned waits;
+static unsigned clear_calls;
 
 int xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
                 unsigned priority, TaskHandle_t *task)
@@ -50,15 +52,20 @@ esp_err_t nearic_clock_sync(const nearic_clock_source_t *source)
 }
 
 esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *origin,
-                                   const uint8_t enrollment[NEARIC_ENROLLMENT_SIZE],
                                    nearic_device_grant_t *grant, int *http_status)
 {
     assert(clock_calls == 2);
-    assert(enrollment == NULL && origin->access_token == NULL);
+    assert(origin->access_token == NULL);
     assert(strcmp(origin->host, "nearic.fixture.invalid") == 0);
     strcpy(grant->access_token, "placeholder-grant");
     *http_status = 0;
     ++access_calls;
+    return ESP_OK;
+}
+
+esp_err_t nearic_device_access_clear(void)
+{
+    ++clear_calls;
     return ESP_OK;
 }
 
@@ -78,7 +85,8 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
             "\"registrationCodeRevision\":\"revision-fixture\"}");
         break;
     case 2:
-        assert(strcmp(input->renew_registration_code, "revision-fixture") == 0);
+        assert(input->renew_registration_code != NULL &&
+               strcmp(input->renew_registration_code, "revision-fixture") == 0);
         // Reconfigure the radio before this response is delivered.
         nearic_service_runtime_set_online(false);
         nearic_service_runtime_set_online(true);
@@ -120,7 +128,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
         assert(sync_calls == 3 && registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
     case 5:
-        assert(sync_calls == 3 && delay == portMAX_DELAY);
+        assert(sync_calls == 3 && clear_calls == 1 && delay == portMAX_DELAY);
         longjmp(finished, 1);
     default:
         assert(false);
