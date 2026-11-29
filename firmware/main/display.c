@@ -20,8 +20,9 @@ LV_FONT_DECLARE(nearic_setup_bold)
 #define COLOR_ACCENT 0x73eed0
 #define COLOR_ON_ACCENT 0x05291f
 #define COLOR_ACTION 0x303634
-#define COLOR_SURFACE 0x202223
-#define COLOR_SOUND 0xffad74
+#define COLOR_SURFACE 0x202324
+#define COLOR_TRACK 0x48514c
+#define COLOR_SOUND 0xffad72
 
 static lv_obj_t *icon;
 static lv_obj_t *heading;
@@ -176,8 +177,10 @@ static void create_settings(lv_obj_t *screen)
     lv_obj_align(volume_up, LV_ALIGN_BOTTOM_RIGHT, -12, -9);
     volume_bar = lv_bar_create(card);
     lv_obj_set_size(volume_bar, 160, 8);
-    lv_obj_set_style_bg_color(volume_bar, lv_color_hex(COLOR_ACTION), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(volume_bar, lv_color_hex(COLOR_TRACK), LV_PART_MAIN);
     lv_obj_set_style_bg_color(volume_bar, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(volume_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_radius(volume_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
     lv_bar_set_range(volume_bar, 0, NEARIC_VOLUME_MAX);
     lv_obj_align(volume_bar, LV_ALIGN_BOTTOM_MID, 0, -27);
     if (request_action != NULL) {
