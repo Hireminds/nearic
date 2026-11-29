@@ -55,11 +55,29 @@ def exchange(port, device_id, operation_id, previous_key, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
-    parser.add_argument("--device-id", required=True, type=lambda value: canonical_field(value, 16))
-    parser.add_argument("--operation-id", required=True, type=lambda value: canonical_field(value, 16))
-    parser.add_argument("--previous-key-sha256", type=lambda value: canonical_field(value, 32))
+    identifier_fields = {
+        "--device-id": (16, True),
+        "--operation-id": (16, True),
+        "--previous-key-sha256": (32, False),
+    }
+    for name, (size, required) in identifier_fields.items():
+        parser.add_argument(name, required=required, type=lambda value, size=size: canonical_field(value, size))
     parser.add_argument("--timeout", default=30, type=int, choices=range(1, 91), metavar="1–90")
-    args = parser.parse_args()
+
+    # argparse treats a separate value starting with '-' as an option. Bind
+    # canonical identifiers to their flags before asking argparse to read them.
+    arguments = sys.argv[1:]
+    for index in reversed(range(len(arguments) - 1)):
+        name, value = arguments[index : index + 2]
+        field = identifier_fields.get(name)
+        if field is None or not value.startswith("-"):
+            continue
+        try:
+            canonical_field(value, field[0])
+        except argparse.ArgumentTypeError:
+            continue
+        arguments[index : index + 2] = [f"{name}={value}"]
+    args = parser.parse_args(arguments)
 
     try:
         import serial
