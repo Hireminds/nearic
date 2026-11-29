@@ -1,4 +1,6 @@
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include "display.h"
 #include "esp_app_desc.h"
@@ -13,6 +15,16 @@
 #include "update.h"
 
 static const char *TAG = "nearic";
+static atomic_bool wifi_setup_requested;
+
+static void wifi_setup_action(bool cancel)
+{
+    if (cancel) {
+        nearic_provisioning_cancel();
+    } else {
+        atomic_store(&wifi_setup_requested, true);
+    }
+}
 
 static void restart_unconfirmed_image(void *arg)
 {
@@ -22,7 +34,7 @@ static void restart_unconfirmed_image(void *arg)
 
 static esp_err_t check_startup(bool *configured)
 {
-    esp_err_t error = nearic_display_init(esp_app_get_description()->version);
+    esp_err_t error = nearic_display_init(esp_app_get_description()->version, wifi_setup_action);
     if (error == ESP_OK) {
         error = nvs_flash_init();
     }
@@ -77,19 +89,41 @@ void app_main(void)
         ESP_LOGW(TAG, "OTA journal unavailable: %s", esp_err_to_name(error));
     }
 
-    if (!configured) {
-        nearic_display_status("Wi-Fi setup required\nConnect USB");
-        return;
-    }
-
-    bool last_connected = false;
-    nearic_display_status("Connecting to Wi-Fi");
+    atomic_store(&wifi_setup_requested, !configured);
+    int shown_phase = -1;
+    bool shown_online = false;
+    bool shown_profile = false;
     while (true) {
-        bool connected = nearic_network_wait_for_address();
-        if (connected != last_connected &&
-            nearic_display_status(connected ? "Wi-Fi connected" : "Connecting to Wi-Fi") == ESP_OK) {
-            last_connected = connected;
+        if (atomic_exchange(&wifi_setup_requested, false)) {
+            error = nearic_provisioning_start();
+            if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "Could not open Wi-Fi setup: %s", esp_err_to_name(error));
+            }
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+
+        nearic_setup_status_t setup;
+        nearic_provisioning_get_status(&setup);
+        if (setup.phase == NEARIC_SETUP_CONNECTED) {
+            configured = true;
+        }
+        bool setting_up = setup.phase >= NEARIC_SETUP_OPENING && setup.phase <= NEARIC_SETUP_CLOSING;
+        bool online = !setting_up && nearic_network_poll_address();
+        if ((shown_phase != (int)setup.phase || shown_online != online || shown_profile != configured) &&
+            nearic_display_wifi(&setup, online, configured) == ESP_OK) {
+            shown_phase = setup.phase;
+            shown_online = online;
+            shown_profile = configured;
+        }
+        explicit_bzero(&setup, sizeof(setup));
+
+        // The radio and session controller have one owner, including during a
+        // blocking trial. The LVGL task can still cancel that trial.
+        error = nearic_provisioning_poll();
+        if (error != ESP_OK) {
+            ESP_LOGW(TAG, "Wi-Fi setup cleanup pending: %s", esp_err_to_name(error));
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(80));
+        }
     }
 }

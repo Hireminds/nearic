@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -505,18 +506,24 @@ esp_err_t nearic_network_init(bool *configured)
     return error;
 }
 
-bool nearic_network_wait_for_address(void)
+bool nearic_network_poll_address(void)
 {
+    static int64_t next_retry;
     if (!station_configured) {
         return false;
     }
-    if (!(xEventGroupGetBits(network_events) & WIFI_ASSOCIATED)) {
-        esp_wifi_connect();
-    }
-    wait_for_wifi_event(WIFI_HAS_ADDRESS, 5000);
     bool connected = station_has_address();
-    if (connected && settings_need_migration) {
-        migrate_verified_settings();
+    if (connected) {
+        next_retry = 0;
+        if (settings_need_migration) {
+            migrate_verified_settings();
+        }
+    } else {
+        int64_t now = esp_timer_get_time();
+        if (now >= next_retry && !(xEventGroupGetBits(network_events) & WIFI_ASSOCIATED)) {
+            esp_wifi_connect();
+            next_retry = now + INT64_C(5000000);
+        }
     }
     return connected;
 }

@@ -241,6 +241,40 @@ static esp_err_t reject_request(httpd_req_t *request, httpd_err_code_t error)
     return ESP_FAIL;
 }
 
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[] asm("_binary_index_html_end");
+extern const char setup_css_start[] asm("_binary_setup_css_start");
+extern const char setup_css_end[] asm("_binary_setup_css_end");
+extern const char setup_js_start[] asm("_binary_setup_js_start");
+extern const char setup_js_end[] asm("_binary_setup_js_end");
+
+typedef struct {
+    const char *start;
+    const char *end;
+    const char *content_type;
+} setup_asset_t;
+
+static setup_asset_t setup_index = { index_html_start, index_html_end, "text/html; charset=utf-8" };
+static setup_asset_t setup_style = { setup_css_start, setup_css_end, "text/css; charset=utf-8" };
+static setup_asset_t setup_script = { setup_js_start, setup_js_end, "text/javascript; charset=utf-8" };
+
+static esp_err_t send_setup_asset(httpd_req_t *request)
+{
+    if (!local_host(request)) {
+        return reject_request(request, HTTPD_403_FORBIDDEN);
+    }
+    if (request->content_len != 0) {
+        return reject_request(request, HTTPD_400_BAD_REQUEST);
+    }
+    const setup_asset_t *asset = request->user_ctx;
+    httpd_resp_set_type(request, asset->content_type);
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(request, "Content-Security-Policy",
+                       "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                       "base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    return httpd_resp_send(request, asset->start, asset->end - asset->start);
+}
+
 static esp_err_t send_status(httpd_req_t *request)
 {
     if (!local_host(request)) {
@@ -411,6 +445,9 @@ static esp_err_t request_connection(httpd_req_t *request)
 esp_err_t nearic_provisioning_start(void)
 {
     static const httpd_uri_t routes[] = {
+        { .uri = "/", .method = HTTP_GET, .handler = send_setup_asset, .user_ctx = &setup_index },
+        { .uri = "/setup.css", .method = HTTP_GET, .handler = send_setup_asset, .user_ctx = &setup_style },
+        { .uri = "/setup.js", .method = HTTP_GET, .handler = send_setup_asset, .user_ctx = &setup_script },
         { .uri = "/api/wifi", .method = HTTP_GET, .handler = send_status },
         { .uri = "/api/wifi/scan", .method = HTTP_POST, .handler = request_scan },
         { .uri = "/api/wifi/connect", .method = HTTP_POST, .handler = request_connection },
