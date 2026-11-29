@@ -83,7 +83,7 @@ jobs:
           NEARIC_PILOT_ROUGHTIME_PORT: ${{ vars.NEARIC_PILOT_ROUGHTIME_PORT }}
           NEARIC_PILOT_ROUGHTIME_KEY: ${{ vars.NEARIC_PILOT_ROUGHTIME_KEY }}
           NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS: ${{ vars.NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS }}
-          NEARIC_PILOT_VERSION: ${{ vars.NEARIC_PILOT_VERSION }}
+          NEARIC_PILOT_VERSION: '0.1.2-rc.1'
         run: |
           source /opt/esp/idf/export.sh
           nearic_ca_file="$RUNNER_TEMP/nearic-pilot-ca.pem"
@@ -142,7 +142,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != ''
         with:
-          name: nearic-box-unsigned-${{ github.sha }}-${{ github.run_attempt }}
+          name: nearic-box-rollback-test-only-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/nearic-box-unsigned.tar.gz
           if-no-files-found: error
           retention-days: 7

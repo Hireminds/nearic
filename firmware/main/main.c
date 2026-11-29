@@ -75,7 +75,8 @@ void app_main(void)
         error = check_startup(pending, &configured);
     }
     if (error == ESP_OK && pending) {
-        error = configured ? esp_ota_mark_app_valid_cancel_rollback() : ESP_ERR_INVALID_STATE;
+        ESP_LOGW(TAG, "OTA rollback qualification: rejecting the pending image");
+        error = ESP_ERR_INVALID_STATE;
     }
     if (startup_deadline != NULL) {
         esp_timer_stop(startup_deadline);
