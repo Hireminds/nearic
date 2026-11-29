@@ -8,6 +8,8 @@
 #include "freertos/FreeRTOS.h"
 
 #define SETUP_DURATION_US INT64_C(600000000)
+// The setup page normally polls every 900 ms.
+#define PHONE_PAGE_ACTIVITY_US INT64_C(5000000)
 #define MAX_SETUP_NETWORKS 16
 
 typedef struct {
@@ -20,6 +22,7 @@ typedef struct {
 static portMUX_TYPE setup_lock = portMUX_INITIALIZER_UNLOCKED;
 static nearic_setup_status_t session;
 static int64_t deadline;
+static int64_t phone_page_active_until;
 static bool cancelled;
 static nearic_setup_phase_t after_close;
 static wifi_sta_config_t pending;
@@ -48,8 +51,10 @@ static nearic_setup_phase_t close_requested(int64_t now)
 
 void nearic_provisioning_get_status(nearic_setup_status_t *status)
 {
+    int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&setup_lock);
     *status = session;
+    status->phone_page_active = now < phone_page_active_until;
     portEXIT_CRITICAL(&setup_lock);
 }
 
@@ -68,6 +73,7 @@ static void begin_close(nearic_setup_phase_t terminal)
 {
     portENTER_CRITICAL(&setup_lock);
     session.phase = NEARIC_SETUP_CLOSING;
+    phone_page_active_until = 0;
     after_close = terminal;
     explicit_bzero(&session.ap, sizeof(session.ap));
     explicit_bzero(&pending, sizeof(pending));
@@ -289,6 +295,9 @@ static esp_err_t send_status(httpd_req_t *request)
     nearic_setup_phase_t phase = session.phase;
     if (phase != NEARIC_SETUP_CLOSING && close_requested(now) != NEARIC_SETUP_IDLE) {
         phase = NEARIC_SETUP_CLOSING;
+    }
+    if (phase >= NEARIC_SETUP_SCANNING && phase <= NEARIC_SETUP_RETRY) {
+        phone_page_active_until = now + PHONE_PAGE_ACTIVITY_US;
     }
     int result = session.has_trial_result ? (int)session.trial_result : -1;
     uint16_t count = phase == NEARIC_SETUP_CLOSING ? 0 : network_count;
