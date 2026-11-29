@@ -136,6 +136,12 @@ static void change_volume(lv_event_t *event)
     show_volume(nearic_audio_volume_adjust(step));
 }
 
+static void test_sound(lv_event_t *event)
+{
+    (void)event;
+    nearic_audio_volume_test_sound();
+}
+
 static void create_settings(lv_obj_t *screen)
 {
     settings_button = settings_action(screen, LV_SYMBOL_SETTINGS, LV_FONT_DEFAULT, 44, 44, open_settings);
@@ -153,6 +159,8 @@ static void create_settings(lv_obj_t *screen)
     lv_obj_t *title = create_label(settings_panel, &nearic_setup_bold, COLOR_TEXT);
     lv_label_set_text(title, "Настройки");
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 68, 18);
+    lv_obj_t *test = settings_action(settings_panel, "Тест звука", &nearic_setup_regular, 98, 44, test_sound);
+    lv_obj_align(test, LV_ALIGN_TOP_RIGHT, -12, 6);
 
     lv_obj_t *card = lv_obj_create(settings_panel);
     lv_obj_remove_style_all(card);

@@ -1,5 +1,6 @@
 #include "audio_volume.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "bsp/esp-bsp.h"
@@ -8,6 +9,7 @@
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -206,4 +208,50 @@ void nearic_audio_volume_receive(const nearic_volume_snapshot_t *snapshot)
         save_volume(&next);
     }
     xSemaphoreGive(lock);
+}
+
+static atomic_bool playing_test_sound;
+
+static void play_test_sound(void *context)
+{
+    (void)context;
+    // A fixed 1 kHz PCM signal makes successive gain settings comparable.
+    static const int16_t cycle[16] = {
+        0, 500, 920, 1200, 1300, 1200, 920, 500,
+        0, -500, -920, -1200, -1300, -1200, -920, -500,
+    };
+    int16_t block[160];
+    for (size_t i = 0; i < sizeof(block) / sizeof(block[0]); ++i) {
+        block[i] = cycle[i % (sizeof(cycle) / sizeof(cycle[0]))];
+    }
+    esp_codec_dev_sample_info_t format = {
+        .sample_rate = 16000,
+        .channel = 1,
+        .bits_per_sample = 16,
+    };
+    xSemaphoreTake(lock, portMAX_DELAY);
+    int result = esp_codec_dev_open(speaker, &format);
+    if (result == ESP_CODEC_DEV_OK) {
+        for (unsigned i = 0; i < 15 && result == ESP_CODEC_DEV_OK; ++i) {
+            result = esp_codec_dev_write(speaker, block, sizeof(block));
+        }
+        vTaskDelay(pdMS_TO_TICKS(160));
+        esp_codec_dev_close(speaker);
+    }
+    xSemaphoreGive(lock);
+    if (result != ESP_CODEC_DEV_OK) {
+        ESP_LOGW(tag, "Hardware qualification sound failed: %d", result);
+    }
+    atomic_store(&playing_test_sound, false);
+    vTaskDelete(NULL);
+}
+
+void nearic_audio_volume_test_sound(void)
+{
+    if (!nearic_audio_volume_available() || atomic_exchange(&playing_test_sound, true)) {
+        return;
+    }
+    if (xTaskCreate(play_test_sound, "volume_test", 4096, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+        atomic_store(&playing_test_sound, false);
+    }
 }
