@@ -82,6 +82,7 @@ jobs:
           NEARIC_PILOT_ROUGHTIME_HOST: ${{ vars.NEARIC_PILOT_ROUGHTIME_HOST }}
           NEARIC_PILOT_ROUGHTIME_PORT: ${{ vars.NEARIC_PILOT_ROUGHTIME_PORT }}
           NEARIC_PILOT_ROUGHTIME_KEY: ${{ vars.NEARIC_PILOT_ROUGHTIME_KEY }}
+          NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS: ${{ vars.NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS }}
           NEARIC_PILOT_VERSION: ${{ vars.NEARIC_PILOT_VERSION }}
         run: |
           source /opt/esp/idf/export.sh
@@ -94,6 +95,7 @@ jobs:
             roughtime_host="${NEARIC_PILOT_ROUGHTIME_HOST:?Missing pilot Roughtime host}"
             roughtime_port="${NEARIC_PILOT_ROUGHTIME_PORT:?Missing pilot Roughtime port}"
             roughtime_key="${NEARIC_PILOT_ROUGHTIME_KEY:?Missing public pilot Roughtime key}"
+            roughtime_radius="${NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS:?Missing pilot Roughtime radius}"
             if [[ -n "$NEARIC_PILOT_VERSION" ]]; then
               version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
               [[ "$NEARIC_PILOT_VERSION" =~ $version_pattern && ${#NEARIC_PILOT_VERSION} -lt 32 ]]
@@ -106,12 +108,13 @@ jobs:
             roughtime_host=time.fixture.invalid
             roughtime_port=2002
             roughtime_key=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+            roughtime_radius=2
           fi
           python scripts/make-pilot-profile.py --output "$nearic_header" \
             --https-host "$https_host" --https-port 443 --https-ca "$nearic_ca_file" \
             --https-timeout-ms 5000 --roughtime-host "$roughtime_host" --roughtime-port "$roughtime_port" \
             --roughtime-root-key-hex "$roughtime_key" \
-            --roughtime-max-radius-seconds 2 --roughtime-max-round-trip-ms 2000 \
+            --roughtime-max-radius-seconds "$roughtime_radius" --roughtime-max-round-trip-ms 2000 \
             --registration-url "https://$https_host/box"
           idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$nearic_header" "${nearic_version_args[@]}" build
           test -s firmware/build/nearic.bin

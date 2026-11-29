@@ -70,7 +70,9 @@ Actions variables. `NEARIC_PILOT_HTTPS_HOST` включает этот режи�
 DNS-имя HTTPS origin на порту 443. Передайте PEM доверенного CA в
 `NEARIC_PILOT_CA_PEM`. Источник времени задают `NEARIC_PILOT_ROUGHTIME_HOST`,
 `NEARIC_PILOT_ROUGHTIME_PORT` и `NEARIC_PILOT_ROUGHTIME_KEY` с открытым ключом
-в hex. Необязательный `NEARIC_PILOT_VERSION` задаёт версию приложения.
+в hex. `NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS` задаёт допустимую
+неопределённость по фактическому радиусу источника. Необязательный
+`NEARIC_PILOT_VERSION` задаёт версию приложения.
 
 Успешный прогон публикует `nearic-box-unsigned-<SHA сборки>` с архивом
 `nearic-box-unsigned.tar.gz`. Внутри пять файлов сборки с путями из
