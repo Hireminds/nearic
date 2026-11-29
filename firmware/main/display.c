@@ -350,10 +350,15 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     case NEARIC_SETUP_SCANNING:
     case NEARIC_SETUP_READY:
     case NEARIC_SETUP_RETRY:
-        title = "Подключите телефон";
-        snprintf(details, sizeof(details), "Сеть  %s\nПароль  %s\nВ браузере  %s",
-                 setup->ap.ssid, setup->ap.password, setup->ap.address);
-        description = details;
+        if (setup->phone_page_active) {
+            title = "Настройка с телефона";
+            description = "Продолжите в браузере телефона";
+        } else {
+            title = "Подключите телефон";
+            snprintf(details, sizeof(details), "Сеть  %s\nПароль  %s\nВ браузере  %s",
+                     setup->ap.ssid, setup->ap.password, setup->ap.address);
+            description = details;
+        }
         button = configured ? "Отменить смену сети" : NULL;
         cancel = configured;
         break;
