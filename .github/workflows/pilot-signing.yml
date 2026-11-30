@@ -1,0 +1,45 @@
+name: Sign pilot USB firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['release/pilot.json']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nearic-pilot-release
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: firmware-pilot-signing
+    timeout-minutes: 10
+    container: espressif/idf@sha256:851f136a2c09cf17c13e952b9975606d7d1050be1480b1fd82c7ea4bce78cfb3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Sign and verify approved pilot build
+        shell: bash
+        env:
+          PILOT_SIGNING_KEY_PEM: ${{ secrets.PILOT_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key_file=$(mktemp /dev/shm/nearic-key.XXXXXXXX)
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s\n' "${PILOT_SIGNING_KEY_PEM:?Missing environment secret}" > "$key_file"
+          unset PILOT_SIGNING_KEY_PEM
+          source /opt/esp/idf/export.sh
+          python scripts/pilot-release.py --key "$key_file" --output "$RUNNER_TEMP/signed-pilot"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: nearic-pilot-signed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed-pilot/
+          if-no-files-found: error
+          retention-days: 30
