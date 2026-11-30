@@ -5,6 +5,7 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import getpass
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -52,20 +54,24 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def service_origin(origin):
+    uri = urllib.parse.urlsplit(origin)
+    if (
+        uri.scheme != "https"
+        or not uri.hostname
+        or uri.username is not None
+        or uri.password is not None
+        or uri.path not in ("", "/")
+        or uri.query
+        or uri.fragment
+    ):
+        raise ValueError("Expected HTTPS origin")
+    return origin.rstrip("/")
+
+
 class Service:
     def __init__(self, origin, token):
-        uri = urllib.parse.urlsplit(origin)
-        if (
-            uri.scheme != "https"
-            or not uri.hostname
-            or uri.username
-            or uri.password
-            or uri.path not in ("", "/")
-            or uri.query
-            or uri.fragment
-        ):
-            raise ValueError("Expected HTTPS origin")
-        self.origin = origin.rstrip("/")
+        self.origin = service_origin(origin)
         self.token = token
         self.http = urllib.request.build_opener(NoRedirect())
 
@@ -263,7 +269,7 @@ def prepare(service, port, public_key, db):
                 public_key,
             )
             print(
-                "Hold Config on the device through the reset after writing.", flush=True
+                "Удерживайте Config на колонке до перезапуска после записи.", flush=True
             )
             esptool.main(["--chip", "esp32s3", "write_flash", *args], esp=chip)
     finally:
@@ -311,10 +317,10 @@ def print_label(reply, output):
         drawing = Drawing(27 * mm, 27 * mm)
         drawing.add(qr)
         renderPDF.draw(drawing, pdf, 1 * mm, 1 * mm)
-        pdf.setFont("Helvetica-Bold", 14)
-        pdf.drawString(29 * mm, 17 * mm, "Nearic")
-        width = pdf.stringWidth(label["serial"], "Helvetica", 10)
-        pdf.setFont("Helvetica", min(10, 10 * 31 * mm / width))
+        pdf.setFont("Helvetica", 10)
+        pdf.drawString(29 * mm, 18 * mm, "Nearic")
+        width = pdf.stringWidth(label["serial"], "Helvetica-Bold", 16)
+        pdf.setFont("Helvetica-Bold", min(16, 16 * 31 * mm / width))
         pdf.drawString(29 * mm, 9 * mm, label["serial"])
         pdf.save()
         if output:
@@ -325,15 +331,15 @@ def print_label(reply, output):
 
 
 def main():
-    import keyring
-
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="nearic", description=__doc__)
     parser.add_argument(
         "--origin",
         default=os.environ.get("NEARIC_STATION_ORIGIN"),
         help="Nearic station service HTTPS origin",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    login = commands.add_parser("login", help="Save your Nearic station credentials")
+    login.add_argument("service_origin", nargs="?", help="Nearic service HTTPS origin")
     prepare_cmd = commands.add_parser("prepare")
     prepare_cmd.add_argument("--port")
     prepare_cmd.add_argument(
@@ -350,16 +356,55 @@ def main():
             help="Save label to PDF instead of submitting to the default printer",
         )
     args = parser.parse_args()
-    if not args.origin:
-        parser.error("Set NEARIC_STATION_ORIGIN or pass --origin")
+    try:
+        import keyring
+    except ModuleNotFoundError:
+        parser.exit(
+            1, "Сначала установите зависимости станции по инструкции в quickstart.md.\n"
+        )
     os.umask(0o077)
-    token = keyring.get_password("nearic-station", args.origin.rstrip("/"))
+    origin = getattr(args, "service_origin", None) or args.origin
+    if not origin:
+        origin = keyring.get_password("nearic-station-profile", "origin")
+    if not origin:
+        parser.error("Run ./nearic login https://YOUR-SERVICE first")
+    origin = service_origin(origin)
+    if args.command == "login":
+        if not sys.stdin.isatty():
+            parser.error("Open a terminal to enter the station token")
+        token = getpass.getpass("Служебный токен Nearic: ")
+        try:
+            binary(token, 32)
+        except ValueError:
+            parser.error("Проверьте формат служебного токена Nearic")
+        try:
+            identity = Service(origin, token).request("/station/v1/session")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                parser.exit(
+                    1,
+                    "Сервис отклонил служебный токен. Проверьте действующий допуск.\n",
+                )
+            raise
+        if not isinstance(identity, dict) or not all(
+            isinstance(identity.get(field), str)
+            and identity[field].isprintable()
+            and not identity[field].isspace()
+            for field in ("stationCode", "operatorName")
+        ):
+            raise ValueError("Unexpected station session response")
+        keyring.set_password("nearic-station", origin, token)
+        keyring.set_password("nearic-station-profile", "origin", origin)
+        print(f"Вход выполнен. Оператор — {identity['operatorName'].strip()}.")
+        print("Подключите колонку по USB и выполните ./nearic prepare.")
+        return
+    token = keyring.get_password("nearic-station", origin)
     if not token:
         parser.exit(
             1,
-            "Store the station token with python -m keyring set nearic-station ORIGIN first.\n",
+            "Run ./nearic login with the Nearic service origin first.\n",
         )
-    service = Service(args.origin, token)
+    service = Service(origin, token)
     if args.command == "label":
         binary(args.operation, 16)
         reply = service.request(f"{API}/{args.operation}/label")

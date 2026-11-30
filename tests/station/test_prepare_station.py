@@ -2,12 +2,13 @@ import hashlib
 import importlib.util
 import io
 import json
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+import urllib.error
 import zipfile
+from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
@@ -24,6 +25,63 @@ class StationTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.operation = station.b64(bytes(range(16)))
         self.device = station.b64(bytes(range(16, 32)))
+
+    def test_login_validates_token_once_and_prepare_reuses_saved_profile(self):
+        origin = "https://pilot.example"
+        token = station.b64(bytes(range(32)))
+        secrets = {}
+        session = {"stationCode": "workbench", "operatorName": "Operator A"}
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("getpass.getpass", return_value=token) as prompt,
+            patch("keyring.get_password", side_effect=lambda s, a: secrets.get((s, a))),
+            patch(
+                "keyring.set_password",
+                side_effect=lambda s, a, v: secrets.update({(s, a): v}),
+            ),
+            patch.object(
+                station.Service, "request", autospec=True, return_value=session
+            ) as request,
+            patch("sys.argv", ["nearic", "login", origin + "/"]),
+        ):
+            station.main()
+            service, path = request.call_args.args
+            self.assertEqual(
+                (service.origin, service.token, path),
+                (origin, token, "/station/v1/session"),
+            )
+            with (
+                patch(
+                    "sys.argv",
+                    ["nearic", "prepare", "--port", "usb", "--public-key", __file__],
+                ),
+                patch.object(Path, "home", return_value=self.work),
+                patch.object(station, "prepare") as prepare,
+                patch.object(station, "print_label"),
+            ):
+                station.main()
+                service = prepare.call_args.args[0]
+                self.assertEqual((service.origin, service.token), (origin, token))
+            prompt.assert_called_once()
+
+    def test_login_never_saves_rejected_token(self):
+        with (
+            patch("sys.argv", ["nearic", "login", "https://pilot.example"]),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("getpass.getpass", return_value=station.b64(bytes(range(32)))),
+            patch.object(
+                station.Service,
+                "request",
+                side_effect=urllib.error.HTTPError(
+                    "https://pilot.example", 401, "Unauthorized", {}, None
+                ),
+            ),
+            patch("keyring.set_password") as save,
+            self.assertRaises(SystemExit),
+        ):
+            station.main()
+        save.assert_not_called()
 
     def test_operation_survives_restart_and_is_bound_to_origin_and_board(self):
         path = self.work / "operations"
