@@ -26,6 +26,12 @@ esp_err_t nearic_device_prepare_usb_identity(const char *device_id, const char *
                                               const char *previous_key_sha256,
                                               nearic_device_public_identity_t *identity);
 
+// Physical station mode only. The digest argument uses base64url of the
+// signed application SHA-256. The device signs a domain-separated transcript.
+esp_err_t nearic_device_station_proof(const char *device_id, const char *operation_id,
+                                      const char *challenge_id, const char *nonce, const char *app_digest,
+                                      nearic_device_public_identity_t *identity, char proof[97]);
+
 // Use with trusted UTC, an active Wi-Fi radio and one service owner. A saved
 // grant belongs to the prepared identity. Save a newly issued grant before use.
 esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *endpoint,

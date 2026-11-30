@@ -283,6 +283,52 @@ esp_err_t nearic_device_prepare_usb_identity(const char *device_id, const char *
     return prepare_identity(&preparation, identity);
 }
 
+esp_err_t nearic_device_station_proof(const char *device_id, const char *operation_id,
+                                      const char *challenge_id, const char *nonce, const char *app_digest,
+                                      nearic_device_public_identity_t *identity, char proof[97])
+{
+    static const char domain[] = "nearic-station-prepare-v1";
+    struct {
+        uint8_t domain[sizeof(domain) - 1];
+        uint8_t device[16], operation[16], challenge_id[16], nonce[32], key_hash[32], app_hash[32];
+    } message;
+    memcpy(message.domain, domain, sizeof(message.domain));
+    if (identity == NULL || proof == NULL ||
+        !decode_url(device_id, message.device, sizeof(message.device)) ||
+        !decode_url(operation_id, message.operation, sizeof(message.operation)) ||
+        !decode_url(challenge_id, message.challenge_id, sizeof(message.challenge_id)) ||
+        !decode_url(nonce, message.nonce, sizeof(message.nonce)) ||
+        !decode_url(app_digest, message.app_hash, sizeof(message.app_hash))) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    proof[0] = '\0';
+    esp_err_t error = nearic_device_prepare_usb_identity(device_id, operation_id, "-", identity);
+    if (error != ESP_OK) {
+        return error;
+    }
+
+    mbedtls_pk_context key;
+    mbedtls_pk_init(&key);
+    identity_record_t record;
+    bool ready;
+    error = load_identity(&record, &key, &ready);
+    if (error == ESP_OK) {
+        uint8_t hash[32], signature[72];
+        size_t size = 0;
+        memcpy(message.key_hash, record.key_hash, sizeof(message.key_hash));
+        if (!ready || memcmp(record.preparation.device_id, message.device, sizeof(message.device)) != 0 ||
+            memcmp(record.preparation.operation_id, message.operation, sizeof(message.operation)) != 0 ||
+            mbedtls_sha256((const uint8_t *)&message, sizeof(message), hash, 0) != 0 ||
+            mbedtls_pk_sign(&key, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, sizeof(signature),
+                            &size, random_bytes, NULL) != 0 || !encode_url(signature, size, proof, 97)) {
+            error = ESP_FAIL;
+        }
+    }
+    explicit_bzero(&record, sizeof(record));
+    mbedtls_pk_free(&key);
+    return error;
+}
+
 static bool make_proof(mbedtls_pk_context *key, const cJSON *challenge, const char *id,
                        const char *device_id, const uint8_t *spki, size_t spki_size,
                        char *proof, size_t proof_size)

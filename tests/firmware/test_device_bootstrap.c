@@ -177,6 +177,47 @@ esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const
     return ESP_OK;
 }
 
+static void test_station(void)
+{
+    identity_size = 0;
+    char proof[97];
+    nearic_device_public_identity_t id;
+    assert(nearic_device_station_proof(encoded_id, challenges[0], challenges[1], "bad",
+                                       access_token, &id, proof) == ESP_ERR_INVALID_ARG);
+    assert(identity_size == 0);
+    assert(nearic_device_station_proof(encoded_id, challenges[0], challenges[1], access_token,
+                                       access_token, &id, proof) == ESP_OK);
+    static const char domain[] = "nearic-station-prepare-v1";
+    uint8_t spki[128], signature[72], hash[32];
+    size_t key_size = decode_fixture(id.public_key, spki, sizeof(spki));
+    size_t sig_size = decode_fixture(proof, signature, sizeof(signature));
+    uint8_t message[sizeof(domain)-1 + 16+16+16+32+32+32];
+    size_t start = sizeof(domain)-1;
+    memcpy(message, domain, start);
+    memcpy(message+start, raw_id, 16);
+    for (size_t i = 0; i < 32; ++i) {
+        message[start+16+i] = (uint8_t)i;
+    }
+    memset(message+start+48, 255, 32);
+    assert(mbedtls_sha256(spki, key_size, message+start+80, 0) == 0);
+    memset(message+start+112, 255, 32);
+    mbedtls_pk_context verifier;
+    mbedtls_pk_init(&verifier);
+    assert(mbedtls_pk_parse_public_key(&verifier, spki, key_size) == 0);
+    assert(mbedtls_sha256(message, sizeof(message), hash, 0) == 0);
+    assert(mbedtls_pk_verify(&verifier, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, sig_size) == 0);
+    message[sizeof(message)-1] ^= 1;
+    assert(mbedtls_sha256(message, sizeof(message), hash, 0) == 0);
+    assert(mbedtls_pk_verify(&verifier, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, sig_size) != 0);
+    nearic_device_public_identity_t again;
+    assert(nearic_device_station_proof(encoded_id, challenges[0], challenges[2], access_token,
+                                       access_token, &again, proof) == ESP_OK);
+    assert(strcmp(again.public_key, id.public_key) == 0);
+    assert(nearic_device_station_proof(challenges[0], challenges[0], challenges[2], access_token,
+                                       access_token, &again, proof) == ESP_ERR_INVALID_STATE);
+    mbedtls_pk_free(&verifier);
+}
+
 int main(void)
 {
     nearic_update_endpoint_t origin = { .host = "fixture.invalid", .ca_pem = "fixture" };
@@ -243,5 +284,6 @@ int main(void)
     identity_size = 0;
     assert(nearic_device_prepare_usb_identity(encoded_id, challenges[1], previous_hash, &replacement) == ESP_OK);
     assert(grant_size == 0 && strcmp(replacement.device_id, encoded_id) == 0);
+    test_station();
     return 0;
 }

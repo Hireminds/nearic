@@ -2,7 +2,6 @@ name: Firmware CI
 
 on:
   pull_request:
-    branches: [main]
   push:
     tags: ['v*']
 
@@ -178,6 +177,12 @@ jobs:
 
       - name: Run process tests
         run: python3 -B -m unittest discover -s tests/process -v
+
+      - name: Test the USB station and printable labels
+        run: |
+          python3 -m venv "$RUNNER_TEMP/nearic-station"
+          "$RUNNER_TEMP/nearic-station/bin/pip" install -r scripts/station-requirements.txt
+          "$RUNNER_TEMP/nearic-station/bin/python" -m unittest discover -s tests/station -v
 
       - name: Check patch whitespace
         run: git diff --check HEAD^ HEAD

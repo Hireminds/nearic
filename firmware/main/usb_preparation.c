@@ -12,6 +12,8 @@
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_timer.h"
+#include "esp_mac.h"
+#include "esp_app_desc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -69,8 +71,52 @@ static void send_error(const char *code)
     send_reply(response);
 }
 
+static bool station_frame(char *fields)
+{
+    char *rest = NULL;
+    char *parts[7];
+    for (size_t i = 0; i < 7; ++i) {
+        parts[i] = strtok_r(i == 0 ? fields : NULL, " ", &rest);
+        if (!parts[i]) {
+            send_error("invalid_request");
+            return false;
+        }
+    }
+    uint8_t mac[6];
+    if (strtok_r(NULL, " ", &rest) != NULL || esp_efuse_mac_get_default(mac) != ESP_OK) {
+        send_error("invalid_request");
+        return false;
+    }
+    char actual_mac[13];
+    snprintf(actual_mac, sizeof(actual_mac), "%02x%02x%02x%02x%02x%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    const char *version = esp_app_get_description()->version;
+    if (strcmp(actual_mac, parts[0]) != 0 || strcmp(version, parts[1]) != 0) {
+        send_error("board_or_version_mismatch");
+        return false;
+    }
+    nearic_device_public_identity_t identity;
+    char proof[97];
+    bootloader_random_enable();
+    esp_err_t error = nearic_device_station_proof(parts[2], parts[3], parts[4], parts[5],
+                                                 parts[6], &identity, proof);
+    bootloader_random_disable();
+    if (error != ESP_OK) {
+        send_error(error == ESP_ERR_INVALID_STATE ? "identity_conflict" : "station_request_failed");
+        return false;
+    }
+    char response[384];
+    snprintf(response, sizeof(response), "NEARIC_STATION_OK_V1 %s %s %s %s %s %s\n",
+             actual_mac, version, parts[2], parts[3], identity.public_key, proof);
+    return send_reply(response);
+}
+
 static bool prepare_from_frame(char *line)
 {
+    static const char station_prefix[] = "NEARIC_STATION_V1 ";
+    if (strncmp(line, station_prefix, sizeof(station_prefix) - 1) == 0) {
+        return station_frame(line + sizeof(station_prefix) - 1);
+    }
     static const char prefix[] = "NEARIC_PREPARE_V1 ";
     if (strncmp(line, prefix, sizeof(prefix) - 1) != 0) {
         return false;
@@ -127,7 +173,7 @@ void nearic_usb_prepare_if_requested(void)
     send_reply("NEARIC_PREPARATION_READY_V1\n");
 
     const int64_t deadline = esp_timer_get_time() + PREPARATION_WINDOW_MS * INT64_C(1000);
-    char line[128];
+    char line[256];
     size_t used = 0;
     bool invalid = false;
     bool prepared = false;
