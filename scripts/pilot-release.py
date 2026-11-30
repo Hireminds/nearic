@@ -72,7 +72,12 @@ def main():
         with zipfile.ZipFile(path, "x", zipfile.ZIP_DEFLATED) as archive:
             for name in OUTPUTS:
                 archive.write(bundle / name, name)
-        (args.output / "SHA256SUMS").write_text(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n")
+        bundle_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        (args.output / "SHA256SUMS").write_text(f"{bundle_hash}  {path.name}\n")
+        app = json.loads((bundle / "ota.json").read_text())
+        admission = {"model": "esp32-s3-box-3b", "version": version, "appSha256": app["sha256"],
+                     "appSize": app["size"], "bundleSha256": bundle_hash, "bundleSize": path.stat().st_size}
+        (args.output / "station-release.json").write_text(json.dumps(admission, indent=2) + "\n")
 
 
 if __name__ == "__main__":
