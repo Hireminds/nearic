@@ -340,6 +340,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     login = commands.add_parser("login", help="Save your Nearic station credentials")
     login.add_argument("service_origin", nargs="?", help="Nearic service HTTPS origin")
+    login.add_argument(
+        "--credential-stdin",
+        action="store_true",
+        help="Read the station credential issued by Nearic from a pipe",
+    )
     prepare_cmd = commands.add_parser("prepare")
     prepare_cmd.add_argument("--port")
     prepare_cmd.add_argument(
@@ -370,9 +375,23 @@ def main():
         parser.error("Run ./nearic login https://YOUR-SERVICE first")
     origin = service_origin(origin)
     if args.command == "login":
-        if not sys.stdin.isatty():
-            parser.error("Open a terminal to enter the station token")
-        token = getpass.getpass("Служебный токен Nearic: ")
+        if args.credential_stdin:
+            if sys.stdin.isatty():
+                parser.error("Передайте допуск через канал стандартного ввода")
+            payload = sys.stdin.read(4097)
+            if len(payload) > 4096:
+                parser.error("Слишком большой файл допуска")
+            try:
+                credential = json.loads(payload)
+            except ValueError:
+                parser.error("Не удалось прочитать допуск Nearic")
+            token = (
+                credential.get("stationToken") if isinstance(credential, dict) else None
+            )
+        else:
+            if not sys.stdin.isatty():
+                parser.error("Open a terminal to enter the station token")
+            token = getpass.getpass("Служебный токен Nearic: ")
         try:
             binary(token, 32)
         except ValueError:

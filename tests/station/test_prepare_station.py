@@ -83,6 +83,31 @@ class StationTests(unittest.TestCase):
             station.main()
         save.assert_not_called()
 
+    def test_import_uses_service_credential_without_prompting_or_printing_token(self):
+        token = station.b64(bytes(range(32)))
+        credential = io.StringIO(
+            json.dumps({"stationToken": token, "stationId": "pilot"})
+        )
+        with (
+            patch(
+                "sys.argv",
+                ["nearic", "login", "https://pilot.example", "--credential-stdin"],
+            ),
+            patch("sys.stdin", credential),
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+            patch("getpass.getpass") as prompt,
+            patch.object(
+                station.Service,
+                "request",
+                return_value={"stationCode": "pilot", "operatorName": "A"},
+            ),
+            patch("keyring.set_password") as save,
+        ):
+            station.main()
+        save.assert_any_call("nearic-station", "https://pilot.example", token)
+        prompt.assert_not_called()
+        self.assertNotIn(token, output.getvalue())
+
     def test_operation_survives_restart_and_is_bound_to_origin_and_board(self):
         path = self.work / "operations"
         with sqlite3.connect(path) as db:
