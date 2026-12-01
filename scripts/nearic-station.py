@@ -25,6 +25,7 @@ from pathlib import Path
 
 MODEL = "esp32-s3-box-3b"
 API = "/station/v1/preparations"
+PERSONAL_API = "/station/v2/preparations"
 LAYOUT = {
     "bootloader.bin": (0, 0x8000),
     "partition-table.bin": (0x8000, 0x1000),
@@ -70,7 +71,8 @@ def service_origin(origin):
 
 
 class Service:
-    def __init__(self, origin, token):
+    def __init__(self, origin, token, *, api=API):
+        self.api = api
         self.origin = service_origin(origin)
         self.token = token
         self.http = urllib.request.build_opener(NoRedirect())
@@ -104,6 +106,44 @@ def operation_for(db, origin, mac):
         return db.execute(
             "SELECT operation FROM preparation WHERE origin=? AND mac=?", (origin, mac)
         ).fetchone()[0]
+
+
+
+def reserve(service, db, mac):
+    suggested = operation_for(db, service.origin, mac)
+    body = {"operationId": suggested, "model": MODEL}
+    if service.api == API:
+        reply = service.request(API, body)
+        check_reply(reply, suggested)
+        return reply
+
+    hardware = {"kind": "esp32-base-mac", "value": mac}
+    # Keep legacy journal entries intact. A new PC can discover the same reservation.
+    with db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS personal_preparation("
+            "origin TEXT, mac TEXT, operation TEXT, device TEXT, "
+            "PRIMARY KEY(origin, mac), UNIQUE(origin, operation), UNIQUE(origin, device))"
+        )
+    previous = db.execute(
+        "SELECT operation, device FROM personal_preparation WHERE origin=? AND mac=?",
+        (service.origin, mac),
+    ).fetchone()
+    if previous:
+        body["operationId"] = previous[0]
+    reply = service.request(PERSONAL_API, {**body, "hardwareId": hardware})
+    if reply.get("hardwareId") != hardware or reply.get("status") not in ("reserved", "ready"):
+        raise ValueError("Reservation does not match the connected board")
+    operation = reply["operationId"]
+    binary(operation, 16)
+    device = check_reply(reply, previous[0] if previous else operation, previous[1] if previous else None)
+    if previous is None:
+        with db:
+            db.execute(
+                "INSERT INTO personal_preparation(origin, mac, operation, device) VALUES(?,?,?,?)",
+                (service.origin, mac, operation, device),
+            )
+    return reply
 
 
 def check_reply(reply, operation, device=None):
@@ -241,10 +281,9 @@ def prepare(service, port, public_key, db):
         if (chip.flash_id() >> 16) != 0x18:
             raise ValueError("Expected supported ESP32-S3 board with 16 MB flash")
         mac = bytes(chip.read_mac()).hex()
-        operation = operation_for(db, service.origin, mac)
-        reply = service.request(API, {"operationId": operation, "model": MODEL})
-        device = check_reply(reply, operation)
-        path = f"{API}/{operation}"
+        reply = reserve(service, db, mac)
+        operation, device = reply["operationId"], reply["deviceId"]
+        path = f"{service.api}/{operation}"
         print("Operation", operation, flush=True)
         if reply["status"] == "ready":
             chip.hard_reset()
@@ -407,7 +446,16 @@ def main():
         except ValueError:
             parser.error("Проверьте формат служебного токена Nearic")
         try:
-            identity = Service(origin, token).request("/station/v1/session")
+            service = Service(origin, token)
+            try:
+                identity = service.request("/station/v2/session")
+                personal = True
+            except urllib.error.HTTPError as exc:
+                # Existing station tokens keep their v1 permissions.
+                if exc.code not in (401, 404):
+                    raise
+                identity = service.request("/station/v1/session")
+                personal = False
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
                 parser.exit(
@@ -419,10 +467,10 @@ def main():
             isinstance(identity.get(field), str)
             and identity[field].isprintable()
             and not identity[field].isspace()
-            for field in ("stationCode", "operatorName")
+            for field in (("operatorName",) if personal else ("stationCode", "operatorName"))
         ):
             raise ValueError("Unexpected station session response")
-        keyring.set_password("nearic-station", origin, token)
+        keyring.set_password("nearic-station", origin, "v2:" + token if personal else token)
         keyring.set_password("nearic-station-profile", "origin", origin)
         print(f"Вход выполнен. Оператор — {identity['operatorName'].strip()}.")
         print("Подключите колонку по USB и выполните ./nearic prepare.")
@@ -433,10 +481,13 @@ def main():
             1,
             "Run ./nearic login with the Nearic service origin first.\n",
         )
-    service = Service(origin, token)
+    if token.startswith("v2:"):
+        service = Service(origin, token[3:], api=PERSONAL_API)
+    else:
+        service = Service(origin, token)
     if args.command == "label":
         binary(args.operation, 16)
-        reply = service.request(f"{API}/{args.operation}/label")
+        reply = service.request(f"{service.api}/{args.operation}/label")
         check_reply(reply, args.operation)
     else:
         folder = Path.home() / ".nearic-station"

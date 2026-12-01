@@ -30,7 +30,7 @@ class StationTests(unittest.TestCase):
         origin = "https://pilot.example"
         token = station.b64(bytes(range(32)))
         secrets = {}
-        session = {"stationCode": "workbench", "operatorName": "Operator A"}
+        session = {"operatorName": "Operator A"}
         with (
             patch.dict("os.environ", {}, clear=True),
             patch("sys.stdin.isatty", return_value=True),
@@ -49,7 +49,7 @@ class StationTests(unittest.TestCase):
             service, path = request.call_args.args
             self.assertEqual(
                 (service.origin, service.token, path),
-                (origin, token, "/station/v1/session"),
+                (origin, token, "/station/v2/session"),
             )
             with (
                 patch(
@@ -62,7 +62,7 @@ class StationTests(unittest.TestCase):
             ):
                 station.main()
                 service = prepare.call_args.args[0]
-                self.assertEqual((service.origin, service.token), (origin, token))
+                self.assertEqual((service.origin, service.token, service.api), (origin, token, station.PERSONAL_API))
             prompt.assert_called_once()
 
     def test_login_never_saves_rejected_token(self):
@@ -99,7 +99,10 @@ class StationTests(unittest.TestCase):
             patch.object(
                 station.Service,
                 "request",
-                return_value={"stationCode": "pilot", "operatorName": "A"},
+                side_effect=[
+                    urllib.error.HTTPError("https://pilot.example", 401, "Unauthorized", {}, None),
+                    {"stationCode": "pilot", "operatorName": "A"},
+                ],
             ),
             patch("keyring.set_password") as save,
         ):
@@ -124,6 +127,56 @@ class StationTests(unittest.TestCase):
                 original, station.operation_for(db, "https://one.example", "456")
             )
         db.close()
+
+    def test_second_operator_discovers_operation_on_another_computer(self):
+        mac = "001122334455"
+        hardware = {"kind": "esp32-base-mac", "value": mac}
+        service = Mock(origin="https://nearic.example", api=station.PERSONAL_API)
+        record = {}
+
+        def reservation(path, body):
+            self.assertEqual(path, station.PERSONAL_API)
+            self.assertEqual(body["hardwareId"], hardware)
+            if not record:
+                record.update(operationId=body["operationId"], deviceId=self.device,
+                              hardwareId=hardware, status="reserved")
+            return dict(record)
+
+        service.request.side_effect = reservation
+        for computer in ("first", "second"):
+            db = sqlite3.connect(self.work / computer)
+            self.addCleanup(db.close)
+            first = station.reserve(service, db, mac)
+            proposed = service.request.call_args.args[1]["operationId"]
+            if computer == "second":
+                self.assertNotEqual(proposed, record["operationId"])
+            self.assertEqual(first["operationId"], record["operationId"])
+            self.assertEqual(station.reserve(service, db, mac), first)
+            self.assertEqual(service.request.call_args.args[1]["operationId"], record["operationId"])
+
+        service.request.side_effect = None
+        for change in ({"operationId": self.device}, {"deviceId": self.operation},
+                       {"hardwareId": {"kind": "esp32-base-mac", "value": "aabbccddeeff"}}):
+            service.request.return_value = {**record, **change}
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                station.reserve(service, db, mac)
+
+    def test_ready_personal_reservation_prints_existing_label_without_writing(self):
+        chip = Mock(CHIP_NAME="ESP32-S3")
+        chip.flash_id.return_value = 0x180000
+        chip.read_mac.return_value = bytes(range(6))
+        service = Mock(origin="https://nearic.example", api=station.PERSONAL_API)
+        label = {"operationId": self.operation, "deviceId": self.device,
+                 "status": "ready", "label": {"serial": "NR-0000000001", "qrPayload": self.device}}
+        service.request.side_effect = [
+            {**label, "hardwareId": {"kind": "esp32-base-mac", "value": bytes(range(6)).hex()}}, label,
+        ]
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        with patch("esptool.detect_chip", return_value=chip), patch("esptool.main") as flash:
+            self.assertEqual(station.prepare(service, "usb", None, db), label)
+            flash.assert_not_called()
+        self.assertEqual(service.request.call_args.args[0], f"{station.PERSONAL_API}/{self.operation}/label")
 
     def test_reprint_accepts_a_dash_prefixed_operation_without_usb(self):
         output = self.work / "label.pdf"
@@ -151,7 +204,7 @@ class StationTests(unittest.TestCase):
         chip = Mock(CHIP_NAME="ESP32-S3")
         chip.flash_id.return_value = 0x180000
         chip.read_mac.return_value = bytes(range(6))
-        service = Mock(origin="https://station.example")
+        service = Mock(origin="https://station.example", api=station.API)
         path = f"{station.API}/{self.operation}"
         reservation = {
             "operationId": self.operation,
