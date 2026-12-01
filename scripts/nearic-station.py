@@ -330,6 +330,14 @@ def print_label(reply, output):
     print("Serial", label["serial"], "deviceId", device)
 
 
+class StationCommandParser(argparse.ArgumentParser):
+    def _parse_optional(self, arg_string):
+        # A canonical 16-byte operation ID can start with '-', '-h' or '--'.
+        if self.prog == "nearic label" and re.fullmatch(r"-[A-Za-z0-9_-]{20}[AQgw]", arg_string):
+            return None
+        return super()._parse_optional(arg_string)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="nearic", description=__doc__)
     parser.add_argument(
@@ -337,7 +345,7 @@ def main():
         default=os.environ.get("NEARIC_STATION_ORIGIN"),
         help="Nearic station service HTTPS origin",
     )
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=StationCommandParser)
     login = commands.add_parser("login", help="Save your Nearic station credentials")
     login.add_argument("service_origin", nargs="?", help="Nearic service HTTPS origin")
     login.add_argument(

@@ -125,6 +125,28 @@ class StationTests(unittest.TestCase):
             )
         db.close()
 
+    def test_reprint_accepts_a_dash_prefixed_operation_without_usb(self):
+        output = self.work / "label.pdf"
+        for prefix in ("-A", "-h", "--"):
+            operation = prefix + "A" * 20
+            reply = {"operationId": operation, "deviceId": self.device}
+            for args in (
+                [operation],
+                [operation, "--pdf", str(output)],
+                ["--pdf", str(output), operation],
+                ["--", operation],
+            ):
+                with (
+                    self.subTest(args=args),
+                    patch("sys.argv", ["nearic", "--origin", "https://pilot.example", "label", *args]),
+                    patch("keyring.get_password", return_value="test-token"),
+                    patch.object(station.Service, "request", return_value=reply) as request,
+                    patch.object(station, "print_label") as label,
+                ):
+                    station.main()
+                    request.assert_called_once_with(f"{station.API}/{operation}/label")
+                    label.assert_called_once_with(reply, output if "--pdf" in args else None)
+
     def test_bad_label_never_enters_print_queue(self):
         result = {
             "status": "ready",
