@@ -268,12 +268,14 @@ def prepare(service, port, public_key, db):
                 Path(temp),
                 public_key,
             )
-            print(
-                "Удерживайте Config на колонке до перезапуска после записи.", flush=True
+            print("Отпустите Config. Дождитесь подсказки после перезапуска.", flush=True)
+            esptool.main(
+                ["--chip", "esp32s3", "--after", "hard_reset", "write_flash", *args],
+                esp=chip,
             )
-            esptool.main(["--chip", "esp32s3", "write_flash", *args], esp=chip)
     finally:
         chip._port.close()
+    print("Нажмите и удерживайте Config до появления экрана подготовки по USB.", flush=True)
     challenge = service.request(path + "/challenge", {})
     binary(challenge["challengeId"], 16)
     binary(challenge["challenge"], 32)

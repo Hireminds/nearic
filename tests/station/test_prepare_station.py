@@ -8,7 +8,7 @@ import unittest
 import urllib.error
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(
@@ -146,6 +146,52 @@ class StationTests(unittest.TestCase):
                     station.main()
                     request.assert_called_once_with(f"{station.API}/{operation}/label")
                     label.assert_called_once_with(reply, output if "--pdf" in args else None)
+
+    def test_config_prompt_follows_successful_flash_reset_before_network_challenge(self):
+        chip = Mock(CHIP_NAME="ESP32-S3")
+        chip.flash_id.return_value = 0x180000
+        chip.read_mac.return_value = bytes(range(6))
+        service = Mock(origin="https://station.example")
+        path = f"{station.API}/{self.operation}"
+        reservation = {
+            "operationId": self.operation,
+            "deviceId": self.device,
+            "status": "reserved",
+            "release": {"version": "0.1.2", "bundle": {"path": path + "/bundle"}},
+        }
+        for write_fails in (False, True):
+            with self.subTest(write_fails=write_fails):
+                output = io.StringIO()
+
+                def flash(arguments, esp):
+                    self.assertIs(esp, chip)
+                    self.assertIn("Отпустите Config", output.getvalue())
+                    self.assertNotIn("Нажмите", output.getvalue())
+                    self.assertEqual(arguments[arguments.index("--after") + 1], "hard_reset")
+                    if write_fails:
+                        raise OSError("flash interrupted")
+
+                def request(route, *args, **kwargs):
+                    if route == station.API:
+                        return reservation
+                    if route == path + "/bundle":
+                        return b"fixture"
+                    self.assertEqual(route, path + "/challenge")
+                    self.assertIn("Нажмите и удерживайте Config", output.getvalue())
+                    raise TimeoutError("challenge delayed")
+
+                service.request.side_effect = request
+                with (
+                    patch("sys.stdout", output),
+                    patch("esptool.detect_chip", return_value=chip),
+                    patch("esptool.main", side_effect=flash),
+                    patch.object(station, "verify_bundle", return_value=[]),
+                    patch.object(station, "operation_for", return_value=self.operation),
+                    self.assertRaisesRegex(OSError, "flash interrupted" if write_fails else "challenge delayed"),
+                ):
+                    station.prepare(service, "test-port", self.work / "public.pem", None)
+                if write_fails:
+                    self.assertNotIn("Нажмите", output.getvalue())
 
     def test_bad_label_never_enters_print_queue(self):
         result = {
