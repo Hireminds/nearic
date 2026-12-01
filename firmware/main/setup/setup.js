@@ -20,8 +20,8 @@ const errors = {
   3: 'Сеть стала недоступна. Выберите другую или обновите список.',
   4: 'Не удалось подключиться. Проверьте сеть и повторите.',
   5: 'Не удалось сохранить сеть. Попробуйте ещё раз.',
-  6: 'Не удалось подтвердить сохранение сети. Проверьте экран BOX.',
-  8: 'Не удалось вернуться в прежнюю сеть. Проверьте экран BOX.',
+  6: 'Не удалось подтвердить сохранение сети. Проверьте экран Nearic.',
+  8: 'Не удалось вернуться в прежнюю сеть. Проверьте экран Nearic.',
 };
 
 function showView(id) {
@@ -116,20 +116,20 @@ function renderPassword() {
 
 function render() {
   if (!reachable && (connecting || status?.state === 'closing' || status?.state === 'connected')) {
-    showProgress('Продолжите на BOX',
-      'Если на экране BOX появился QR-код, верните телефон в сеть с интернетом и отсканируйте его.');
+    showProgress('Продолжите на Nearic',
+      'Если на экране Nearic появился QR-код, верните телефон в сеть с интернетом и отсканируйте его.');
   } else if (!reachable) {
-    showProgress('Вернитесь в сеть BOX',
-      'Подключите телефон к временной сети BOX. Страница обновится автоматически.');
+    showProgress('Вернитесь в сеть Nearic',
+      'Подключите телефон к временной сети Nearic. Страница обновится автоматически.');
   } else if (connecting || status?.state === 'connecting') {
-    showProgress('Подключаем BOX…', selected ? networkName(selected) : 'Проверьте следующий шаг на колонке.');
+    showProgress('Подключаем Nearic…', selected ? networkName(selected) : 'Проверьте следующий шаг на колонке.');
   } else if (!status || status.state === 'opening' || status.state === 'scanning') {
     showProgress('Ищем сети Wi-Fi…', 'Доступные сети появятся здесь.');
   } else if (status.state === 'ready' || status.state === 'retry') {
     if (selected && status.networks.some(network => network.id === selected.id)) renderPassword();
     else renderNetworks();
   } else {
-    showProgress('Продолжите на BOX', 'Следующий шаг появится на колонке.');
+    showProgress('Продолжите на Nearic', 'Следующий шаг появится на колонке.');
   }
 }
 

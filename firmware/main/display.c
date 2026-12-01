@@ -222,7 +222,7 @@ static void create_home(lv_obj_t *screen)
     lv_obj_remove_flag(home_panel, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *title = create_label(home_panel, &nearic_setup_bold, COLOR_TEXT);
-    lv_label_set_text(title, "Мой BOX");
+    lv_label_set_text(title, "Мой Nearic");
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 12, 6);
     home_connection = create_label(home_panel, &nearic_setup_regular, COLOR_SUCCESS);
     lv_obj_align(home_connection, LV_ALIGN_TOP_RIGHT, -12, 6);
@@ -524,7 +524,7 @@ esp_err_t nearic_display_registration(const nearic_registration_t *registration,
     lv_obj_set_style_text_line_space(status_label, 0, 0);
 
     if ((ready || expired) && url != NULL) {
-        lv_label_set_text(heading, "Добавьте BOX в Nearic");
+        lv_label_set_text(heading, "Добавьте Nearic");
         if (qr_url != url && lv_qrcode_update(registration_qr, url, strlen(url)) == LV_RESULT_OK) {
             qr_url = url;
         }

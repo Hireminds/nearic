@@ -169,7 +169,7 @@ void nearic_usb_prepare_if_requested(void)
     if (usb_serial_jtag_driver_install(&driver) != ESP_OK) {
         return;
     }
-    nearic_display_status("Подготовка BOX по USB");
+    nearic_display_status("Подготовка Nearic по USB");
     send_reply("NEARIC_PREPARATION_READY_V1\n");
 
     const int64_t deadline = esp_timer_get_time() + PREPARATION_WINDOW_MS * INT64_C(1000);
