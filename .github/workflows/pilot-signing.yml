@@ -1,10 +1,19 @@
 name: Sign pilot USB firmware
+run-name: ${{ github.event_name == 'pull_request' && 'Verify station and rollback test firmware' || inputs.purpose == 'rollback-test' && 'Sign hardware rollback test' || 'Sign pilot USB firmware' }}
 
 on:
   pull_request:
     branches: [main]
     paths: ['release/**', 'scripts/pilot-release.py', 'scripts/package-box-release.py', '.github/workflows/pilot-signing.yml']
   workflow_dispatch:
+    inputs:
+      purpose:
+        description: Firmware to sign
+        type: choice
+        options:
+          - station
+          - rollback-test
+        default: station
   push:
     branches: [main]
     paths: ['release/pilot.json']
@@ -13,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nearic-pilot-release-${{ github.ref }}
+  group: nearic-pilot-release-${{ github.ref }}${{ inputs.purpose == 'rollback-test' && '-rollback-test' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -37,6 +46,9 @@ jobs:
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$key_file"
           openssl pkey -in "$key_file" -pubout -out "$RUNNER_TEMP/test.pub"
           python scripts/pilot-release.py --key "$key_file" --public-key "$RUNNER_TEMP/test.pub" --output "$RUNNER_TEMP/test-bundle"
+          test -f "$RUNNER_TEMP/test-bundle/station-release.json"
+          python scripts/pilot-release.py --purpose rollback-test --key "$key_file" --public-key "$RUNNER_TEMP/test.pub" --output "$RUNNER_TEMP/rollback-test"
+          test ! -e "$RUNNER_TEMP/rollback-test/station-release.json"
           if python scripts/pilot-release.py --key "$key_file" --output "$RUNNER_TEMP/wrong"; then exit 1; fi
 
   sign:
@@ -53,6 +65,7 @@ jobs:
         shell: bash
         env:
           PILOT_SIGNING_KEY_PEM: ${{ secrets.PILOT_SIGNING_KEY_PEM }}
+          RELEASE_PURPOSE: ${{ inputs.purpose || 'station' }}
         run: |
           set -eo pipefail
           umask 077
@@ -61,10 +74,10 @@ jobs:
           printf '%s\n' "${PILOT_SIGNING_KEY_PEM:?Missing environment secret}" > "$key_file"
           unset PILOT_SIGNING_KEY_PEM
           source /opt/esp/idf/export.sh
-          python scripts/pilot-release.py --key "$key_file" --output "$RUNNER_TEMP/signed-pilot"
+          python scripts/pilot-release.py --purpose "$RELEASE_PURPOSE" --key "$key_file" --output "$RUNNER_TEMP/signed-pilot"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: nearic-pilot-signed-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.purpose == 'rollback-test' && 'nearic-rollback-test' || 'nearic-pilot-signed' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/signed-pilot/
           if-no-files-found: error
           retention-days: 30

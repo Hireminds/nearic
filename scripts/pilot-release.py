@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the pinned USB build and package the pilot release for the station."""
+"""Sign the pinned station firmware or the separate hardware rollback test."""
 
 import argparse
 import hashlib
@@ -19,6 +19,7 @@ INPUTS = {"nearic.bin", "bootloader/bootloader.bin", "partition_table/partition-
           "ota_data_initial.bin", "flasher_args.json"}
 OUTPUTS = ("bootloader.bin", "partition-table.bin", "ota-data.bin", "nearic.bin", "ota.json", "flash_args")
 LIMIT = 12 * 1024 * 1024
+ROLLBACK_MARKER = b"OTA rollback qualification: rejecting the pending image"
 
 
 def read_inputs(data, version, digest, target):
@@ -47,12 +48,18 @@ def main():
     parser.add_argument("--key", required=True, type=Path)
     parser.add_argument("--public-key", default=ROOT / "release/pilot-signing.pub", type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--purpose", choices=("station", "rollback-test"), default="station")
     args = parser.parse_args()
-    manifest = json.loads((ROOT / "release/pilot.json").read_text())
+    rollback_test = args.purpose == "rollback-test"
+    manifest_file = "rollback-test.json" if rollback_test else "pilot.json"
+    manifest = json.loads((ROOT / "release" / manifest_file).read_text())
     version = manifest["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", version):
         raise ValueError("Invalid release version")
-    filename = f"nearic-box-{version}-usb-unsigned.tar.gz"
+    if rollback_test and "-rc." not in version:
+        raise ValueError("The rollback test requires an explicit candidate version")
+    kind = "rollback-test" if rollback_test else "usb"
+    filename = f"nearic-box-{version}-{kind}-unsigned.tar.gz"
     if manifest["archive"] != filename or not re.fullmatch("[a-f0-9]{40}", manifest["commit"]):
         raise ValueError("Invalid release source")
     url = f"https://raw.githubusercontent.com/Hireminds/nearic/{manifest['commit']}/{filename}"
@@ -63,17 +70,21 @@ def main():
         build = work / "inputs"
         bundle = work / "signed"
         read_inputs(data, version, manifest["sha256"], build)
+        if (ROLLBACK_MARKER in (build / "nearic.bin").read_bytes()) != rollback_test:
+            raise ValueError("The pinned firmware does not match the selected purpose")
         subprocess.run([sys.executable, str(ROOT / "scripts/package-box-release.py"), "--build-dir", str(build),
                         "--signing-key", str(args.key), "--version", version, "--output", str(bundle)], check=True)
         subprocess.run([sys.executable, "-m", "espsecure", "verify_signature", "--version", "2",
                         "--keyfile", str(args.public_key), str(bundle / "nearic.bin")], check=True)
         args.output.mkdir()
-        path = args.output / f"nearic-{version}-usb.zip"
+        path = args.output / f"nearic-{version}-{kind}.zip"
         with zipfile.ZipFile(path, "x", zipfile.ZIP_DEFLATED) as archive:
             for name in OUTPUTS:
                 archive.write(bundle / name, name)
         bundle_hash = hashlib.sha256(path.read_bytes()).hexdigest()
         (args.output / "SHA256SUMS").write_text(f"{bundle_hash}  {path.name}\n")
+        if rollback_test:
+            return
         app = json.loads((bundle / "ota.json").read_text())
         admission = {"model": "esp32-s3-box-3b", "version": version, "appSha256": app["sha256"],
                      "appSize": app["size"], "bundleSha256": bundle_hash, "bundleSize": path.stat().st_size}
