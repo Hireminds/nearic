@@ -442,6 +442,14 @@ def main():
     if not origin:
         with keyring_access():
             origin = keyring.get_password("nearic-station-profile", "origin")
+    if (
+        not origin and unified and args.command == "login"
+        and not args.credential_stdin and sys.stdin.isatty()
+    ):
+        try:
+            origin = input("HTTPS-адрес сервиса Nearic: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            parser.exit(1, "\nВход отменён.\n")
     if not origin:
         parser.error(f"Сначала выполните {login_command} с HTTPS-адресом вашего сервиса.")
     origin = service_origin(origin)

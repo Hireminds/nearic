@@ -80,6 +80,56 @@ class StationTests(unittest.TestCase):
                 self.assertIn(command, stderr.getvalue())
                 self.assertNotIn("недоступно", stderr.getvalue())
 
+    def test_first_unified_login_prompts_for_valid_origin_before_secret(self):
+        for origin, valid in [("https://pilot.example", True), ("http://pilot.example", False)]:
+            with (
+                self.subTest(origin=origin),
+                patch.dict("os.environ", {"NEARIC_UNIFIED_CLI": "1"}, clear=True),
+                patch("sys.argv", ["nearic", "login"]),
+                patch("sys.stdin.isatty", return_value=True),
+                patch("keyring.get_password", return_value=None),
+                patch("builtins.input", return_value=origin) as read_origin,
+                patch("getpass.getpass", return_value=station.b64(bytes(range(32)))) as read_token,
+                patch.object(station.Service, "request", return_value={"operatorName": "Operator"}) as request,
+                patch("keyring.set_password") as save,
+            ):
+                if valid:
+                    station.main()
+                    read_token.assert_called_once()
+                    request.assert_called_once_with("/station/v2/session")
+                    save.assert_any_call("nearic-station-profile", "origin", origin)
+                else:
+                    with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+                        station.main()
+                    read_token.assert_not_called()
+                    save.assert_not_called()
+                read_origin.assert_called_once()
+
+    def test_origin_prompt_is_limited_to_interactive_first_unified_login(self):
+        origin = "https://pilot.example"
+        for mode, argv, stored, tty in [
+            ("1", ["login", origin], None, True), ("1", ["login"], origin, True),
+            ("1", ["login"], None, False), ("1", ["login", "--credential-stdin"], None, True),
+            ("0", ["login"], None, True),
+        ]:
+            with (
+                self.subTest(mode=mode, argv=argv, stored=stored, tty=tty),
+                patch.dict("os.environ", {"NEARIC_UNIFIED_CLI": mode}, clear=True),
+                patch("sys.argv", ["nearic", *argv]), patch("sys.stdin.isatty", return_value=tty),
+                patch("sys.stderr", new_callable=io.StringIO),
+                patch("keyring.get_password", return_value=stored),
+                patch("builtins.input") as read_origin,
+                patch("getpass.getpass", return_value=station.b64(bytes(range(32)))),
+                patch.object(station.Service, "request", return_value={"operatorName": "Operator"}),
+                patch("keyring.set_password"),
+            ):
+                if stored or origin in argv:
+                    station.main()
+                else:
+                    with self.assertRaises(SystemExit):
+                        station.main()
+                read_origin.assert_not_called()
+
     def test_keyring_failure_on_read_or_write_names_the_platform_store(self):
         token = station.b64(bytes(range(32)))
         for platform, hint in [("darwin", "Связку ключей"), ("linux", "Secret Service")]:
