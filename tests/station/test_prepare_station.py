@@ -161,6 +161,38 @@ class StationTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 station.reserve(service, db, mac)
 
+    def test_personal_handoff_uses_canonical_ids_in_paths_and_usb_proof(self):
+        board = bytes(range(6))
+        chip = Mock(CHIP_NAME="ESP32-S3")
+        chip.flash_id.return_value = 0x180000
+        chip.read_mac.return_value = board
+        operator = Mock(origin="https://nearic.example", api=station.PERSONAL_API)
+        base = f"{station.PERSONAL_API}/{self.operation}"
+        digest = hashlib.sha256(b"signed app").digest()
+        ready = {"operationId": self.operation, "deviceId": self.device, "status": "ready",
+                 "label": {"qrPayload": self.device, "serial": "NR-0000000001"}}
+        operator.request.side_effect = [
+            {"operationId": self.operation, "deviceId": self.device, "status": "reserved",
+             "hardwareId": {"kind": "esp32-base-mac", "value": board.hex()},
+             "release": {"version": "0.1.2", "appSha256": digest.hex(), "bundle": {"path": base + "/bundle"}}},
+            b"signed fixture", {"challengeId": self.device, "challenge": station.b64(bytes(32))}, ready,
+        ]
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        with (
+            patch("esptool.detect_chip", return_value=chip),
+            patch.object(station, "verify_bundle", return_value=[]),
+            patch("esptool.main"),
+            patch.object(station, "device_proof", return_value=("public", "proof")) as proof,
+        ):
+            self.assertEqual(station.prepare(operator, "usb", None, db), ready)
+        paths = [c.args[0] for c in operator.request.call_args_list]
+        self.assertEqual(paths, [station.PERSONAL_API, base + "/bundle", base + "/challenge", base + "/complete"])
+        frame = proof.call_args.args[1].split()
+        self.assertEqual(frame[1:5], [board.hex(), "0.1.2", self.device, self.operation])
+        self.assertNotEqual(operator.request.call_args_list[0].args[1]["operationId"], self.operation)
+        self.assertEqual(operator.request.call_args.args[1], {"challengeId": self.device, "publicKey": "public", "proof": "proof"})
+
     def test_ready_personal_reservation_prints_existing_label_without_writing(self):
         chip = Mock(CHIP_NAME="ESP32-S3")
         chip.flash_id.return_value = 0x180000
