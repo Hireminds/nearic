@@ -5,4 +5,6 @@
 - [x] T003 [US2] Реализовать в scripts/ команду станции для Station.token, Preparation.status и полей Label.serial и Label.qrPayload по [модели](data-model.md). Проверить запись, совместимость пакета, возобновление, отзыв станции и повторную печать. [HIR-463](https://linear.app/hireminds/issue/HIR-463)
 - [ ] T004 [US3] Сверить весь контракт с сервисом, пройти физическую приёмку из quickstart.md и проверить выпуск и печать на станции. [HIR-464](https://linear.app/hireminds/issue/HIR-464)
 
+- [ ] T005 [US2] Поддержать в scripts/nearic-station.py личный вход v2, проверку Preparation.hardwareId и сохранение канонических Preparation.operationId и Preparation.deviceId по [модели](data-model.md). Проверить продолжение другим оператором с чистым журналом, конфликт идентичности, совместимость v1 и повтор после готовности. [HIR-467](https://linear.app/hireminds/issue/HIR-467)
+
 T001 и T002 проверяются независимо. Для сквозного T003 нужны оба результата и HTTP API сервиса. T004 проходит после стендовых проверок.
