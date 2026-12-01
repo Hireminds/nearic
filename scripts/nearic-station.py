@@ -379,7 +379,24 @@ class StationCommandParser(argparse.ArgumentParser):
         return super()._parse_optional(arg_string)
 
 
+@contextlib.contextmanager
+def keyring_access():
+    try:
+        yield
+    except Exception:
+        # Keyring plugins can also raise native D-Bus or Keychain errors.
+        # Backend messages may contain sensitive call arguments.
+        if sys.platform == "darwin":
+            hint = "Разблокируйте Связку ключей и разрешите доступ утилите."
+        else:
+            hint = "Откройте пользовательскую сессию с D-Bus и разблокируйте хранилище Secret Service."
+        raise SystemExit(f"Системное хранилище учётных данных недоступно. {hint}") from None
+
+
 def main():
+    unified = os.environ.get("NEARIC_UNIFIED_CLI") == "1"
+    login_command = "nearic operator login" if unified else "./nearic login"
+    prepare_command = "nearic prepare" if unified else "./nearic prepare"
     parser = argparse.ArgumentParser(prog="nearic", description=__doc__)
     parser.add_argument(
         "--origin",
@@ -388,6 +405,8 @@ def main():
     )
     commands = parser.add_subparsers(dest="command", required=True, parser_class=StationCommandParser)
     login = commands.add_parser("login", help="Save your Nearic station credentials")
+    if unified:
+        login.prog = login_command
     login.add_argument("service_origin", nargs="?", help="Nearic service HTTPS origin")
     login.add_argument(
         "--credential-stdin",
@@ -413,15 +432,18 @@ def main():
     try:
         import keyring
     except ModuleNotFoundError:
+        if unified:
+            parser.exit(1, "Для работы с USB переустановите пакет Nearic с зависимостями станции.\n")
         parser.exit(
             1, "Сначала установите зависимости станции по инструкции в quickstart.md.\n"
         )
     os.umask(0o077)
     origin = getattr(args, "service_origin", None) or args.origin
     if not origin:
-        origin = keyring.get_password("nearic-station-profile", "origin")
+        with keyring_access():
+            origin = keyring.get_password("nearic-station-profile", "origin")
     if not origin:
-        parser.error("Run ./nearic login https://YOUR-SERVICE first")
+        parser.error(f"Сначала выполните {login_command} с HTTPS-адресом вашего сервиса.")
     origin = service_origin(origin)
     if args.command == "login":
         if args.credential_stdin:
@@ -470,16 +492,18 @@ def main():
             for field in (("operatorName",) if personal else ("stationCode", "operatorName"))
         ):
             raise ValueError("Unexpected station session response")
-        keyring.set_password("nearic-station", origin, "v2:" + token if personal else token)
-        keyring.set_password("nearic-station-profile", "origin", origin)
+        with keyring_access():
+            keyring.set_password("nearic-station", origin, "v2:" + token if personal else token)
+            keyring.set_password("nearic-station-profile", "origin", origin)
         print(f"Вход выполнен. Оператор — {identity['operatorName'].strip()}.")
-        print("Подключите колонку по USB и выполните ./nearic prepare.")
+        print(f"Подключите колонку по USB и выполните {prepare_command}.")
         return
-    token = keyring.get_password("nearic-station", origin)
+    with keyring_access():
+        token = keyring.get_password("nearic-station", origin)
     if not token:
         parser.exit(
             1,
-            "Run ./nearic login with the Nearic service origin first.\n",
+            f"Для этого сервиса сначала выполните {login_command} с его HTTPS-адресом.\n",
         )
     if token.startswith("v2:"):
         service = Service(origin, token[3:], api=PERSONAL_API)

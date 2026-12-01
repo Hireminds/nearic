@@ -65,6 +65,44 @@ class StationTests(unittest.TestCase):
                 self.assertEqual((service.origin, service.token, service.api), (origin, token, station.PERSONAL_API))
             prompt.assert_called_once()
 
+    def test_unified_and_legacy_entrypoints_show_the_matching_login_command(self):
+        for mode, command in [("1", "nearic operator login"), ("0", "./nearic login")]:
+            for origin in ("", "https://pilot.example"):
+                with (
+                    self.subTest(mode=mode, origin=origin),
+                    patch.dict("os.environ", {"NEARIC_UNIFIED_CLI": mode, "NEARIC_STATION_ORIGIN": origin}),
+                    patch("sys.argv", ["nearic", "prepare"]),
+                    patch("keyring.get_password", return_value=None),
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                    self.assertRaises(SystemExit),
+                ):
+                    station.main()
+                self.assertIn(command, stderr.getvalue())
+                self.assertNotIn("недоступно", stderr.getvalue())
+
+    def test_keyring_failure_on_read_or_write_names_the_platform_store(self):
+        token = station.b64(bytes(range(32)))
+        for platform, hint in [("darwin", "Связку ключей"), ("linux", "Secret Service")]:
+            for operation in ["read", "write"]:
+                args = ["prepare"] if operation == "read" else ["login", "https://pilot.example"]
+                # Some backends propagate native exceptions with sensitive details.
+                failure = RuntimeError(token)
+                with (
+                    self.subTest(platform=platform, operation=operation),
+                    patch("sys.platform", platform),
+                    patch("sys.argv", ["nearic", *args]),
+                    patch.dict("os.environ", {}, clear=True),
+                    patch("sys.stdin.isatty", return_value=True),
+                    patch("getpass.getpass", return_value=token),
+                    patch("keyring.get_password", side_effect=failure),
+                    patch("keyring.set_password", side_effect=failure),
+                    patch.object(station.Service, "request", return_value={"operatorName": "Operator"}),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    station.main()
+                self.assertIn(hint, str(stopped.exception))
+                self.assertNotIn(token, str(stopped.exception))
+
     def test_login_never_saves_rejected_token(self):
         with (
             patch("sys.argv", ["nearic", "login", "https://pilot.example"]),
@@ -89,6 +127,7 @@ class StationTests(unittest.TestCase):
             json.dumps({"stationToken": token, "stationId": "pilot"})
         )
         with (
+            patch.dict("os.environ", {"NEARIC_UNIFIED_CLI": "1"}),
             patch(
                 "sys.argv",
                 ["nearic", "login", "https://pilot.example", "--credential-stdin"],
@@ -110,6 +149,8 @@ class StationTests(unittest.TestCase):
         save.assert_any_call("nearic-station", "https://pilot.example", token)
         prompt.assert_not_called()
         self.assertNotIn(token, output.getvalue())
+        self.assertIn("nearic prepare", output.getvalue())
+        self.assertNotIn("./nearic", output.getvalue())
 
     def test_operation_survives_restart_and_is_bound_to_origin_and_board(self):
         path = self.work / "operations"
