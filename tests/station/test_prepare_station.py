@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -26,6 +28,9 @@ class StationTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.operation = station.b64(bytes(range(16)))
         self.device = station.b64(bytes(range(16, 32)))
+        probe = patch.object(station, "live_mac", return_value=None)
+        self.live_mac = probe.start()
+        self.addCleanup(probe.stop)
 
     def test_login_validates_token_once_and_prepare_reuses_saved_profile(self):
         origin = "https://pilot.example"
@@ -265,7 +270,7 @@ class StationTests(unittest.TestCase):
             if attempts == 1:
                 self.assertIs(caught.exception, error)
             else:
-                self.assertIn("резервировании", str(caught.exception))
+                self.assertIn("резервирование", str(caught.exception))
 
     def test_second_operator_discovers_operation_on_another_computer(self):
         mac = "001122334455"
@@ -320,7 +325,7 @@ class StationTests(unittest.TestCase):
         self.addCleanup(db.close)
         with (
             patch("esptool.detect_chip", return_value=chip),
-            patch.object(station, "verify_bundle", return_value=[]),
+            patch.object(station, "verify_bundle", return_value=([], False)),
             patch("esptool.main"),
             patch.object(station, "device_proof", return_value=("public", "proof")) as proof,
         ):
@@ -349,6 +354,241 @@ class StationTests(unittest.TestCase):
             flash.assert_not_called()
         self.assertEqual(service.request.call_args.args[0], f"{station.PERSONAL_API}/{self.operation}/label")
 
+    def automatic_fixture(self):
+        board = "000102030405"
+        chip = Mock(CHIP_NAME="ESP32-S3")
+        chip.flash_id.return_value = 0x180000
+        chip.read_mac.return_value = bytes.fromhex(board)
+        service = Mock(origin="https://nearic.example", api=station.PERSONAL_API)
+        path = f"{service.api}/{self.operation}"
+        ready = {
+            "operationId": self.operation, "deviceId": self.device, "status": "ready",
+            "label": {"qrPayload": self.device, "serial": "NR-0000000001"},
+        }
+        release = {
+            "version": "0.1.2", "appSha256": hashlib.sha256(b"signed app").hexdigest(),
+            "appSize": 8192, "bundle": {"path": path + "/bundle"},
+        }
+        reservation = {
+            **ready, "status": "reserved", "release": release,
+            "hardwareId": {"kind": "esp32-base-mac", "value": board},
+        }
+        challenge = {"challengeId": self.device, "challenge": station.b64(bytes(32))}
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        return board, chip, service, path, release, reservation, challenge, ready, db
+
+    def test_auto_first_run_writes_once_without_config_and_checks_running_release(self):
+        import esptool
+
+        board, chip, service, path, release, reservation, challenge, ready, db = self.automatic_fixture()
+        events = []
+        output = io.StringIO()
+        routes = {
+            service.api: reservation, path + "/bundle": b"signed fixture",
+            path + "/challenge": challenge, path + "/complete": ready,
+        }
+
+        def request(route, *args, **kwargs):
+            events.append(route)
+            return routes[route]
+
+        def esptool_command(args, esp):
+            self.assertIs(esp, chip)
+            if "verify_flash" in args:
+                self.assertIn("--no-stub", args)
+                events.append("verify")
+                raise esptool.FatalError("Verify failed.")
+            self.assertIn("write_flash", args)
+            events.append("write")
+
+        def usb(port, frame, prefix, length, timeout, *, reconnect):
+            self.assertEqual(port, "usb")
+            self.assertTrue(reconnect)
+            if frame.startswith(station.AUTO_STATION):
+                self.assertEqual(frame, f"{station.AUTO_STATION} 8192")
+                self.assertEqual(prefix, [station.AUTO_STATION, board, release["version"]])
+                events.append("running-image")
+                return [*prefix, "0x20000", release["appSha256"]]
+            self.assertEqual(frame.split()[1:5], [board, release["version"], self.device, self.operation])
+            events.append("proof")
+            return [*prefix, station.b64(bytes(91)), "valid-fixture"]
+
+        service.request.side_effect = request
+        chip.hard_reset.side_effect = lambda: events.append("reset")
+        with (
+            patch("sys.stdout", output),
+            patch("esptool.detect_chip", return_value=chip),
+            patch("esptool.main", side_effect=esptool_command),
+            patch.object(station, "verify_bundle", return_value=([], True)),
+            patch.object(station, "usb_reply", side_effect=usb),
+        ):
+            self.assertEqual(station.prepare(service, "usb", None, db), ready)
+        self.assertEqual(events, [
+            service.api, path + "/bundle", "verify", "write", path + "/challenge",
+            "reset", "running-image", "proof", path + "/complete",
+        ])
+        self.assertNotIn("Config", output.getvalue())
+
+    def test_auto_resume_on_another_computer_retries_network_without_a_reset_or_write(self):
+        board, _, service, path, release, reservation, challenge, ready, db = self.automatic_fixture()
+        self.live_mac.return_value = board
+        service.request.side_effect = [
+            reservation, b"signed fixture",
+            ssl.SSLEOFError(), challenge, http.client.IncompleteRead(b""), ready,
+        ]
+
+        def usb(port, frame, prefix, length, timeout, *, reconnect):
+            if frame == f"{station.AUTO_STATION} 8192":
+                return [*prefix, "0x20000", release["appSha256"]]
+            self.assertEqual(frame.split()[5:7], [challenge["challengeId"], challenge["challenge"]])
+            return [*prefix, station.b64(bytes(91)), "valid-fixture"]
+
+        with (
+            patch("esptool.detect_chip") as detect,
+            patch("esptool.main") as flash,
+            patch.object(station, "verify_bundle", return_value=([], True)),
+            patch.object(station, "usb_reply", side_effect=usb),
+            patch("time.sleep"),
+        ):
+            self.assertEqual(station.prepare(service, "usb", None, db), ready)
+        detect.assert_not_called()
+        flash.assert_not_called()
+        self.assertNotEqual(service.request.call_args_list[0].args[1]["operationId"], self.operation)
+        self.assertEqual(
+            [call.args[0] for call in service.request.call_args_list],
+            [service.api, path + "/bundle", path + "/challenge", path + "/challenge",
+             path + "/complete", path + "/complete"],
+        )
+        self.assertEqual(service.request.call_args_list[-1], service.request.call_args_list[-2])
+
+    def test_rom_resume_verifies_existing_bytes_without_writing(self):
+        _, chip, service, _, release, reservation, challenge, ready, db = self.automatic_fixture()
+        service.request.side_effect = [reservation, b"fixture", challenge, ready]
+        with (
+            patch("esptool.detect_chip", return_value=chip),
+            patch("esptool.main") as command,
+            patch.object(station, "verify_bundle", return_value=([], True)),
+            patch.object(station, "running_image_matches", return_value=True) as running,
+            patch.object(station, "device_proof", return_value=("public", "proof")),
+        ):
+            self.assertEqual(station.prepare(service, "usb", None, db), ready)
+        command.assert_called_once()
+        self.assertIn("verify_flash", command.call_args.args[0])
+        self.assertIs(running.call_args.args[2], release)
+        self.assertTrue(running.call_args.kwargs["after_reset"])
+
+    def test_wrong_active_slot_or_digest_does_not_yield_an_identity_proof(self):
+        board, chip, service, path, release, reservation, challenge, _, db = self.automatic_fixture()
+        for offset, digest in (("0x720000", release["appSha256"]), ("0x20000", "00" * 32)):
+            with self.subTest(offset=offset, digest=digest):
+                service.request.reset_mock()
+                service.request.side_effect = [reservation, b"fixture", challenge]
+                with (
+                    patch("esptool.detect_chip", return_value=chip),
+                    patch("esptool.main") as command,
+                    patch.object(station, "verify_bundle", return_value=([], True)),
+                    patch.object(station, "usb_reply", return_value=[
+                        station.AUTO_STATION, board, release["version"], offset, digest,
+                    ]),
+                    patch.object(station, "device_proof") as proof,
+                    self.assertRaisesRegex(ValueError, "BOX не подтвердил запуск"),
+                ):
+                    station.prepare(service, "usb", None, db)
+                self.assertEqual(service.request.call_args.args[0], path + "/challenge")
+                proof.assert_not_called()
+                command.assert_called_once()
+                self.assertIn("verify_flash", command.call_args.args[0])
+
+    def test_usb_transport_failure_never_triggers_a_write(self):
+        import esptool
+
+        _, chip, service, _, _, reservation, _, _, db = self.automatic_fixture()
+        service.request.side_effect = [reservation, b"fixture"]
+        with (
+            patch("esptool.detect_chip", return_value=chip),
+            patch("esptool.main", side_effect=esptool.FatalError("USB disconnected")) as command,
+            patch.object(station, "verify_bundle", return_value=([], True)),
+            self.assertRaisesRegex(esptool.FatalError, "USB disconnected"),
+        ):
+            station.prepare(service, "usb", None, db)
+        command.assert_called_once()
+        self.assertIn("verify_flash", command.call_args.args[0])
+
+    def test_ready_automatic_device_reprints_in_a_new_profile_without_opening_rom(self):
+        board, _, service, path, _, reservation, _, ready, db = self.automatic_fixture()
+        self.live_mac.return_value = board
+        service.request.side_effect = [{**reservation, "status": "ready"}, ready]
+        with (
+            patch("esptool.detect_chip") as detect,
+            patch("esptool.main") as flash,
+            patch.object(station, "verify_bundle") as verify,
+        ):
+            self.assertEqual(station.prepare(service, "usb", None, db), ready)
+        self.assertEqual(service.request.call_args.args[0], path + "/label")
+        detect.assert_not_called()
+        flash.assert_not_called()
+        verify.assert_not_called()
+
+    def test_usb_reconnect_ignores_a_different_board_and_reads_a_split_reply(self):
+        import serial
+
+        prefix = [station.AUTO_STATION, "000102030405", "0.1.2"]
+        digest = "11" * 32
+        expected = [*prefix, "0x20000", digest]
+        response = " ".join(expected).encode("ascii")
+        port = Mock(is_open=False)
+        port.open.side_effect = lambda: setattr(port, "is_open", True)
+        port.close.side_effect = lambda: setattr(port, "is_open", False)
+        port.read_until.side_effect = [
+            serial.SerialException("USB re-enumerated"),
+            f"{station.AUTO_STATION} 001122334455 0.1.2 0x20000 {digest}\n".encode("ascii"),
+            response[:19], response[19:] + b"\n",
+        ]
+        with (
+            patch("serial.Serial", return_value=contextlib.nullcontext(port)),
+            patch.object(station, "reconnect_port", side_effect=["old", "new"]) as reconnect,
+            patch("time.sleep"),
+        ):
+            self.assertEqual(station.usb_reply("old", station.AUTO_STATION, prefix, 5, 1, reconnect=True), expected)
+        self.assertEqual(port.port, "new")
+        self.assertEqual(reconnect.call_count, 2)
+        self.assertEqual(port.write.call_count, 2)
+
+    def test_verified_signed_app_marker_selects_the_automatic_path(self):
+        for suffix, expected in ((b"\0", True), (b"_unrelated\0", False)):
+            with self.subTest(suffix=suffix):
+                app = (station.AUTO_STATION.encode("ascii") + suffix).ljust(8192, b"\xff")
+                meta = {
+                    "sha256": hashlib.sha256(app).hexdigest(),
+                    "size": len(app), "version": "0.1.2",
+                }
+                raw = io.BytesIO()
+                addresses = [
+                    field for name, (address, _) in station.LAYOUT.items()
+                    for field in (hex(address), name)
+                ]
+                with zipfile.ZipFile(raw, "w") as archive:
+                    archive.writestr("bootloader.bin", b"bootloader")
+                    archive.writestr("partition-table.bin", b"partition table")
+                    archive.writestr("ota-data.bin", b"\xff" * 0x2000)
+                    archive.writestr("nearic.bin", app)
+                    archive.writestr("ota.json", json.dumps(meta))
+                    archive.writestr("flash_args", " ".join([
+                        "--flash_mode", "dio", "--flash_size", "16MB", "--flash_freq", "80m",
+                        *addresses,
+                    ]))
+                data = raw.getvalue()
+                release = {
+                    "version": meta["version"], "appSha256": meta["sha256"], "appSize": meta["size"],
+                    "bundle": {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+                }
+                with patch("subprocess.run") as verify:
+                    _, actual = station.verify_bundle(data, release, self.work, "fixture.pem")
+                self.assertIs(actual, expected)
+                self.assertIn("verify_signature", verify.call_args.args[0])
+                self.assertTrue(verify.call_args.kwargs["check"])
+
     def test_reprint_accepts_a_dash_prefixed_operation_without_usb(self):
         output = self.work / "label.pdf"
         for prefix in ("-A", "-h", "--"):
@@ -371,7 +611,9 @@ class StationTests(unittest.TestCase):
                     request.assert_called_once_with(f"{station.API}/{operation}/label")
                     label.assert_called_once_with(reply, output if "--pdf" in args else None)
 
-    def test_config_prompt_follows_successful_flash_reset_before_network_challenge(self):
+    def test_legacy_config_prompt_follows_successful_write_and_precedes_reset(self):
+        import esptool
+
         chip = Mock(CHIP_NAME="ESP32-S3")
         chip.flash_id.return_value = 0x180000
         chip.read_mac.return_value = bytes(range(6))
@@ -381,7 +623,10 @@ class StationTests(unittest.TestCase):
             "operationId": self.operation,
             "deviceId": self.device,
             "status": "reserved",
-            "release": {"version": "0.1.2", "bundle": {"path": path + "/bundle"}},
+            "release": {
+                "version": "0.1.2", "appSha256": hashlib.sha256(b"fixture").hexdigest(),
+                "bundle": {"path": path + "/bundle"},
+            },
         }
         for write_fails in (False, True):
             with self.subTest(write_fails=write_fails):
@@ -389,9 +634,11 @@ class StationTests(unittest.TestCase):
 
                 def flash(arguments, esp):
                     self.assertIs(esp, chip)
+                    if "verify_flash" in arguments:
+                        raise esptool.FatalError("Verify failed.")
                     self.assertIn("Отпустите Config", output.getvalue())
-                    self.assertNotIn("Нажмите", output.getvalue())
-                    self.assertEqual(arguments[arguments.index("--after") + 1], "hard_reset")
+                    self.assertNotIn("При запуске удерживайте Config", output.getvalue())
+                    self.assertEqual(arguments[arguments.index("--after") + 1], "no_reset_stub")
                     if write_fails:
                         raise OSError("flash interrupted")
 
@@ -400,22 +647,34 @@ class StationTests(unittest.TestCase):
                         return reservation
                     if route == path + "/bundle":
                         return b"fixture"
-                    self.assertEqual(route, path + "/challenge")
-                    self.assertIn("Нажмите и удерживайте Config", output.getvalue())
-                    raise TimeoutError("challenge delayed")
+                    if route == path + "/challenge":
+                        self.assertNotIn("При запуске удерживайте Config", output.getvalue())
+                        return {"challengeId": self.device, "challenge": station.b64(bytes(32))}
+                    self.assertEqual(route, path + "/complete")
+                    return {**reservation, "status": "ready"}
+
+                def reset():
+                    self.assertIn("При запуске удерживайте Config", output.getvalue())
 
                 service.request.side_effect = request
+                chip.hard_reset.side_effect = reset
+                chip.reset_mock()
                 with (
                     patch("sys.stdout", output),
                     patch("esptool.detect_chip", return_value=chip),
                     patch("esptool.main", side_effect=flash),
-                    patch.object(station, "verify_bundle", return_value=[]),
+                    patch.object(station, "verify_bundle", return_value=([], False)),
+                    patch.object(station, "device_proof", return_value=("public", "proof")),
                     patch.object(station, "operation_for", return_value=self.operation),
-                    self.assertRaisesRegex(OSError, "flash interrupted" if write_fails else "challenge delayed"),
                 ):
-                    station.prepare(service, "test-port", self.work / "public.pem", None)
-                if write_fails:
-                    self.assertNotIn("Нажмите", output.getvalue())
+                    if write_fails:
+                        with self.assertRaisesRegex(OSError, "flash interrupted"):
+                            station.prepare(service, "test-port", self.work / "public.pem", None)
+                        chip.hard_reset.assert_not_called()
+                        self.assertNotIn("При запуске удерживайте Config", output.getvalue())
+                    else:
+                        station.prepare(service, "test-port", self.work / "public.pem", None)
+                        chip.hard_reset.assert_called_once()
 
     def test_bad_label_never_enters_print_queue(self):
         result = {
