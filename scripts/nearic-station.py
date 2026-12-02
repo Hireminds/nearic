@@ -22,12 +22,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
 MODEL = "esp32-s3-box-3b"
 API = "/station/v1/preparations"
 PERSONAL_API = "/station/v2/preparations"
+RESET_API = "/station/v2/resets"
 LAYOUT = {
     "bootloader.bin": (0, 0x8000),
     "partition-table.bin": (0x8000, 0x1000),
@@ -481,6 +483,158 @@ def prepare(service, port, public_key, db):
     return label
 
 
+def reset_status(reply, hardware, *, expected=None, request_id=None):
+    if reply.get("hardwareId") != hardware:
+        raise ValueError("Сервис вернул другую колонку.")
+    for field in ("operationId", "deviceId"):
+        binary(reply[field], 16)
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,32}", reply["serial"]):
+        raise ValueError("Некорректный серийный номер колонки.")
+    release = reply["release"]
+    digest = release["bundle"]["sha256"]
+    if (not re.fullmatch(RELEASE_VERSION, release["version"]) or len(release["version"]) > 31
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("Некорректный выпуск для сброса.")
+    if expected is not None and (
+        any(reply[field] != expected[field] for field in ("serial", "deviceId", "operationId")) or
+        digest != expected["release"]["bundle"]["sha256"]
+    ):
+        raise ValueError("Во время сброса изменились колонка или выпуск.")
+    if reply["status"] == "available" and request_id is None:
+        return reply
+    identifier = reply["requestId"]
+    if (reply["status"] not in ("pending", "flashed", "ready")
+            or str(uuid.UUID(identifier)) != identifier
+            or (request_id is not None and identifier != request_id)):
+        raise ValueError("Сервис вернул другую операцию сброса.")
+    binary(reply["proofOperationId"], 16)
+    if expected is not None and "proofOperationId" in expected and (
+        reply["proofOperationId"] != expected["proofOperationId"]
+    ):
+        raise ValueError("Изменилась операция подтверждения ключа.")
+    if reply["status"] == "ready" and reply["label"] != {
+        "serial": reply["serial"], "qrPayload": reply["deviceId"],
+    }:
+        raise ValueError("Результат сброса относится к другой колонке.")
+    return reply
+
+
+def reset_stage(service, path, body, stage):
+    return request_station_stage(service, path, body, stage, "Подключите ту же колонку и повторите reset.")
+
+
+def confirm_reset(preview):
+    serial = preview["serial"]
+    print(f"Колонка {serial}. Будет установлена прошивка {preview['release']['version']}.")
+    print("Будут удалены настройки Wi-Fi, ключ колонки и привязка к аккаунту. "
+          "Прежний владелец и его разговоры потеряют доступ.")
+    if not sys.stdin.isatty():
+        raise ValueError("Для нового сброса откройте интерактивный терминал.")
+    try:
+        answer = input("Чтобы начать сброс, введите серийный номер: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer != serial:
+        raise ValueError("Сброс отменён.")
+
+
+def reset_operation(service, db, chip, hardware):
+    board = (service.origin, hardware["value"])
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS reset_request("
+                   "origin TEXT, mac TEXT, request_id TEXT, digest TEXT, PRIMARY KEY(origin,mac))")
+    previous = db.execute("SELECT request_id,digest FROM reset_request WHERE origin=? AND mac=?", board).fetchone()
+    params = {"model": MODEL, "hardwareId": hardware}
+    preview = reset_status(service.request(RESET_API + "/preview", params), hardware)
+    digest = preview["release"]["bundle"]["sha256"]
+    if preview["status"] != "available":
+        request_id = preview["requestId"]
+    else:
+        if previous:
+            # A lost final response must report the original success, even if the
+            # next admitted release changed. A missing UUID never authorized a wipe.
+            try:
+                result = service.request(f"{RESET_API}/{previous[0]}")
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+            else:
+                result = reset_status(result, hardware, request_id=previous[0])
+                if (result["deviceId"] != preview["deviceId"] or result["serial"] != preview["serial"]
+                        or result["release"]["bundle"]["sha256"] != previous[1]):
+                    raise ValueError("Журнал сброса относится к другой колонке или выпуску.")
+                return result
+        if previous and previous[1] == digest:
+            request_id = previous[0]
+        else:
+            confirm_reset(preview)
+            request_id = str(uuid.uuid4())
+    with db:
+        db.execute("INSERT OR REPLACE INTO reset_request VALUES(?,?,?,?)", (*board, request_id, digest))
+    if preview["status"] != "available":
+        return preview
+    if bytes(chip.read_mac()).hex() != hardware["value"]:
+        raise ValueError("Перед подтверждением сброса изменилась подключённая колонка.")
+    reply = reset_stage(service, RESET_API, {**params, "requestId": request_id,
+                        "expectedBundleSha256": digest}, "подтверждение сброса")
+    return reset_status(reply, hardware, expected=preview, request_id=request_id)
+
+
+def reset(service, port, public_key, db):
+    import esptool
+
+    if service.api != PERSONAL_API:
+        raise ValueError("Для сброса нужен персональный допуск оператора.")
+    service.request("/station/v2/session")
+    with station_bootloader(port, None) as (chip, mac):
+        try:
+            hardware = {"kind": "esp32-base-mac", "value": mac}
+            state = reset_operation(service, db, chip, hardware)
+            path = f"{RESET_API}/{state['requestId']}"
+            release = state["release"]
+            if state["status"] != "ready":
+                if release["bundle"]["path"] != path + "/bundle":
+                    raise ValueError("Некорректный адрес комплекта для сброса.")
+                with tempfile.TemporaryDirectory() as temp:
+                    args, auto = verify_bundle(service.request(path + "/bundle", archive=True),
+                                               release, Path(temp), public_key)
+                    current = reset_status(service.request(path), hardware, expected=state,
+                                           request_id=state["requestId"])
+                    if bytes(chip.read_mac()).hex() != mac:
+                        raise ValueError("Перед записью изменилась подключённая колонка.")
+                    if current["status"] == "pending":
+                        print("Очищаем память колонки и записываем проверенную прошивку…", flush=True)
+                        esptool.main(["--chip", "esp32s3", "--after", "no_reset_stub",
+                                      "write_flash", "--erase-all", *args], esp=chip)
+                        result = reset_stage(service, path + "/flashed", {}, "подтверждение записи")
+                        current = reset_status(result, hardware, expected=state, request_id=state["requestId"])
+                    if current["status"] not in ("flashed", "ready"):
+                        raise ValueError("Сервис не подтвердил запись прошивки.")
+                    state = current
+                if state["status"] == "flashed":
+                    challenge_id, prefix, frame = request_challenge(
+                        service, path, mac, release, state["deviceId"], state["proofOperationId"],
+                    )
+                    if not auto:
+                        print("Удерживайте Config при запуске этой версии прошивки.", flush=True)
+        finally:
+            chip.hard_reset()
+    if state["status"] == "flashed":
+        if auto and not running_image_matches(port, mac, release, after_reset=True):
+            raise ValueError("Колонка не подтвердила запуск проверенного выпуска. Проверьте USB и повторите reset.")
+        key, proof = device_proof(port, frame, prefix, auto=auto)
+        result = reset_stage(service, path + "/complete", {
+            "challengeId": challenge_id, "publicKey": key, "proof": proof,
+        }, "завершение сброса")
+        state = reset_status(result, hardware, expected=state, request_id=state["requestId"])
+    if state["status"] != "ready":
+        raise ValueError("Сервис не подтвердил новый ключ колонки.")
+    print(f"Колонка {state['serial']} сброшена. Начните настройку Wi-Fi на её экране.", flush=True)
+    with db:
+        db.execute("DELETE FROM reset_request WHERE origin=? AND mac=? AND request_id=?",
+                   (service.origin, mac, state["requestId"]))
+
+
 def print_label(reply, output):
     from reportlab.graphics import renderPDF
     from reportlab.graphics.barcode.qr import QrCodeWidget
@@ -560,12 +714,17 @@ def main():
     prepare_cmd = commands.add_parser("prepare")
     if unified:
         prepare_cmd.prog = prepare_command
-    prepare_cmd.add_argument("--port", help="Override automatic selection of a single connected BOX")
-    prepare_cmd.add_argument(
-        "--public-key",
-        default=Path(__file__).resolve().parents[1] / "release/pilot-signing.pub",
-        type=Path,
-    )
+    reset_cmd = commands.add_parser("reset", help="Сбросить подключённую колонку до первого запуска")
+    if unified:
+        reset_cmd.prog = "nearic operator reset"
+    for command in (prepare_cmd, reset_cmd):
+        command.add_argument("--port", help="Override automatic selection of a single connected BOX")
+    for command in (prepare_cmd, reset_cmd):
+        command.add_argument(
+            "--public-key",
+            default=Path(__file__).resolve().parents[1] / "release/pilot-signing.pub",
+            type=Path,
+        )
     label_cmd = commands.add_parser("label")
     label_cmd.add_argument("operation")
     for cmd in (prepare_cmd, label_cmd):
@@ -675,6 +834,9 @@ def main():
             contextlib.closing(sqlite3.connect(folder / "operations.db")) as db,
         ):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.command == "reset":
+                reset(service, station_port(args.port), args.public_key.resolve(strict=True), db)
+                return
             reply = prepare(
                 service,
                 station_port(args.port),
