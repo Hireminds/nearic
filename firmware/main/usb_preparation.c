@@ -17,6 +17,7 @@
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
 #include "station_measurement.h"
+#include "station_usb_tx.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -59,19 +60,11 @@ static bool config_held(void)
     return false;
 }
 
-static bool send_reply(const char *reply)
-{
-    const size_t size = strlen(reply);
-    const TickType_t timeout = pdMS_TO_TICKS(500);
-    return usb_serial_jtag_write_bytes(reply, size, timeout) == (int)size &&
-           usb_serial_jtag_wait_tx_done(timeout) == ESP_OK;
-}
-
 static void send_error(const char *code)
 {
     char response[64];
     snprintf(response, sizeof(response), "NEARIC_PREPARE_ERROR_V1 %s\n", code);
-    send_reply(response);
+    nearic_station_send_reply(response);
 }
 
 static const char auto_probe[] = "NEARIC_STATION_AUTO_V1";
@@ -109,7 +102,7 @@ static void answer_probe(const char *suffix)
         snprintf(response, sizeof(response), "%s %s %s 0x%" PRIx32 " %s\n",
                  auto_probe, mac, version, p->address, hash);
     }
-    send_reply(response);
+    nearic_station_send_reply(response);
 }
 
 static bool station_frame(char *fields, bool before_wifi)
@@ -152,7 +145,7 @@ static bool station_frame(char *fields, bool before_wifi)
     char response[384];
     snprintf(response, sizeof(response), "NEARIC_STATION_OK_V1 %s %s %s %s %s %s\n",
              actual_mac, version, parts[2], parts[3], identity.public_key, proof);
-    return send_reply(response);
+    return nearic_station_send_reply(response);
 }
 
 static bool prepare_from_frame(char *line, bool physical_recovery)
@@ -202,7 +195,7 @@ static bool prepare_from_frame(char *line, bool physical_recovery)
     char response[200];
     snprintf(response, sizeof(response), "NEARIC_PREPARED_V1 %s %s %s\n",
              identity.device_id, operation_id, identity.public_key);
-    send_reply(response);
+    nearic_station_send_reply(response);
     // Exit after committing one identity. A lost reply can repeat the same
     // operation during the next physical session without changing the key.
     return true;
@@ -244,7 +237,7 @@ void nearic_usb_prepare_if_requested(void)
         return;
     }
     nearic_display_status("Подготовка Nearic по USB");
-    send_reply("NEARIC_PREPARATION_READY_V1\n");
+    nearic_station_send_reply("NEARIC_PREPARATION_READY_V1\n");
 
     const int64_t deadline = esp_timer_get_time() + PREPARATION_WINDOW_MS * INT64_C(1000);
     usb_line_t rx = {0};
