@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include "esp_err.h"
 
+typedef int esp_partition_subtype_t;
+
 typedef struct {
     uint32_t address;
     uint32_t size;
