@@ -512,10 +512,10 @@ def reset_status(reply, hardware, *, expected=None, request_id=None):
         reply["proofOperationId"] != expected["proofOperationId"]
     ):
         raise ValueError("Изменилась операция подтверждения ключа.")
-    if reply["status"] == "ready" and reply["label"] != {
-        "serial": reply["serial"], "qrPayload": reply["deviceId"],
-    }:
-        raise ValueError("Результат сброса относится к другой колонке.")
+    if reply["status"] == "ready":
+        label = reply["label"]
+        if label.get("serial") != reply["serial"] or label.get("qrPayload") != reply["deviceId"]:
+            raise ValueError("Результат сброса относится к другой колонке.")
     return reply
 
 
@@ -538,6 +538,35 @@ def confirm_reset(preview):
         raise ValueError("Сброс отменён.")
 
 
+def station_error_code(error):
+    try:
+        message = json.loads(error.read(4096))
+    except (ValueError, OSError):
+        return None
+    return message.get("error") if isinstance(message, dict) else None
+
+
+def reset_preview(service, db, chip, params):
+    path = RESET_API + "/preview"
+    hardware = params["hardwareId"]
+    try:
+        reply = service.request(path, params)
+    except urllib.error.HTTPError as exc:
+        code = station_error_code(exc)
+        if exc.code == 409 and code == "legacy_unresolved":
+            raise ValueError("Сначала сверьте эту колонку по этикетке и журналу станции. "
+                             "Сброс остановлен до стирания.") from exc
+        if exc.code != 404 or code != "preparation_not_found":
+            raise
+        if bytes(chip.read_mac()).hex() != hardware["value"]:
+            raise ValueError("Перед резервированием изменилась подключённая колонка.")
+        print("Колонка впервые в реестре. Запрашиваем её серийный номер.", flush=True)
+        reservation = reserve(service, db, hardware["value"])
+        reply = service.request(path, params)
+        check_reply(reply, reservation["operationId"], reservation["deviceId"])
+    return reset_status(reply, hardware)
+
+
 def reset_operation(service, db, chip, hardware):
     board = (service.origin, hardware["value"])
     with db:
@@ -545,7 +574,7 @@ def reset_operation(service, db, chip, hardware):
                    "origin TEXT, mac TEXT, request_id TEXT, digest TEXT, PRIMARY KEY(origin,mac))")
     previous = db.execute("SELECT request_id,digest FROM reset_request WHERE origin=? AND mac=?", board).fetchone()
     params = {"model": MODEL, "hardwareId": hardware}
-    preview = reset_status(service.request(RESET_API + "/preview", params), hardware)
+    preview = reset_preview(service, db, chip, params)
     digest = preview["release"]["bundle"]["sha256"]
     if preview["status"] != "available":
         request_id = preview["requestId"]
@@ -589,6 +618,10 @@ def reset(service, port, public_key, db):
     with station_bootloader(port, None) as (chip, mac):
         try:
             hardware = {"kind": "esp32-base-mac", "value": mac}
+            # esptool refuses a full erase on boards with fused flash protection.
+            # Detect that before severing a working owner's access at the service.
+            if chip.secure_download_mode or chip.get_flash_encryption_enabled() or chip.get_secure_boot_enabled():
+                raise ValueError("Защита flash этой платы исключает полное стирание через USB.")
             state = reset_operation(service, db, chip, hardware)
             path = f"{RESET_API}/{state['requestId']}"
             release = state["release"]

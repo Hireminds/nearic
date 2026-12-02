@@ -1,5 +1,6 @@
 import contextlib
 import importlib.util
+import io
 import sqlite3
 import unittest
 import urllib.error
@@ -34,7 +35,9 @@ class OperatorResetTests(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.service = Mock(api=station.PERSONAL_API, origin="https://nearic.example")
-        self.chip = Mock()
+        self.chip = Mock(secure_download_mode=False)
+        self.chip.get_flash_encryption_enabled.return_value = False
+        self.chip.get_secure_boot_enabled.return_value = False
         self.chip.read_mac.return_value = self.board
         self.rom = self.mock(station, "station_bootloader",
                              side_effect=lambda port, target: contextlib.nullcontext((self.chip, self.mac)))
@@ -90,6 +93,31 @@ class OperatorResetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "персональный"):
             self.reset()
         self.rom.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_blank_board_reserves_a_serial_only_for_the_explicit_unknown_error(self):
+        not_found = urllib.error.HTTPError("url", 404, "missing", {}, io.BytesIO(b'{"error":"preparation_not_found"}'))
+        self.service.request.side_effect = [{}, not_found, self.preview]
+        self.confirm.return_value = ""
+        with patch.object(station, "reserve", return_value=self.common) as reserve:
+            with self.assertRaisesRegex(ValueError, "отмен"):
+                self.reset()
+            reserve.assert_called_once_with(self.service, self.db, self.mac)
+        self.assertNotIn(station.RESET_API, self.paths())
+        self.run.assert_not_called()
+
+    def test_unresolved_inventory_and_protected_flash_stop_before_begin(self):
+        conflict = urllib.error.HTTPError("url", 409, "conflict", {}, io.BytesIO(b'{"error":"legacy_unresolved"}'))
+        self.service.request.side_effect = [{}, conflict]
+        with patch.object(station, "reserve") as reserve, self.assertRaisesRegex(ValueError, "этикетке"):
+            self.reset()
+        reserve.assert_not_called()
+        self.service.request.reset_mock()
+        self.service.request.side_effect = [{}]
+        self.chip.get_flash_encryption_enabled.return_value = True
+        with self.assertRaisesRegex(ValueError, "Защита flash"):
+            self.reset()
+        self.assertEqual(self.paths(), ["/station/v2/session"])
         self.run.assert_not_called()
 
     def test_invalid_bundle_cannot_erase_or_advance(self):
