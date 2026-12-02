@@ -39,6 +39,14 @@ USB используется для первой установки образа
 [Метаданные Codex MCP](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/core/src/mcp_tool_call.rs#L1407-L1436) ·
 [OAuth в Desktop и CLI](https://learn.chatgpt.com/docs/extend/mcp?surface=desktop)
 
+## Динамик и хранение громкости
+
+Выходом управляет кодек динамика из BOX-3 BSP 3.2.1. BSP создаёт
+устройство динамика, а драйвер `esp_codec_dev` применяет громкость.
+Физическую проверку выполняем на динамике BOX. Локальная запись NVS
+относится к настройке динамика и сохраняется независимо от сети.
+[API динамика и установки громкости](https://components.espressif.com/components/espressif/esp-box-3/versions/3.2.1/api?language=en#function-bsp_audio_codec_speaker_init)
+
 ## OTA и восстановление
 
 Используем две области приложения, отдельный `otadata` и управление откатом

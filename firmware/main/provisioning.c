@@ -8,6 +8,8 @@
 #include "freertos/FreeRTOS.h"
 
 #define SETUP_DURATION_US INT64_C(600000000)
+// The setup page normally polls every 900 ms.
+#define PHONE_PAGE_ACTIVITY_US INT64_C(5000000)
 #define MAX_SETUP_NETWORKS 16
 
 typedef struct {
@@ -20,6 +22,7 @@ typedef struct {
 static portMUX_TYPE setup_lock = portMUX_INITIALIZER_UNLOCKED;
 static nearic_setup_status_t session;
 static int64_t deadline;
+static int64_t phone_page_active_until;
 static bool cancelled;
 static nearic_setup_phase_t after_close;
 static wifi_sta_config_t pending;
@@ -48,8 +51,10 @@ static nearic_setup_phase_t close_requested(int64_t now)
 
 void nearic_provisioning_get_status(nearic_setup_status_t *status)
 {
+    int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&setup_lock);
     *status = session;
+    status->phone_page_active = now < phone_page_active_until;
     portEXIT_CRITICAL(&setup_lock);
 }
 
@@ -68,6 +73,7 @@ static void begin_close(nearic_setup_phase_t terminal)
 {
     portENTER_CRITICAL(&setup_lock);
     session.phase = NEARIC_SETUP_CLOSING;
+    phone_page_active_until = 0;
     after_close = terminal;
     explicit_bzero(&session.ap, sizeof(session.ap));
     explicit_bzero(&pending, sizeof(pending));
@@ -241,6 +247,40 @@ static esp_err_t reject_request(httpd_req_t *request, httpd_err_code_t error)
     return ESP_FAIL;
 }
 
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[] asm("_binary_index_html_end");
+extern const char setup_css_start[] asm("_binary_setup_css_start");
+extern const char setup_css_end[] asm("_binary_setup_css_end");
+extern const char setup_js_start[] asm("_binary_setup_js_start");
+extern const char setup_js_end[] asm("_binary_setup_js_end");
+
+typedef struct {
+    const char *start;
+    const char *end;
+    const char *content_type;
+} setup_asset_t;
+
+static setup_asset_t setup_index = { index_html_start, index_html_end, "text/html; charset=utf-8" };
+static setup_asset_t setup_style = { setup_css_start, setup_css_end, "text/css; charset=utf-8" };
+static setup_asset_t setup_script = { setup_js_start, setup_js_end, "text/javascript; charset=utf-8" };
+
+static esp_err_t send_setup_asset(httpd_req_t *request)
+{
+    if (!local_host(request)) {
+        return reject_request(request, HTTPD_403_FORBIDDEN);
+    }
+    if (request->content_len != 0) {
+        return reject_request(request, HTTPD_400_BAD_REQUEST);
+    }
+    const setup_asset_t *asset = request->user_ctx;
+    httpd_resp_set_type(request, asset->content_type);
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(request, "Content-Security-Policy",
+                       "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                       "base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    return httpd_resp_send(request, asset->start, asset->end - asset->start);
+}
+
 static esp_err_t send_status(httpd_req_t *request)
 {
     if (!local_host(request)) {
@@ -255,6 +295,9 @@ static esp_err_t send_status(httpd_req_t *request)
     nearic_setup_phase_t phase = session.phase;
     if (phase != NEARIC_SETUP_CLOSING && close_requested(now) != NEARIC_SETUP_IDLE) {
         phase = NEARIC_SETUP_CLOSING;
+    }
+    if (phase >= NEARIC_SETUP_SCANNING && phase <= NEARIC_SETUP_RETRY) {
+        phone_page_active_until = now + PHONE_PAGE_ACTIVITY_US;
     }
     int result = session.has_trial_result ? (int)session.trial_result : -1;
     uint16_t count = phase == NEARIC_SETUP_CLOSING ? 0 : network_count;
@@ -411,6 +454,9 @@ static esp_err_t request_connection(httpd_req_t *request)
 esp_err_t nearic_provisioning_start(void)
 {
     static const httpd_uri_t routes[] = {
+        { .uri = "/", .method = HTTP_GET, .handler = send_setup_asset, .user_ctx = &setup_index },
+        { .uri = "/setup.css", .method = HTTP_GET, .handler = send_setup_asset, .user_ctx = &setup_style },
+        { .uri = "/setup.js", .method = HTTP_GET, .handler = send_setup_asset, .user_ctx = &setup_script },
         { .uri = "/api/wifi", .method = HTTP_GET, .handler = send_status },
         { .uri = "/api/wifi/scan", .method = HTTP_POST, .handler = request_scan },
         { .uri = "/api/wifi/connect", .method = HTTP_POST, .handler = request_connection },

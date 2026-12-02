@@ -2,7 +2,6 @@ name: Firmware CI
 
 on:
   pull_request:
-    branches: [main]
   push:
     tags: ['v*']
 
@@ -25,6 +24,34 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test registration, service worker, BOX identity and OTA exchange
+        shell: bash
+        run: |
+          cjson_dir=/opt/esp/idf/components/json/cJSON
+          flags=(-std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$cjson_dir" -I firmware/main)
+          sources=(firmware/main/registration.c firmware/main/json_object.c "$cjson_dir/cJSON.c")
+          cc "${flags[@]}" tests/firmware/test_registration.c "${sources[@]}" \
+            -lm -o "$RUNNER_TEMP/nearic-registration-test"
+          "$RUNNER_TEMP/nearic-registration-test"
+          cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_runtime.c \
+            firmware/main/service_runtime.c firmware/main/service_status.c \
+            "${sources[@]}" -lm -o "$RUNNER_TEMP/nearic-service-runtime-test"
+          "$RUNNER_TEMP/nearic-service-runtime-test"
+          cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_sync.c \
+            firmware/main/service_sync.c firmware/main/volume_state.c firmware/main/volume_wire.c "${sources[@]}" \
+            -lm -o "$RUNNER_TEMP/nearic-service-sync-test"
+          "$RUNNER_TEMP/nearic-service-sync-test"
+          cc "${flags[@]}" tests/firmware/test_volume_state.c firmware/main/volume_state.c \
+            -o "$RUNNER_TEMP/nearic-volume-state-test"
+          "$RUNNER_TEMP/nearic-volume-state-test"
+          mbedtls_dir=/opt/esp/idf/components/mbedtls/mbedtls
+          make -C "$mbedtls_dir" -j2 lib
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_device_bootstrap.c firmware/main/device_bootstrap.c \
+            "$cjson_dir/cJSON.c" "$mbedtls_dir/library/libmbedcrypto.a" \
+            -lm -o "$RUNNER_TEMP/nearic-device-bootstrap-test"
+          "$RUNNER_TEMP/nearic-device-bootstrap-test"
+
       - name: Build for ESP32-S3
         shell: bash
         run: |
@@ -46,6 +73,81 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Build with the pilot profile
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          NEARIC_HAS_PILOT: ${{ github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != '' }}
+          NEARIC_PILOT_HTTPS_HOST: ${{ vars.NEARIC_PILOT_HTTPS_HOST }}
+          NEARIC_PILOT_CA_PEM: ${{ vars.NEARIC_PILOT_CA_PEM }}
+          NEARIC_PILOT_ROUGHTIME_HOST: ${{ vars.NEARIC_PILOT_ROUGHTIME_HOST }}
+          NEARIC_PILOT_ROUGHTIME_PORT: ${{ vars.NEARIC_PILOT_ROUGHTIME_PORT }}
+          NEARIC_PILOT_ROUGHTIME_KEY: ${{ vars.NEARIC_PILOT_ROUGHTIME_KEY }}
+          NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS: ${{ vars.NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS }}
+          NEARIC_PILOT_VERSION: ${{ vars.NEARIC_PILOT_VERSION }}
+        run: |
+          source /opt/esp/idf/export.sh
+          nearic_ca_file="$RUNNER_TEMP/nearic-pilot-ca.pem"
+          nearic_header="$RUNNER_TEMP/nearic-pilot-profile.h"
+          nearic_version_args=()
+          if [[ "$NEARIC_HAS_PILOT" == 'true' ]]; then
+            https_host="$NEARIC_PILOT_HTTPS_HOST"
+            printf '%s\n' "${NEARIC_PILOT_CA_PEM:?Missing public pilot CA}" > "$nearic_ca_file"
+            roughtime_host="${NEARIC_PILOT_ROUGHTIME_HOST:?Missing pilot Roughtime host}"
+            roughtime_port="${NEARIC_PILOT_ROUGHTIME_PORT:?Missing pilot Roughtime port}"
+            roughtime_key="${NEARIC_PILOT_ROUGHTIME_KEY:?Missing public pilot Roughtime key}"
+            roughtime_radius="${NEARIC_PILOT_ROUGHTIME_RADIUS_SECONDS:?Missing pilot Roughtime radius}"
+            if [[ -n "$NEARIC_PILOT_VERSION" ]]; then
+              version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
+              [[ "$NEARIC_PILOT_VERSION" =~ $version_pattern && ${#NEARIC_PILOT_VERSION} -lt 32 ]]
+              nearic_version_args=(-D "PROJECT_VER=$NEARIC_PILOT_VERSION")
+            fi
+          else
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Nearic CI fixture' \
+              -keyout "$RUNNER_TEMP/nearic-fixture-key.pem" -out "$nearic_ca_file" 2>/dev/null
+            https_host=nearic.fixture.invalid
+            roughtime_host=time.fixture.invalid
+            roughtime_port=2002
+            roughtime_key=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+            roughtime_radius=2
+          fi
+          python scripts/make-pilot-profile.py --output "$nearic_header" \
+            --https-host "$https_host" --https-port 443 --https-ca "$nearic_ca_file" \
+            --https-timeout-ms 5000 --roughtime-host "$roughtime_host" --roughtime-port "$roughtime_port" \
+            --roughtime-root-key-hex "$roughtime_key" \
+            --roughtime-max-radius-seconds "$roughtime_radius" --roughtime-max-round-trip-ms 2000 \
+            --registration-url "https://$https_host/box"
+          idf.py -C firmware -D "NEARIC_PILOT_PROFILE=$nearic_header" "${nearic_version_args[@]}" build
+          test -s firmware/build/nearic.bin
+
+      - name: Verify USB and OTA release packaging
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          image_version=$(python -m esptool --chip esp32s3 image_info --version 2 firmware/build/nearic.bin |
+            awk '$1 == "App" && $2 == "version:" {print $3}')
+          python -m espsecure generate_signing_key --version 2 --scheme rsa3072 "$RUNNER_TEMP/nearic-fixture-signing.pem"
+          python scripts/package-box-release.py --signing-key "$RUNNER_TEMP/nearic-fixture-signing.pem" \
+            --version "$image_version" --output "$RUNNER_TEMP/nearic-fixture-release"
+          test -s "$RUNNER_TEMP/nearic-fixture-release/flash_args"
+          test -s "$RUNNER_TEMP/nearic-fixture-release/ota.json"
+
+      - name: Archive inputs for offline pilot signing
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != ''
+        run: |
+          tar -C firmware/build -czf "$RUNNER_TEMP/nearic-box-unsigned.tar.gz" \
+            flasher_args.json bootloader/bootloader.bin partition_table/partition-table.bin \
+            ota_data_initial.bin nearic.bin
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != ''
+        with:
+          name: nearic-box-unsigned-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nearic-box-unsigned.tar.gz
+          if-no-files-found: error
+          retention-days: 7
 
   spec-kit:
     name: Spec Kit tests
@@ -75,6 +177,12 @@ jobs:
 
       - name: Run process tests
         run: python3 -B -m unittest discover -s tests/process -v
+
+      - name: Test the USB station and printable labels
+        run: |
+          python3 -m venv "$RUNNER_TEMP/nearic-station"
+          "$RUNNER_TEMP/nearic-station/bin/pip" install -r scripts/station-requirements.txt
+          "$RUNNER_TEMP/nearic-station/bin/python" -m unittest discover -s tests/station -v
 
       - name: Check patch whitespace
         run: git diff --check HEAD^ HEAD
