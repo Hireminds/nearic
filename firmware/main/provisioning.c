@@ -264,9 +264,35 @@ static setup_asset_t setup_index = { index_html_start, index_html_end, "text/htm
 static setup_asset_t setup_style = { setup_css_start, setup_css_end, "text/css; charset=utf-8" };
 static setup_asset_t setup_script = { setup_js_start, setup_js_end, "text/javascript; charset=utf-8" };
 
+// Some operating systems probe "/" and others probe a dedicated URL. Always
+// give them the AP's literal address so subsequent requests pass local_host().
+static esp_err_t redirect_portal_probe(httpd_req_t *request)
+{
+    if (request->content_len != 0 || local_host(request)) {
+        return reject_request(request, HTTPD_404_NOT_FOUND);
+    }
+    char address[sizeof(session.ap.address)];
+    portENTER_CRITICAL(&setup_lock);
+    memcpy(address, session.ap.address, sizeof(address));
+    portEXIT_CRITICAL(&setup_lock);
+    if (!address[0]) {
+        httpd_resp_set_status(request, "503 Service Unavailable");
+        return httpd_resp_sendstr(request, "Starting Nearic Wi-Fi setup.");
+    }
+    char url[sizeof("http:///") + sizeof(address)];
+    snprintf(url, sizeof(url), "http://%s/", address);
+    httpd_resp_set_status(request, "302 Found");
+    httpd_resp_set_hdr(request, "Location", url);
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(request, "Open Nearic Wi-Fi setup.");
+}
+
 static esp_err_t send_setup_asset(httpd_req_t *request)
 {
     if (!local_host(request)) {
+        if (request->user_ctx == &setup_index) {
+            return redirect_portal_probe(request);
+        }
         return reject_request(request, HTTPD_403_FORBIDDEN);
     }
     if (request->content_len != 0) {
@@ -460,6 +486,7 @@ esp_err_t nearic_provisioning_start(void)
         { .uri = "/api/wifi", .method = HTTP_GET, .handler = send_status },
         { .uri = "/api/wifi/scan", .method = HTTP_POST, .handler = request_scan },
         { .uri = "/api/wifi/connect", .method = HTTP_POST, .handler = request_connection },
+        { .uri = "/*", .method = HTTP_GET, .handler = redirect_portal_probe },
     };
     portENTER_CRITICAL(&setup_lock);
     if (active(session.phase)) {

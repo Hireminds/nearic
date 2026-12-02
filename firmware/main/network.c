@@ -1,6 +1,7 @@
 #include "network.h"
 
 #include "wifi_settings.h"
+#include "setup_dns.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -230,6 +231,8 @@ static esp_err_t start_setup_http(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.if_name = &interface;
+    config.uri_match_fn = httpd_uri_match_wildcard;
+    config.lru_purge_enable = true;
     config.max_uri_handlers = setup_route_count;
     ESP_RETURN_ON_ERROR(httpd_start(&setup_server, &config), "nearic_wifi", "Start setup HTTP server");
     for (uint16_t i = 0; i < setup_route_count; ++i) {
@@ -268,7 +271,11 @@ static esp_err_t start_radio(void)
             esp_netif_dhcps_get_status(setup_netif, &dhcp) != ESP_OK || dhcp != ESP_NETIF_DHCP_STARTED) {
             return ESP_ERR_INVALID_STATE;
         }
-        return start_setup_http();
+        ESP_RETURN_ON_ERROR(start_setup_http(), "nearic_wifi", "Start local setup page");
+        if (nearic_setup_dns_start(setup_netif) != ESP_OK) {
+            ESP_LOGW("nearic_wifi", "Automatic portal discovery unavailable");
+        }
+        return ESP_OK;
     }
     return ESP_OK;
 }
@@ -276,6 +283,9 @@ static esp_err_t start_radio(void)
 static esp_err_t stop_radio(void)
 {
     // lwIP can assign a new index when the AP netif is added again.
+    if (radio_mode == WIFI_MODE_APSTA) {
+        ESP_RETURN_ON_ERROR(nearic_setup_dns_stop(), "nearic_wifi", "Close setup DNS");
+    }
     ESP_RETURN_ON_ERROR(stop_setup_http(), "nearic_wifi", "Stop setup HTTP server before radio restart");
     if (radio_running) {
         EventBits_t stopped = WIFI_STATION_STOPPED;
