@@ -26,16 +26,26 @@ void nearic_service_status_receive(nearic_service_status_t *status, const cJSON 
     }
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(command, "type"));
     const char *operation = read_id(command, "operationId");
-    const char *binding = read_id(command, "bindingId");
-    const char *active_binding = read_id(snapshot, "bindingId");
     if (type == NULL || strcmp(type, "get_status") != 0 || operation == NULL ||
-        binding == NULL || active_binding == NULL || strcmp(binding, active_binding) != 0 ||
         strcmp(operation, status->operation_id) == 0) {
         return;
     }
+    const cJSON *binding_field = cJSON_GetObjectItemCaseSensitive(command, "bindingId");
+    const char *binding = nearic_json_ascii_token(binding_field, sizeof(status->binding_id) - 1);
+    if (binding_field != NULL) {
+        const char *active_binding = read_id(snapshot, "bindingId");
+        if (binding == NULL || active_binding == NULL || strcmp(binding, active_binding) != 0) {
+            return;
+        }
+    } else {
+        const char *registration = read_id(snapshot, "registrationStatus");
+        if (registration == NULL || strcmp(registration, "registered") != 0 || cJSON_GetArraySize(command) != 2) {
+            return;
+        }
+    }
 
     strcpy(status->operation_id, operation);
-    strcpy(status->binding_id, binding);
+    strcpy(status->binding_id, binding != NULL ? binding : "");
     status->uptime_ms = uptime_ms;
     status->pending = true;
 }
@@ -47,7 +57,7 @@ cJSON *nearic_service_status_result(const nearic_service_status_t *status, const
     }
     cJSON *result = cJSON_CreateObject();
     if (!cJSON_AddStringToObject(result, "operationId", status->operation_id) ||
-        !cJSON_AddStringToObject(result, "bindingId", status->binding_id) ||
+        (status->binding_id[0] != '\0' && !cJSON_AddStringToObject(result, "bindingId", status->binding_id)) ||
         !cJSON_AddStringToObject(result, "firmwareVersion", firmware_version) ||
         !cJSON_AddNumberToObject(result, "uptimeMs", status->uptime_ms)) {
         cJSON_Delete(result);

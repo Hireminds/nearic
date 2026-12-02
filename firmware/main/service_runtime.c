@@ -112,7 +112,7 @@ static void publish_registration(uint32_t generation, const nearic_registration_
 
 static void poll_service(void *context)
 {
-    static const char *const capabilities[] = {"status", "pairing_display", "ota", "volume"};
+    static const char *const capabilities[] = {"status", "pairing_display", "ota", "channel_status", "volume"};
     const bool volume_available = nearic_audio_volume_available();
     const nearic_pilot_profile_t *profile = context;
     nearic_update_endpoint_t endpoint = profile->origin;
@@ -158,7 +158,7 @@ static void poll_service(void *context)
             update_context_t update = { .generation = current.generation, .ota = &ota };
             nearic_service_sync_input_t input = {
                 .capabilities = capabilities,
-                .capability_count = volume_available ? 4 : 3,
+                .capability_count = volume_available ? 5 : 4,
                 .operation_result = result,
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
                 .volume_change = sending_volume ? &volume_change : NULL,

@@ -9,6 +9,7 @@
 #include "esp_system.h"
 #include "freertos/task.h"
 #include "service_runtime.h"
+#include "service_status.h"
 #include "service_sync.h"
 
 static jmp_buf finished;
@@ -112,7 +113,12 @@ static void expect_result(const cJSON *result, const char *operation, const char
 {
     assert(cJSON_IsObject(result));
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "operationId")), operation) == 0);
-    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "bindingId")), binding) == 0);
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(result, "bindingId");
+    if (binding == NULL) {
+        assert(field == NULL);
+    } else {
+        assert(cJSON_IsString(field) && strcmp(field->valuestring, binding) == 0);
+    }
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "firmwareVersion")), "0.1.0-fixture") == 0);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(result, "uptimeMs")) == uptime_ms);
 }
@@ -123,10 +129,11 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
 {
     assert(clock_calls == 2 && access_calls == 1);
     assert(input->can_update != NULL && !ota->staged);
-    assert(input->capability_count == 4 && strcmp(input->capabilities[0], "status") == 0);
+    assert(input->capability_count == 5 && strcmp(input->capabilities[0], "status") == 0);
     assert(strcmp(input->capabilities[1], "pairing_display") == 0);
     assert(strcmp(input->capabilities[2], "ota") == 0);
-    assert(strcmp(input->capabilities[3], "volume") == 0);
+    assert(strcmp(input->capabilities[3], "channel_status") == 0);
+    assert(strcmp(input->capabilities[4], "volume") == 0);
     assert((input->volume_change != NULL) == (sync_calls == 3 || sync_calls == 4));
     assert(strcmp(endpoint->access_token, "placeholder-grant") == 0);
     *output = (nearic_service_sync_output_t){ .http_status = 200 };
@@ -267,8 +274,44 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
     return 0;
 }
 
+static void receive_status(nearic_service_status_t *status, const char *json, uint64_t uptime)
+{
+    cJSON *snapshot = cJSON_Parse(json);
+    assert(snapshot != NULL);
+    nearic_service_status_receive(status, snapshot, uptime);
+    cJSON_Delete(snapshot);
+}
+
+static void test_channel_status(void)
+{
+    nearic_service_status_t status = {0};
+    receive_status(&status, "{\"registrationStatus\":\"pending\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"A\"}}", 10);
+    receive_status(&status, "{\"registrationStatus\":\"registered\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"A\",\"bindingId\":null}}", 20);
+    assert(!status.pending);
+    receive_status(&status, "{\"registrationStatus\":\"registered\",\"bindingId\":null,"
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"A\"}}", 30);
+    receive_status(&status, "{\"registrationStatus\":\"registered\","
+                   "\"acknowledgedOperationId\":\"unrelated\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"B\"}}", 40);
+    cJSON *result = nearic_service_status_result(&status, "0.1.0-fixture");
+    expect_result(result, "A", NULL, 30);
+    cJSON_Delete(result);
+    receive_status(&status, "{\"registrationStatus\":\"registered\",\"bindingId\":\"voice\","
+                   "\"acknowledgedOperationId\":\"A\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"B\"}}", 50);
+    result = nearic_service_status_result(&status, "0.1.0-fixture");
+    expect_result(result, "B", NULL, 50);
+    cJSON_Delete(result);
+    receive_status(&status, "{\"registrationStatus\":\"registered\","
+                   "\"acknowledgedOperationId\":\"B\"}", 60);
+    assert(!status.pending);
+}
+
 int main(void)
 {
+    test_channel_status();
     const nearic_pilot_profile_t profile = {
         .origin = { .host = "nearic.fixture.invalid", .port = 443, .ca_pem = "fixture", .timeout_ms = 2000 },
         .clock = { .host = "time.fixture.invalid" },
