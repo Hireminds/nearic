@@ -1,5 +1,7 @@
 # Шрифт экрана настройки
 
-Файлы nearic_setup_regular.c и nearic_setup_bold.c содержат латиницу и кириллицу из DejaVu Sans 2.37, преобразованные для LVGL.
+Файлы nearic_setup_regular.c, nearic_setup_bold.c и nearic_setup_caption.c содержат латиницу и кириллицу из DejaVu Sans 2.37, преобразованные для LVGL.
+
+Компактный nearic_wifi_action.c содержит символы подписей нижней кнопки Wi-Fi.
 
 Для повторной генерации используйте lv_font_conv 1.5.3 и параметры в начале каждого файла. Лицензия шрифта находится рядом.

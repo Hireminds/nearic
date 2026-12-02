@@ -44,6 +44,9 @@ jobs:
           cc "${flags[@]}" tests/firmware/test_volume_state.c firmware/main/volume_state.c \
             -o "$RUNNER_TEMP/nearic-volume-state-test"
           "$RUNNER_TEMP/nearic-volume-state-test"
+          cc "${flags[@]}" tests/firmware/test_setup_dns.c firmware/main/setup_dns_packet.c \
+            -o "$RUNNER_TEMP/nearic-setup-dns-test"
+          "$RUNNER_TEMP/nearic-setup-dns-test"
           mbedtls_dir=/opt/esp/idf/components/mbedtls/mbedtls
           make -C "$mbedtls_dir" -j2 lib
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \

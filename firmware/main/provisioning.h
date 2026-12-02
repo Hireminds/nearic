@@ -19,6 +19,7 @@ typedef enum {
 typedef struct {
     nearic_setup_phase_t phase;
     nearic_setup_ap_t ap;
+    bool phone_joined;
     bool phone_page_active;
     bool has_trial_result;
     nearic_wifi_trial_result_t trial_result;
