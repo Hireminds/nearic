@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import sqlite3
+import ssl
 import tempfile
 import unittest
 import urllib.error
@@ -32,7 +33,7 @@ class StationTests(unittest.TestCase):
         secrets = {}
         session = {"operatorName": "Operator A"}
         with (
-            patch.dict("os.environ", {}, clear=True),
+            patch.dict("os.environ", {"NEARIC_UNIFIED_CLI": "1"}, clear=True),
             patch("sys.stdin.isatty", return_value=True),
             patch("getpass.getpass", return_value=token) as prompt,
             patch("keyring.get_password", side_effect=lambda s, a: secrets.get((s, a))),
@@ -45,7 +46,9 @@ class StationTests(unittest.TestCase):
             ) as request,
             patch("sys.argv", ["nearic", "login", origin + "/"]),
         ):
-            station.main()
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                station.main()
+            self.assertIn("nearic operator prepare", output.getvalue())
             service, path = request.call_args.args
             self.assertEqual(
                 (service.origin, service.token, path),
@@ -54,14 +57,19 @@ class StationTests(unittest.TestCase):
             with (
                 patch(
                     "sys.argv",
-                    ["nearic", "prepare", "--port", "usb", "--public-key", __file__],
+                    ["nearic", "prepare"],
                 ),
+                patch("serial.tools.list_ports.comports", return_value=[
+                    Mock(device="/dev/cu.Bluetooth-Incoming-Port", vid=None, pid=None),
+                    Mock(device="/dev/cu.usbmodem101", vid=0x303A, pid=0x1001),
+                ]),
                 patch.object(Path, "home", return_value=self.work),
                 patch.object(station, "prepare") as prepare,
                 patch.object(station, "print_label"),
             ):
                 station.main()
                 service = prepare.call_args.args[0]
+                self.assertEqual(prepare.call_args.args[1], "/dev/cu.usbmodem101")
                 self.assertEqual((service.origin, service.token, service.api), (origin, token, station.PERSONAL_API))
             prompt.assert_called_once()
 
@@ -199,7 +207,7 @@ class StationTests(unittest.TestCase):
         save.assert_any_call("nearic-station", "https://pilot.example", token)
         prompt.assert_not_called()
         self.assertNotIn(token, output.getvalue())
-        self.assertIn("nearic prepare", output.getvalue())
+        self.assertIn("nearic operator prepare", output.getvalue())
         self.assertNotIn("./nearic", output.getvalue())
 
     def test_operation_survives_restart_and_is_bound_to_origin_and_board(self):
@@ -218,6 +226,46 @@ class StationTests(unittest.TestCase):
                 original, station.operation_for(db, "https://one.example", "456")
             )
         db.close()
+
+    def test_retrying_a_lost_reservation_response_reuses_the_same_request(self):
+        mac = "001122334455"
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for api in (station.API, station.PERSONAL_API):
+            service = Mock(origin="https://nearic.example", api=api)
+            received = []
+
+            def reservation(path, body):
+                received.append((path, dict(body)))
+                if len(received) == 1:
+                    raise urllib.error.URLError(ssl.SSLEOFError("unexpected EOF"))
+                return {**received[0][1], "deviceId": self.device, "status": "reserved"}
+
+            service.request.side_effect = reservation
+            with self.subTest(api=api), patch("time.sleep") as sleep:
+                result = station.reserve(service, db, mac)
+                self.assertEqual(received, [received[0], received[0]])
+                self.assertEqual(result["operationId"], received[0][1]["operationId"])
+                sleep.assert_called_once()
+
+    def test_reservation_stops_after_repeated_disconnects_and_fails_fast_on_rejection(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for error, attempts in [
+            (ConnectionResetError(), 3),
+            (urllib.error.URLError(ssl.SSLCertVerificationError("invalid certificate")), 1),
+            (urllib.error.HTTPError("https://nearic.example", 401, "Unauthorized", {}, None), 1),
+        ]:
+            service = Mock(origin="https://nearic.example", api=station.PERSONAL_API)
+            service.request.side_effect = error
+            with self.subTest(error=error), patch("time.sleep") as sleep, self.assertRaises(OSError) as caught:
+                station.reserve(service, db, "001122334455")
+            self.assertEqual(service.request.call_count, attempts)
+            self.assertEqual(sleep.call_count, attempts - 1)
+            if attempts == 1:
+                self.assertIs(caught.exception, error)
+            else:
+                self.assertIn("резервировании", str(caught.exception))
 
     def test_second_operator_discovers_operation_on_another_computer(self):
         mac = "001122334455"
