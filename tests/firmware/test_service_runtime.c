@@ -1,0 +1,333 @@
+#include <assert.h>
+#include <setjmp.h>
+#include <string.h>
+
+#include "audio_volume.h"
+#include "device_access.h"
+#include "device_bootstrap.h"
+#include "esp_app_desc.h"
+#include "esp_system.h"
+#include "freertos/task.h"
+#include "service_runtime.h"
+#include "service_status.h"
+#include "service_sync.h"
+
+static jmp_buf finished;
+static TaskFunction_t service_task;
+static void *task_context;
+static int64_t now = INT64_C(1000000);
+static unsigned clock_calls;
+static unsigned access_calls;
+static unsigned sync_calls;
+static unsigned waits;
+static unsigned clear_calls;
+static unsigned first_uptime_ms;
+static unsigned second_uptime_ms;
+static unsigned volume_snapshots;
+
+const esp_app_desc_t *esp_app_get_description(void)
+{
+    static const esp_app_desc_t description = { .version = "0.1.0-fixture" };
+    return &description;
+}
+
+void esp_restart(void)
+{
+    assert(false);
+}
+
+int xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
+                unsigned priority, TaskHandle_t *task)
+{
+    assert(strcmp(name, "nearic_service") == 0);
+    assert(stack_bytes >= 4096 && priority > 0);
+    service_task = fn;
+    task_context = context;
+    *task = &now;
+    return pdPASS;
+}
+
+void xTaskNotifyGive(TaskHandle_t task)
+{
+    assert(task == &now);
+}
+
+int64_t esp_timer_get_time(void)
+{
+    return now;
+}
+
+bool nearic_https_valid_origin(const nearic_update_endpoint_t *origin)
+{
+    return origin != NULL && origin->host != NULL && origin->ca_pem != NULL;
+}
+
+esp_err_t nearic_clock_sync(const nearic_clock_source_t *source)
+{
+    assert(strcmp(source->host, "time.fixture.invalid") == 0);
+    ++clock_calls;
+    return clock_calls > 1 ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *origin,
+                                   nearic_device_grant_t *grant, int *http_status)
+{
+    assert(clock_calls == 2);
+    assert(origin->access_token == NULL);
+    assert(strcmp(origin->host, "nearic.fixture.invalid") == 0);
+    strcpy(grant->access_token, "placeholder-grant");
+    *http_status = 0;
+    ++access_calls;
+    return ESP_OK;
+}
+
+esp_err_t nearic_device_access_clear(void)
+{
+    ++clear_calls;
+    return ESP_OK;
+}
+
+bool nearic_audio_volume_available(void)
+{
+    return true;
+}
+
+bool nearic_audio_volume_prepare(nearic_volume_change_t *change)
+{
+    if (sync_calls != 3 && sync_calls != 4) {
+        return false;
+    }
+    *change = (nearic_volume_change_t){
+        .active = true, .id = "00112233445566778899aabbccddeeff", .value = 45,
+    };
+    return true;
+}
+
+void nearic_audio_volume_receive(const nearic_volume_snapshot_t *snapshot)
+{
+    assert((sync_calls == 3 || sync_calls == 5) && snapshot->value == 45 && snapshot->revision == 1);
+    ++volume_snapshots;
+}
+
+static void expect_result(const cJSON *result, const char *operation, const char *binding, unsigned uptime_ms)
+{
+    assert(cJSON_IsObject(result));
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "operationId")), operation) == 0);
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(result, "bindingId");
+    if (binding == NULL) {
+        assert(field == NULL);
+    } else {
+        assert(cJSON_IsString(field) && strcmp(field->valuestring, binding) == 0);
+    }
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "firmwareVersion")), "0.1.0-fixture") == 0);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(result, "uptimeMs")) == uptime_ms);
+}
+
+esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_endpoint_t *endpoint,
+                              const nearic_service_sync_input_t *input,
+                              nearic_service_sync_output_t *output)
+{
+    assert(clock_calls == 2 && access_calls == 1);
+    assert(input->can_update != NULL && !ota->staged);
+    assert(input->capability_count == 5 && strcmp(input->capabilities[0], "status") == 0);
+    assert(strcmp(input->capabilities[1], "pairing_display") == 0);
+    assert(strcmp(input->capabilities[2], "ota") == 0);
+    assert(strcmp(input->capabilities[3], "channel_status") == 0);
+    assert(strcmp(input->capabilities[4], "volume") == 0);
+    assert((input->volume_change != NULL) == (sync_calls == 3 || sync_calls == 4));
+    assert(strcmp(endpoint->access_token, "placeholder-grant") == 0);
+    *output = (nearic_service_sync_output_t){ .http_status = 200 };
+    switch (++sync_calls) {
+    case 1:
+        assert(input->renew_registration_code == NULL && input->operation_result == NULL);
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"pending\","
+            "\"registrationCode\":{\"value\":\"123456\",\"remainingSeconds\":3},"
+            "\"registrationCodeRevision\":\"revision-fixture\"}");
+        break;
+    case 2:
+        assert(input->renew_registration_code != NULL &&
+               strcmp(input->renew_registration_code, "revision-fixture") == 0);
+        // Reconfigure the radio before this response is delivered.
+        nearic_service_runtime_set_online(false);
+        nearic_service_runtime_set_online(true);
+        assert(!input->can_update(input->context));
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"stale\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-stale\",\"bindingId\":\"stale\"}}");
+        output->volume_available = true;
+        output->volume = (nearic_volume_snapshot_t){.value = 65, .revision = 2};
+        break;
+    case 3:
+        assert(input->renew_registration_code == NULL && input->operation_result == NULL);
+        assert(input->can_update(input->context));
+        first_uptime_ms = now / 1000;
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"a\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"a\"}}");
+        output->volume_available = true;
+        output->volume = (nearic_volume_snapshot_t){.value = 45, .revision = 1};
+        break;
+    case 4:
+        expect_result(input->operation_result, "op-1", "a", first_uptime_ms);
+        assert(input->volume_change->active && input->volume_change->value == 45);
+        output->http_status = 0;
+        return ESP_FAIL;
+    case 5:
+        expect_result(input->operation_result, "op-1", "a", first_uptime_ms);
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"acknowledgedOperationId\":\"op-other\"}");
+        output->volume_available = true;
+        output->volume = (nearic_volume_snapshot_t){.value = 45, .revision = 1};
+        break;
+    case 6:
+        expect_result(input->operation_result, "op-1", "a", first_uptime_ms);
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"acknowledgedOperationId\":\"op-1\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"b\"}}");
+        break;
+    case 7:
+        assert(input->operation_result == NULL);
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"a\"}}");
+        break;
+    case 8:
+        assert(input->operation_result == NULL);
+        // A failed activation must release the reservation for future setup.
+        ota->staged = true;
+        assert(input->can_update(input->context));
+        assert(!nearic_service_runtime_begin_setup());
+        ota->staged = false;
+        second_uptime_ms = now / 1000;
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"b\"}}");
+        break;
+    case 9:
+        assert(second_uptime_ms > first_uptime_ms);
+        expect_result(input->operation_result, "op-2", "b", second_uptime_ms);
+        // Setup may take the link offline while the server rejects the grant.
+        assert(nearic_service_runtime_begin_setup());
+        nearic_registration_t registration;
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_BOUND);
+        output->http_status = 403;
+        return ESP_FAIL;
+    default:
+        assert(false);
+    }
+    assert(output->snapshot != NULL);
+    assert(nearic_registration_parse(output->snapshot, &output->registration));
+    return ESP_OK;
+}
+
+uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
+{
+    assert(clear == pdTRUE);
+    nearic_registration_t registration;
+    const bool reachable = nearic_service_runtime_get_registration(&registration);
+    switch (++waits) {
+    case 1:
+        assert(delay == 4000 && clock_calls == 1 && sync_calls == 0 && access_calls == 0);
+        assert(registration.phase == NEARIC_REGISTRATION_WAITING);
+        break;
+    case 2:
+        assert(sync_calls == 1 && registration.phase == NEARIC_REGISTRATION_CODE_READY);
+        assert(strcmp(registration.code, "123456") == 0 && registration.remaining_seconds == 3);
+        now += INT64_C(3000000);
+        nearic_service_runtime_get_registration(&registration);
+        assert(registration.phase == NEARIC_REGISTRATION_CODE_EXPIRED && registration.code[0] == '\0');
+        nearic_service_runtime_renew_code();
+        break;
+    case 3:
+        assert(sync_calls == 2 && registration.phase == NEARIC_REGISTRATION_WAITING);
+        break;
+    case 4:
+        assert(sync_calls == 3 && reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
+        break;
+    case 5:
+        assert(sync_calls == 4 && !reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
+        nearic_service_runtime_set_online(false);
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_BOUND);
+        nearic_service_runtime_set_online(true);
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_BOUND);
+        break;
+    case 6:
+    case 7:
+    case 8:
+    case 9:
+        assert(sync_calls == waits - 1 && reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
+        break;
+    case 10:
+        assert(sync_calls == 9 && !reachable && registration.phase == NEARIC_REGISTRATION_WAITING);
+        nearic_service_runtime_set_online(true);
+        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(registration.phase == NEARIC_REGISTRATION_WAITING);
+        break;
+    case 11:
+        assert(sync_calls == 9 && clear_calls == 1 && delay == portMAX_DELAY);
+        assert(volume_snapshots == 2);
+        assert(nearic_service_runtime_begin_setup());
+        longjmp(finished, 1);
+    default:
+        assert(false);
+    }
+    now += INT64_C(2000000);
+    return 0;
+}
+
+static void receive_status(nearic_service_status_t *status, const char *json, uint64_t uptime)
+{
+    cJSON *snapshot = cJSON_Parse(json);
+    assert(snapshot != NULL);
+    nearic_service_status_receive(status, snapshot, uptime);
+    cJSON_Delete(snapshot);
+}
+
+static void test_channel_status(void)
+{
+    nearic_service_status_t status = {0};
+    receive_status(&status, "{\"registrationStatus\":\"pending\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"A\"}}", 10);
+    receive_status(&status, "{\"registrationStatus\":\"registered\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"A\",\"bindingId\":null}}", 20);
+    assert(!status.pending);
+    receive_status(&status, "{\"registrationStatus\":\"registered\",\"bindingId\":null,"
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"A\"}}", 30);
+    receive_status(&status, "{\"registrationStatus\":\"registered\","
+                   "\"acknowledgedOperationId\":\"unrelated\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"B\"}}", 40);
+    cJSON *result = nearic_service_status_result(&status, "0.1.0-fixture");
+    expect_result(result, "A", NULL, 30);
+    cJSON_Delete(result);
+    receive_status(&status, "{\"registrationStatus\":\"registered\",\"bindingId\":\"voice\","
+                   "\"acknowledgedOperationId\":\"A\","
+                   "\"command\":{\"type\":\"get_status\",\"operationId\":\"B\"}}", 50);
+    result = nearic_service_status_result(&status, "0.1.0-fixture");
+    expect_result(result, "B", NULL, 50);
+    cJSON_Delete(result);
+    receive_status(&status, "{\"registrationStatus\":\"registered\","
+                   "\"acknowledgedOperationId\":\"B\"}", 60);
+    assert(!status.pending);
+}
+
+int main(void)
+{
+    test_channel_status();
+    const nearic_pilot_profile_t profile = {
+        .origin = { .host = "nearic.fixture.invalid", .port = 443, .ca_pem = "fixture", .timeout_ms = 2000 },
+        .clock = { .host = "time.fixture.invalid" },
+        .registration_url = "https://nearic.fixture.invalid/box",
+    };
+    nearic_pilot_profile_t invalid = profile;
+    invalid.registration_url = "http://nearic.fixture.invalid/box";
+    assert(nearic_service_runtime_start(&invalid) == ESP_ERR_INVALID_ARG);
+    invalid = profile;
+    invalid.origin.access_token = "embedded-token";
+    assert(nearic_service_runtime_start(&invalid) == ESP_ERR_INVALID_ARG);
+    assert(nearic_service_runtime_start(&profile) == ESP_OK);
+    nearic_service_runtime_set_online(true);
+    if (setjmp(finished) == 0) {
+        service_task(task_context);
+        assert(false);
+    }
+    return 0;
+}

@@ -8,7 +8,9 @@
 #include "esp_wifi_types.h"
 
 esp_err_t nearic_network_init(bool *configured);
-bool nearic_network_wait_for_address(void);
+// Call on the network owner task in station mode. Connection attempts do not
+// block the screen from opening local Wi-Fi setup.
+bool nearic_network_poll_address(void);
 
 typedef struct {
     char ssid[sizeof("Nearic-000000")];

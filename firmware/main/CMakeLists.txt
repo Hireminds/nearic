@@ -1,8 +1,25 @@
 idf_component_register(
     SRCS "main.c" "display.c" "network.c" "provisioning.c" "wifi_settings.c" "device_access.c"
          "device_https.c" "device_bootstrap.c" "service_sync.c" "update.c" "update_journal.c" "update_download.c"
-         "clock_sync.c" "roughtime_packet.c"
-    PRIV_REQUIRES app_update bootloader_support esp_app_format esp_event esp_hw_support
+         "clock_sync.c" "roughtime_packet.c" "registration.c" "json_object.c" "service_runtime.c" "service_status.c"
+         "usb_preparation.c" "audio_volume.c" "volume_state.c" "volume_wire.c"
+         "fonts/nearic_setup_regular.c" "fonts/nearic_setup_bold.c"
+    PRIV_REQUIRES app_update bootloader_support esp_app_format esp_driver_gpio esp_driver_usb_serial_jtag
+                  esp_event esp_hw_support
                   esp_http_client esp_http_server esp_netif esp_timer esp_wifi esphome__libsodium
                   json lwip mbedtls nvs_flash
+    EMBED_FILES "setup/index.html" "setup/setup.css" "setup/setup.js"
 )
+
+if(NEARIC_PILOT_PROFILE)
+    configure_file("${NEARIC_PILOT_PROFILE}" "${CMAKE_CURRENT_BINARY_DIR}/nearic_pilot_profile.h" COPYONLY)
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NEARIC_HAS_PILOT_PROFILE=1)
+endif()
+
+if(NEARIC_HOME_CHARACTER_SOURCE)
+    set(nearic_home_character "${CMAKE_CURRENT_BINARY_DIR}/nearic_home_character.c")
+    configure_file("${NEARIC_HOME_CHARACTER_SOURCE}" "${nearic_home_character}" COPYONLY)
+    target_sources(${COMPONENT_LIB} PRIVATE "${nearic_home_character}")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NEARIC_HAS_HOME_CHARACTER=1)
+endif()

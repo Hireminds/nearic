@@ -105,19 +105,6 @@ esp_err_t nearic_https_request(const nearic_update_endpoint_t *endpoint, const c
 
 enum { RESPONSE_LIMIT = 4096 };
 
-bool nearic_json_unique_keys(const cJSON *object)
-{
-    if (!cJSON_IsObject(object)) {
-        return false;
-    }
-    for (const cJSON *field = object->child; field != NULL; field = field->next) {
-        if (cJSON_GetObjectItemCaseSensitive(object, field->string) != field) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool has_null_escape(const char *body)
 {
     for (const char *p = body; *p != '\0'; ++p) {

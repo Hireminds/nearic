@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Настройка Wi-Fi · Nearic</title>
+  <link rel="stylesheet" href="/setup.css">
+  <script src="/setup.js" defer></script>
+</head>
+<body>
+  <header>
+    <svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false">
+      <path d="M2 11v2m4-6v10m4-15v20m4-16v13m4-11v9m4-6v2"/>
+    </svg>
+    <span>nearic</span>
+  </header>
+  <main>
+    <section id="progress" role="status" aria-live="polite">
+      <h1 id="progress-title">Ищем сети Wi-Fi…</h1>
+      <p id="progress-note">Доступные сети появятся здесь.</p>
+    </section>
+    <section id="networks" hidden>
+      <h1>Домашний Wi-Fi</h1>
+      <p>Выберите сеть 2,4 ГГц для колонки.</p>
+      <p id="scan-error" role="alert" class="warning" hidden></p>
+      <ul id="choices"></ul>
+      <button id="rescan" class="quiet" type="button">Обновить список</button>
+    </section>
+    <section id="password" hidden>
+      <button id="back" class="quiet back" type="button">Выбрать другую сеть</button>
+      <h1 id="network-name"></h1>
+      <form id="connect" autocomplete="off">
+        <div id="password-control" class="field">
+          <input id="key" type="password" placeholder="Пароль" aria-label="Пароль"
+                 maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <button id="visibility" class="quiet touch" type="button" aria-label="Показать пароль"
+                  aria-controls="key">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M2 12c2.5-4.7 5.9-7 10-7s7.5 2.3 10 7c-2.5 4.7-5.9 7-10 7s-7.5-2.3-10-7Z"/>
+              <circle cx="12" cy="12" r="3"/>
+              <path d="m3 3 18 18" id="eye-slash" hidden/>
+            </svg>
+          </button>
+        </div>
+        <p id="connect-error" role="alert" class="error" hidden></p>
+        <p>Когда Nearic подключится, его временная сеть закроется. Следующий шаг появится на колонке.</p>
+        <button id="submit" type="submit">Подключить Nearic</button>
+      </form>
+    </section>
+    <noscript><p>Включите JavaScript в браузере, чтобы выбрать сеть.</p></noscript>
+  </main>
+  <template id="wifi">
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         stroke-width="2" stroke-linecap="round" aria-hidden="true">
+      <path d="M2 8.8a16 16 0 0 1 20 0M5.5 12.5a10.5 10.5 0 0 1 13 0m-9.5 3.4a4.8 4.8 0 0 1 6 0M12 19.5h.01"/>
+    </svg>
+  </template>
+</body>
+</html>
