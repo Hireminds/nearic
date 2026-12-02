@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -109,11 +110,33 @@ def operation_for(db, origin, mac):
 
 
 
+def request_reservation(service, body):
+    # The same operation ID can be submitted again if the service's reply was lost.
+    for attempt in range(1, 4):
+        try:
+            return service.request(service.api, body)
+        except OSError as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            tls_eof = isinstance(cause, ssl.SSLError) and (
+                getattr(cause, "reason", None) == "UNEXPECTED_EOF_WHILE_READING"
+            )
+            if not isinstance(cause, (ssl.SSLEOFError, ConnectionResetError)) and not tls_eof:
+                raise
+            if attempt == 3:
+                raise OSError(
+                    "При резервировании колонки связь с сервисом трижды прервалась. "
+                    "Запись прошивки ещё не началась. Повторите ту же команду."
+                ) from exc
+            print(f"Связь с сервисом прервалась. Повтор резервирования ({attempt + 1}/3)…",
+                  file=sys.stderr, flush=True)
+            time.sleep(attempt)
+
+
 def reserve(service, db, mac):
     suggested = operation_for(db, service.origin, mac)
     body = {"operationId": suggested, "model": MODEL}
     if service.api == API:
-        reply = service.request(API, body)
+        reply = request_reservation(service, body)
         check_reply(reply, suggested)
         return reply
 
@@ -131,7 +154,7 @@ def reserve(service, db, mac):
     ).fetchone()
     if previous:
         body["operationId"] = previous[0]
-    reply = service.request(PERSONAL_API, {**body, "hardwareId": hardware})
+    reply = request_reservation(service, {**body, "hardwareId": hardware})
     if reply.get("hardwareId") != hardware or reply.get("status") not in ("reserved", "ready"):
         raise ValueError("Reservation does not match the connected board")
     operation = reply["operationId"]
@@ -396,7 +419,7 @@ def keyring_access():
 def main():
     unified = os.environ.get("NEARIC_UNIFIED_CLI") == "1"
     login_command = "nearic operator login" if unified else "./nearic login"
-    prepare_command = "nearic prepare" if unified else "./nearic prepare"
+    prepare_command = "nearic operator prepare" if unified else "./nearic prepare"
     parser = argparse.ArgumentParser(prog="nearic", description=__doc__)
     parser.add_argument(
         "--origin",
@@ -414,7 +437,9 @@ def main():
         help="Read the station credential issued by Nearic from a pipe",
     )
     prepare_cmd = commands.add_parser("prepare")
-    prepare_cmd.add_argument("--port")
+    if unified:
+        prepare_cmd.prog = prepare_command
+    prepare_cmd.add_argument("--port", help="Override automatic selection of a single connected BOX")
     prepare_cmd.add_argument(
         "--public-key",
         default=Path(__file__).resolve().parents[1] / "release/pilot-signing.pub",
