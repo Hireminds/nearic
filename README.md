@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Hireminds/nearic-design-system/main/assets/brand/nearic-dark.svg">
+  <img src="https://raw.githubusercontent.com/Hireminds/nearic-design-system/main/assets/brand/nearic-light.svg" alt="Nearic" width="180">
+</picture>
+
 # Nearic Firmware
 
 Прошивка Nearic управляет звуком, экраном, сенсорным вводом и обновлениями устройства. Первая аппаратная платформа — ESP32-S3-BOX-3B.
