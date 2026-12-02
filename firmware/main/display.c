@@ -8,6 +8,8 @@
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
 
+LV_FONT_DECLARE(nearic_wifi_action)
+LV_FONT_DECLARE(nearic_setup_caption)
 LV_FONT_DECLARE(nearic_setup_regular)
 LV_FONT_DECLARE(nearic_setup_bold)
 #ifdef NEARIC_HAS_HOME_CHARACTER
@@ -55,9 +57,18 @@ static lv_obj_t *volume_up;
 static nearic_wifi_setup_action_t request_action;
 static void (*request_renewal)(void);
 static bool cancels_setup;
-// LVGL refers to this buffer rather than keeping a separate heap copy of the
-// credentials. Every screen transition clears it under the display lock.
-static char details[128];
+typedef enum { WIFI_JOIN_QR, WIFI_PORTAL_QR, WIFI_MANUAL } wifi_page_t;
+
+static struct {
+    lv_obj_t *panel;
+    lv_obj_t *content;
+    lv_obj_t *button;
+    lv_obj_t *qr;
+    nearic_setup_ap_t ap;
+    wifi_page_t page;
+    bool joined;
+    bool change_network;
+} wifi_view;
 static char rendered_code[sizeof(((nearic_registration_t *)0)->code)];
 static const char *qr_url;
 
@@ -103,6 +114,166 @@ static lv_obj_t *settings_action(lv_obj_t *parent, const char *text, const lv_fo
     lv_obj_center(label);
     lv_obj_add_event_cb(button, on_press, LV_EVENT_CLICKED, NULL);
     return button;
+}
+
+static lv_obj_t *wifi_container(lv_obj_t *parent, int width, int height)
+{
+    lv_obj_t *container = lv_obj_create(parent);
+    lv_obj_remove_style_all(container);
+    lv_obj_set_size(container, width, height);
+    lv_obj_remove_flag(container, LV_OBJ_FLAG_SCROLLABLE);
+    return container;
+}
+
+static lv_obj_t *wifi_text(lv_obj_t *parent, const char *text, const lv_font_t *font,
+                           uint32_t color)
+{
+    lv_obj_t *label = create_label(parent, font, color);
+    lv_label_set_text_static(label, text);
+    return label;
+}
+
+static void clear_wifi_qr(void)
+{
+    if (wifi_view.qr != NULL) {
+        lv_draw_buf_t *buffer = lv_canvas_get_draw_buf(wifi_view.qr);
+        if (buffer != NULL) {
+            lv_draw_buf_clear(buffer, NULL);
+        }
+        wifi_view.qr = NULL;
+    }
+}
+
+static void close_wifi_view(void)
+{
+    if (wifi_view.panel != NULL) {
+        clear_wifi_qr();
+        lv_obj_delete(wifi_view.panel);
+        explicit_bzero(&wifi_view, sizeof(wifi_view));
+    }
+}
+
+static void wifi_manual_row(const char *caption, const char *value, int y)
+{
+    lv_obj_t *name = wifi_text(wifi_view.content, caption, &nearic_setup_caption, COLOR_MUTED);
+    lv_obj_set_pos(name, 13, y + 3);
+    lv_point_t size;
+    lv_text_get_size(&size, value, &nearic_setup_bold, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int x = 101;
+    const lv_font_t *font = &nearic_setup_bold;
+    if (size.x > 307 - x) {
+        font = &nearic_setup_caption;
+        lv_text_get_size(&size, value, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (size.x > 307 - x) {
+            x = 307 - size.x;
+        }
+    }
+    lv_obj_t *field = wifi_text(wifi_view.content, value, font, COLOR_TEXT);
+    lv_obj_set_pos(field, x, y);
+}
+
+static bool show_wifi_qr(bool portal)
+{
+    const int side = portal ? 165 : 164;
+    lv_obj_t *frame = wifi_container(wifi_view.content, side, side);
+    lv_obj_set_pos(frame, 13, 9);
+    lv_obj_set_style_bg_color(frame, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(frame, LV_OPA_COVER, 0);
+    wifi_view.qr = lv_qrcode_create(frame);
+    // Leave at least four white modules on every edge at integer module scale.
+    lv_qrcode_set_size(wifi_view.qr, portal ? 125 : 132);
+    lv_qrcode_set_quiet_zone(wifi_view.qr, false);
+    lv_qrcode_set_light_color(wifi_view.qr, lv_color_white());
+    lv_qrcode_set_dark_color(wifi_view.qr, lv_color_black());
+    lv_obj_center(wifi_view.qr);
+    char payload[80];
+    // The AP generator uses only QR-safe alphanumeric credentials and a hyphen.
+    int length = portal ? snprintf(payload, sizeof(payload), "http://%s/", wifi_view.ap.address) :
+                          snprintf(payload, sizeof(payload), "WIFI:T:WPA;S:%s;P:%s;;",
+                                   wifi_view.ap.ssid, wifi_view.ap.password);
+    bool ok = length > 0 && (size_t)length < sizeof(payload) &&
+              lv_qrcode_update(wifi_view.qr, payload, (uint32_t)length) == LV_RESULT_OK;
+    explicit_bzero(payload, sizeof(payload));
+    if (!ok) {
+        clear_wifi_qr();
+        lv_obj_delete(frame);
+        return false;
+    }
+    lv_obj_t *help = wifi_container(wifi_view.content, 120, side);
+    lv_obj_set_pos(help, 187, 9);
+    lv_obj_set_flex_flow(help, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(help, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(help, 8, 0);
+    lv_obj_set_style_text_line_space(help, 2, 0);
+    lv_obj_set_width(wifi_text(help, portal ? "Телефон подключён" : "Подключите телефон",
+                               &nearic_setup_bold, COLOR_TEXT), 120);
+    lv_obj_set_width(wifi_text(help, portal ? "Нет окна настроек? Сканируйте код." :
+                               "Наведите камеру на код и подтвердите вход в сеть.",
+                               &nearic_setup_caption, COLOR_MUTED), 120);
+    if (portal) {
+        wifi_text(help, wifi_view.ap.address, &nearic_setup_regular, COLOR_TEXT);
+    }
+    return true;
+}
+
+static void render_wifi_page(void)
+{
+    clear_wifi_qr();
+    lv_obj_clean(wifi_view.content);
+    if (wifi_view.page != WIFI_MANUAL && !show_wifi_qr(wifi_view.page == WIFI_PORTAL_QR)) {
+        wifi_view.page = WIFI_MANUAL;
+    }
+    const char *action = "Ввести вручную";
+    if (wifi_view.page == WIFI_MANUAL) {
+        lv_obj_set_pos(wifi_text(wifi_view.content, LV_SYMBOL_WIFI, LV_FONT_DEFAULT, COLOR_NETWORK), 13, 11);
+        lv_obj_set_pos(wifi_text(wifi_view.content, "Подключите телефон", &nearic_setup_bold, COLOR_TEXT), 39, 9);
+        wifi_manual_row("Сеть", wifi_view.ap.ssid, 45);
+        wifi_manual_row("Пароль", wifi_view.ap.password, 77);
+        wifi_manual_row("В браузере", wifi_view.ap.address, 111);
+        action = wifi_view.change_network ? "Отменить смену сети" : "Показать QR";
+    } else if (wifi_view.page == WIFI_PORTAL_QR) {
+        action = "Назад к Wi-Fi";
+    }
+    lv_label_set_text_static(lv_obj_get_child(wifi_view.button, 0), action);
+}
+
+static void wifi_page_clicked(lv_event_t *event)
+{
+    (void)event;
+    if (wifi_view.change_network) {
+        if (request_action != NULL) {
+            request_action(true);
+        }
+        return;
+    }
+    wifi_view.page = wifi_view.page == WIFI_JOIN_QR ? WIFI_MANUAL : WIFI_JOIN_QR;
+    render_wifi_page();
+}
+
+static void show_wifi_page(const nearic_setup_status_t *setup, bool change_network)
+{
+    if (wifi_view.panel != NULL && wifi_view.joined == setup->phone_joined &&
+        wifi_view.change_network == change_network &&
+        memcmp(&wifi_view.ap, &setup->ap, sizeof(wifi_view.ap)) == 0) {
+        return;
+    }
+
+    if (wifi_view.panel == NULL) {
+        wifi_view.panel = wifi_container(lv_screen_active(), 320, 240);
+        lv_obj_set_style_bg_color(wifi_view.panel, lv_color_hex(COLOR_CANVAS), 0);
+        lv_obj_set_style_bg_opa(wifi_view.panel, LV_OPA_COVER, 0);
+        wifi_view.content = wifi_container(wifi_view.panel, 320, 180);
+        wifi_view.button = settings_action(wifi_view.panel, "", &nearic_wifi_action, 294, 44, wifi_page_clicked);
+        lv_obj_set_pos(wifi_view.button, 13, 187);
+    }
+    wifi_view.ap = setup->ap;
+    wifi_view.joined = setup->phone_joined;
+    wifi_view.change_network = change_network;
+    wifi_view.page = setup->phone_joined ? WIFI_PORTAL_QR : WIFI_JOIN_QR;
+    if (change_network) {
+        wifi_view.page = WIFI_MANUAL;
+    }
+    render_wifi_page();
 }
 
 static void show_volume(uint8_t value)
@@ -392,7 +563,7 @@ esp_err_t nearic_display_status(const char *status)
         return ESP_ERR_TIMEOUT;
     }
 
-    explicit_bzero(details, sizeof(details));
+    close_wifi_view();
     hide_registration();
     lv_label_set_text(status_label, status);
     indicate(home_panel, false);
@@ -418,10 +589,19 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     const char *button = configured ? "Сменить сеть Wi-Fi" : "Начать снова";
     bool warning = false;
     bool cancel = false;
-    explicit_bzero(details, sizeof(details));
     hide_registration();
     indicate(home_panel, false);
     indicate(binding_label, false);
+    const bool accepts_phone = setup->phase == NEARIC_SETUP_READY || setup->phase == NEARIC_SETUP_SCANNING ||
+                               setup->phase == NEARIC_SETUP_RETRY;
+    if (accepts_phone && !setup->phone_page_active && setup->ap.ssid[0] &&
+        setup->ap.password[0] && setup->ap.address[0]) {
+        indicate(settings_panel, false);
+        show_wifi_page(setup, configured);
+        bsp_display_unlock();
+        return ESP_OK;
+    }
+    close_wifi_view();
     switch (setup->phase) {
     case NEARIC_SETUP_SCANNING:
     case NEARIC_SETUP_READY:
@@ -430,10 +610,8 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
             title = "Настройка с телефона";
             description = "Продолжите в браузере телефона";
         } else {
-            title = "Подключите телефон";
-            snprintf(details, sizeof(details), "Сеть  %s\nПароль  %s\nВ браузере  %s",
-                     setup->ap.ssid, setup->ap.password, setup->ap.address);
-            description = details;
+            title = "Настройка Wi-Fi";
+            description = "Открываем временную сеть";
         }
         button = configured ? "Отменить смену сети" : NULL;
         cancel = configured;
@@ -474,11 +652,7 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     lv_label_set_text(icon, warning ? LV_SYMBOL_WARNING : LV_SYMBOL_WIFI);
     lv_obj_set_style_text_color(icon, lv_color_hex(warning ? COLOR_WARNING : COLOR_NETWORK), 0);
     lv_label_set_text(heading, title);
-    if (description == details) {
-        lv_label_set_text_static(status_label, details);
-    } else {
-        lv_label_set_text(status_label, description);
-    }
+    lv_label_set_text(status_label, description);
     lv_obj_set_style_text_line_space(status_label, 13, 0);
     lv_obj_set_style_text_color(status_label, lv_color_hex(COLOR_MUTED), 0);
 
@@ -501,7 +675,7 @@ esp_err_t nearic_display_registration(const nearic_registration_t *registration,
     if (!bsp_display_lock(1000)) {
         return ESP_ERR_TIMEOUT;
     }
-    explicit_bzero(details, sizeof(details));
+    close_wifi_view();
     hide_registration();
     if (registration->phase >= NEARIC_REGISTRATION_REGISTERED) {
         indicate(settings_button, false);

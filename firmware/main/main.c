@@ -112,6 +112,7 @@ void app_main(void)
     atomic_store(&wifi_setup_requested, !configured);
     int shown_phase = -1;
     bool shown_profile = false;
+    bool shown_phone_joined = false;
     bool shown_phone_page_active = false;
     bool showing_registration = false;
     bool shown_service_reachable = false;
@@ -153,12 +154,13 @@ void app_main(void)
                 shown_service_reachable = service_reachable;
             }
         } else if ((showing_registration || shown_phase != (int)setup.phase || shown_profile != configured ||
-                    shown_phone_page_active != setup.phone_page_active) &&
+                    shown_phone_joined != setup.phone_joined || shown_phone_page_active != setup.phone_page_active) &&
                    nearic_display_wifi(&setup, online, configured) == ESP_OK) {
             showing_registration = false;
             explicit_bzero(&shown_registration, sizeof(shown_registration));
             shown_phase = setup.phase;
             shown_profile = configured;
+            shown_phone_joined = setup.phone_joined;
             shown_phone_page_active = setup.phone_page_active;
         }
         explicit_bzero(&registration, sizeof(registration));
