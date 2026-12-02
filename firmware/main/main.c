@@ -118,6 +118,7 @@ void app_main(void)
     bool shown_service_reachable = false;
     nearic_registration_t shown_registration = {0};
     while (true) {
+        nearic_usb_station_poll(nearic_network_radio_running());
         if (atomic_exchange(&wifi_setup_requested, false)) {
             if (nearic_service_runtime_begin_setup()) {
                 error = nearic_provisioning_start();

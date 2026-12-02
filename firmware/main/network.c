@@ -533,6 +533,11 @@ esp_err_t nearic_network_init(bool *configured)
     return error;
 }
 
+bool nearic_network_radio_running(void)
+{
+    return radio_running;
+}
+
 bool nearic_network_poll_address(void)
 {
     static int64_t next_retry;

@@ -3,7 +3,7 @@ idf_component_register(
          "fonts/nearic_setup_caption.c" "fonts/nearic_wifi_action.c"
          "device_https.c" "device_bootstrap.c" "service_sync.c" "update.c" "update_journal.c" "update_download.c"
          "clock_sync.c" "roughtime_packet.c" "registration.c" "json_object.c" "service_runtime.c" "service_status.c"
-         "usb_preparation.c" "audio_volume.c" "volume_state.c" "volume_wire.c"
+         "usb_preparation.c" "station_measurement.c" "audio_volume.c" "volume_state.c" "volume_wire.c"
          "fonts/nearic_setup_regular.c" "fonts/nearic_setup_bold.c"
     PRIV_REQUIRES app_update bootloader_support esp_app_format esp_driver_gpio esp_driver_usb_serial_jtag
                   esp_event esp_hw_support

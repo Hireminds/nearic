@@ -54,6 +54,10 @@ jobs:
             "$cjson_dir/cJSON.c" "$mbedtls_dir/library/libmbedcrypto.a" \
             -lm -o "$RUNNER_TEMP/nearic-device-bootstrap-test"
           "$RUNNER_TEMP/nearic-device-bootstrap-test"
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_station_measurement.c firmware/main/station_measurement.c \
+            "$mbedtls_dir/library/libmbedcrypto.a" -o "$RUNNER_TEMP/nearic-station-measurement-test"
+          "$RUNNER_TEMP/nearic-station-measurement-test"
 
       - name: Build for ESP32-S3
         shell: bash
