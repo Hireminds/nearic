@@ -27,6 +27,7 @@
 #define WIFI_SETUP_AP_STARTED BIT6
 #define WIFI_SETUP_AP_STOPPED BIT7
 #define WIFI_ASSOCIATION_TIMED_OUT BIT8
+#define WIFI_SETUP_CLIENT_JOINED BIT9
 #define WIFI_CONNECTION_EVENTS (WIFI_ASSOCIATED | WIFI_HAS_ADDRESS | WIFI_AUTH_FAILED | \
                                 WIFI_AP_UNAVAILABLE | WIFI_ASSOCIATION_TIMED_OUT)
 #define WIFI_LIFECYCLE_TIMEOUT_MS 2000
@@ -65,8 +66,13 @@ static void network_event(void *arg, esp_event_base_t base, int32_t id, void *da
             xEventGroupClearBits(network_events, WIFI_SETUP_AP_STOPPED);
             xEventGroupSetBits(network_events, WIFI_SETUP_AP_STARTED);
         } else if (id == WIFI_EVENT_AP_STOP) {
-            xEventGroupClearBits(network_events, WIFI_SETUP_AP_STARTED);
+            xEventGroupClearBits(network_events, WIFI_SETUP_AP_STARTED | WIFI_SETUP_CLIENT_JOINED);
             xEventGroupSetBits(network_events, WIFI_SETUP_AP_STOPPED);
+        } else if (id == WIFI_EVENT_AP_STACONNECTED) {
+            xEventGroupSetBits(network_events, WIFI_SETUP_CLIENT_JOINED);
+        } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
+            // The protected setup network admits one client at a time.
+            xEventGroupClearBits(network_events, WIFI_SETUP_CLIENT_JOINED);
         } else if (id == WIFI_EVENT_STA_CONNECTED) {
             xEventGroupClearBits(network_events, WIFI_CONNECTION_EVENTS);
             xEventGroupSetBits(network_events, WIFI_ASSOCIATED);
@@ -427,6 +433,11 @@ bool nearic_network_setup_ap_ready(void)
            (xEventGroupGetBits(network_events) & WIFI_SETUP_AP_STARTED) && esp_netif_is_netif_up(setup_netif);
 }
 
+bool nearic_network_setup_client_joined(void)
+{
+    return network_events && (xEventGroupGetBits(network_events) & WIFI_SETUP_CLIENT_JOINED);
+}
+
 esp_err_t nearic_network_scan_setup_wifi(wifi_ap_record_t *records, uint16_t *count)
 {
     if (count == NULL) {
@@ -492,6 +503,12 @@ static esp_err_t init_wifi(wifi_config_t *config)
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STOP,
                                                    network_event, NULL),
                         "nearic_wifi", "Register setup AP stop handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED,
+                                                   network_event, NULL),
+                        "nearic_wifi", "Register setup client join handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED,
+                                                   network_event, NULL),
+                        "nearic_wifi", "Register setup client leave handler");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                    network_event, NULL),
                         "nearic_wifi", "Register address handler");

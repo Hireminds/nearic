@@ -56,6 +56,7 @@ void nearic_provisioning_get_status(nearic_setup_status_t *status)
     *status = session;
     status->phone_page_active = now < phone_page_active_until;
     portEXIT_CRITICAL(&setup_lock);
+    status->phone_joined = active(status->phase) && nearic_network_setup_client_joined();
 }
 
 void nearic_provisioning_cancel(void)

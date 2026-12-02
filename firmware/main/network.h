@@ -26,6 +26,7 @@ esp_err_t nearic_network_open_setup_ap(nearic_setup_ap_t *setup,
                                       const httpd_uri_t *routes, uint16_t route_count);
 esp_err_t nearic_network_close_setup_ap(void);
 bool nearic_network_setup_ap_ready(void);
+bool nearic_network_setup_client_joined(void);
 
 // Run on the network task during setup. Pass the capacity in *count and
 // receive up to that many visible access points, strongest signal first.
