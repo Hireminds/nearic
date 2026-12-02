@@ -16,7 +16,7 @@
 #include "esp_mac.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
-#include "mbedtls/sha256.h"
+#include "station_measurement.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -87,36 +87,6 @@ static bool board_address(char mac[13])
     return true;
 }
 
-// Measure exactly the signed bytes in the station bundle, including the
-// signature sector. The ELF/app descriptor digest covers a different range.
-static bool measure_running_image(const esp_partition_t *partition, size_t size, char hex[65])
-{
-    static size_t cached_size;
-    static char cached_hex[65];
-    if (size != cached_size) {
-        uint8_t buffer[1024], digest[32];
-        mbedtls_sha256_context ctx;
-        mbedtls_sha256_init(&ctx);
-        bool ok = mbedtls_sha256_starts(&ctx, 0) == 0;
-        for (size_t offset = 0; ok && offset < size; offset += sizeof(buffer)) {
-            size_t count = size - offset < sizeof(buffer) ? size - offset : sizeof(buffer);
-            ok = esp_partition_read(partition, offset, buffer, count) == ESP_OK &&
-                 mbedtls_sha256_update(&ctx, buffer, count) == 0;
-        }
-        ok = ok && mbedtls_sha256_finish(&ctx, digest) == 0;
-        mbedtls_sha256_free(&ctx);
-        if (!ok) {
-            return false;
-        }
-        for (size_t i = 0; i < sizeof(digest); ++i) {
-            snprintf(cached_hex + 2 * i, 3, "%02x", digest[i]);
-        }
-        cached_size = size;
-    }
-    memcpy(hex, cached_hex, sizeof(cached_hex));
-    return true;
-}
-
 static void answer_probe(const char *suffix)
 {
     char mac[13], response[160];
@@ -129,26 +99,11 @@ static void answer_probe(const char *suffix)
         snprintf(response, sizeof(response), "%s %s %s\n", auto_probe, mac, version);
     } else {
         const esp_partition_t *p = esp_ota_get_running_partition();
-        if (p == NULL || *suffix++ != ' ' || *suffix < '1' || *suffix > '9') {
-            send_error("invalid_request");
-            return;
-        }
-        uint32_t size = 0;
-        while (*suffix != '\0') {
-            unsigned digit = (unsigned)(*suffix++ - '0');
-            if (digit > 9 || size > (UINT32_MAX - digit) / 10) {
-                send_error("invalid_request");
-                return;
-            }
-            size = size * 10 + digit;
-        }
         char hash[65];
-        if (size > p->size || size % 4096 != 0) {
-            send_error("invalid_request");
-            return;
-        }
-        if (!measure_running_image(p, size, hash)) {
-            send_error("unreadable_image");
+        esp_err_t error = *suffix == ' ' ? nearic_station_measure_image(p, suffix + 1, hash)
+                                         : ESP_ERR_INVALID_ARG;
+        if (error != ESP_OK) {
+            send_error(error == ESP_ERR_INVALID_ARG ? "invalid_request" : "unreadable_image");
             return;
         }
         snprintf(response, sizeof(response), "%s %s %s 0x%" PRIx32 " %s\n",
