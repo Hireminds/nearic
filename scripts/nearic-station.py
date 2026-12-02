@@ -609,8 +609,26 @@ def reset_operation(service, db, chip, hardware):
     return reset_status(reply, hardware, expected=preview, request_id=request_id)
 
 
-def reset(service, port, public_key, db):
+def install_reset_image(service, db, chip, state, args):
     import esptool
+
+    board = (service.origin, state["hardwareId"]["value"])
+    receipt = (state["requestId"], state["release"]["bundle"]["sha256"])
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS reset_write("
+                   "origin TEXT, mac TEXT, request_id TEXT, digest TEXT, PRIMARY KEY(origin,mac))")
+    saved = db.execute("SELECT request_id,digest FROM reset_write WHERE origin=? AND mac=?", board).fetchone()
+    # The receipt proves this reset already erased flash. Verify the immutable
+    # app on the same chip; the OTA selector may legitimately change on boot.
+    if saved != receipt or not flash_matches(chip, args[:6] + args[-2:]):
+        print("Очищаем память колонки и записываем проверенную прошивку…", flush=True)
+        esptool.main(["--chip", "esp32s3", "--after", "no_reset_stub",
+                      "write_flash", "--erase-all", *args], esp=chip)
+        with db:
+            db.execute("INSERT OR REPLACE INTO reset_write VALUES(?,?,?,?)", (*board, *receipt))
+
+
+def reset(service, port, public_key, db):
 
     if service.api != PERSONAL_API:
         raise ValueError("Для сброса нужен персональный допуск оператора.")
@@ -636,9 +654,7 @@ def reset(service, port, public_key, db):
                     if bytes(chip.read_mac()).hex() != mac:
                         raise ValueError("Перед записью изменилась подключённая колонка.")
                     if current["status"] == "pending":
-                        print("Очищаем память колонки и записываем проверенную прошивку…", flush=True)
-                        esptool.main(["--chip", "esp32s3", "--after", "no_reset_stub",
-                                      "write_flash", "--erase-all", *args], esp=chip)
+                        install_reset_image(service, db, chip, current, args)
                         result = reset_stage(service, path + "/flashed", {}, "подтверждение записи")
                         current = reset_status(result, hardware, expected=state, request_id=state["requestId"])
                     if current["status"] not in ("flashed", "ready"):

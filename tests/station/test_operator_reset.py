@@ -151,6 +151,18 @@ class OperatorResetTests(unittest.TestCase):
         self.confirm.assert_not_called()
         self.run.assert_not_called()
 
+    def test_missing_flash_ack_uses_the_local_receipt_only_after_verifying_the_image(self):
+        self.service.request.side_effect = [{}, self.pending, b"archive", self.pending, OSError("offline")]
+        with self.assertRaises(OSError):
+            self.reset()
+        self.assertEqual(self.run.call_count, 1)
+        self.service.request.side_effect = [{}, self.pending, b"archive", self.pending, self.flashed,
+                                            self.challenge, self.ready]
+        with patch.object(station, "flash_matches", return_value=True) as matches:
+            self.reset()
+        matches.assert_called_once()
+        self.assertEqual(self.run.call_count, 1)
+
     def test_wrong_application_and_failed_write_never_complete(self):
         self.service.request.side_effect = [{}, self.pending, b"archive", self.pending]
         self.run.side_effect = OSError("USB disconnected")
