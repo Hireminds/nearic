@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import getpass
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -34,6 +35,8 @@ LAYOUT = {
     "nearic.bin": (0x20000, 0x700000),
 }
 LIMIT = 12 * 1024 * 1024
+AUTO_STATION = "NEARIC_STATION_AUTO_V1"
+RELEASE_VERSION = r"\d+\.\d+\.\d+(?:-rc\.\d+)?"
 
 
 def b64(data):
@@ -110,26 +113,34 @@ def operation_for(db, origin, mac):
 
 
 
-def request_reservation(service, body):
-    # The same operation ID can be submitted again if the service's reply was lost.
+def request_station_stage(service, path, body, stage, recovery):
     for attempt in range(1, 4):
         try:
-            return service.request(service.api, body)
-        except OSError as exc:
+            return service.request(path, body)
+        except (OSError, http.client.IncompleteRead) as exc:
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             tls_eof = isinstance(cause, ssl.SSLError) and (
                 getattr(cause, "reason", None) == "UNEXPECTED_EOF_WHILE_READING"
             )
-            if not isinstance(cause, (ssl.SSLEOFError, ConnectionResetError)) and not tls_eof:
+            if not isinstance(cause, (
+                ssl.SSLEOFError, ConnectionResetError, TimeoutError,
+                http.client.RemoteDisconnected, http.client.IncompleteRead,
+            )) and not tls_eof:
                 raise
             if attempt == 3:
                 raise OSError(
-                    "При резервировании колонки связь с сервисом трижды прервалась. "
-                    "Запись прошивки ещё не началась. Повторите ту же команду."
+                    f"Связь с сервисом прервалась трижды. Этап — {stage}. {recovery}"
                 ) from exc
-            print(f"Связь с сервисом прервалась. Повтор резервирования ({attempt + 1}/3)…",
+            print(f"Связь с сервисом прервалась. {stage.capitalize()}, попытка {attempt + 1}/3…",
                   file=sys.stderr, flush=True)
             time.sleep(attempt)
+
+
+def request_reservation(service, body):
+    return request_station_stage(
+        service, service.api, body, "резервирование",
+        "Запись прошивки ещё не началась. Повторите ту же команду.",
+    )
 
 
 def reserve(service, db, mac):
@@ -233,59 +244,88 @@ def verify_bundle(data, release, work, public_key):
         ],
         check=True,
     )
-    return args[:6] + [
+    flash_args = args[:6] + [
         field
         for name, (addr, _) in LAYOUT.items()
         for field in (hex(addr), str(work / name))
     ]
+    auto = (AUTO_STATION.encode("ascii") + b"\0") in app
+    if auto and len(app) % 4096:
+        raise ValueError("Automatic station firmware must contain whole signed flash blocks")
+    return flash_args, auto
 
 
-def device_proof(port_name, frame, prefix, timeout=70):
+def usb_reply(port_name, frame, prefix, length, timeout, *, reconnect=False):
     import serial
 
     deadline = time.monotonic() + timeout
     with serial.Serial(baudrate=115200, timeout=0.4, write_timeout=2) as port:
-        port.port = port_name
         port.dtr = False
         port.rts = False
+        next_send = 0
+        partial = b""
         while time.monotonic() < deadline:
             try:
-                port.open()
+                if not port.is_open:
+                    port.port = reconnect_port(port_name) if reconnect else port_name
+                    port.open()
+                    next_send = 0
+                if time.monotonic() >= next_send:
+                    port.write(frame.encode("ascii") + b"\n")
+                    next_send = time.monotonic() + 1
+                partial += port.read_until(size=400 - len(partial))
             except serial.SerialException:
+                port.close()
+                partial = b""
                 time.sleep(0.4)
                 continue
-            break
-        if not port.is_open:
-            raise ValueError("USB port did not return after flashing")
-        next_send = 0
-        while time.monotonic() < deadline:
-            if time.monotonic() >= next_send:
-                port.write(frame.encode("ascii") + b"\n")
-                next_send = time.monotonic() + 1
-            words = port.read_until(size=400).decode("ascii", errors="replace").split()
+            if not partial.endswith(b"\n"):
+                if len(partial) >= 400:
+                    partial = b""
+                continue
+            words = partial.decode("ascii", errors="replace").split()
+            partial = b""
             if words[:1] == ["NEARIC_PREPARE_ERROR_V1"]:
                 raise ValueError(
                     "Device refused the preparation. Check board, firmware version and previous identity."
                 )
-            if words[: len(prefix)] == prefix and len(words) == len(prefix) + 2:
-                public, proof = words[-2:]
-                binary(public, 91)
-                if not re.fullmatch(r"[A-Za-z0-9_-]{12,96}", proof):
-                    raise ValueError("Malformed USB proof")
-                return public, proof
-    raise ValueError(
-        "No station reply. Check Config on restart, USB port and firmware support; repeat prepare."
-    )
+            if words[: len(prefix)] == prefix and len(words) == length:
+                return words
+    return None
+
+
+def device_proof(port, frame, prefix, *, auto):
+    reply = usb_reply(port, frame, prefix, len(prefix) + 2, 70, reconnect=True)
+    if reply is None:
+        hint = (
+            "Проверьте USB-подключение." if auto else
+            "Проверьте USB и удерживайте Config при запуске старой прошивки."
+        )
+        raise ValueError(f"BOX не ответил на запрос подготовки. {hint} Повторите ту же команду.")
+    public, proof = reply[-2:]
+    binary(public, 91)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{12,96}", proof):
+        raise ValueError("Malformed USB proof")
+    return public, proof
+
+
+def station_ports():
+    from serial.tools.list_ports import comports
+
+    return [item.device for item in comports() if (item.vid, item.pid) == (0x303A, 0x1001)]
+
+
+def reconnect_port(original):
+    if os.path.exists(original):
+        return original
+    ports = station_ports()
+    return ports[0] if len(ports) == 1 else original
 
 
 def station_port(port):
     if port:
         return port
-    from serial.tools.list_ports import comports
-
-    ports = [
-        item.device for item in comports() if (item.vid, item.pid) == (0x303A, 0x1001)
-    ]
+    ports = station_ports()
     if len(ports) != 1:
         raise ValueError(
             "Specify --port when exactly one Nearic USB port cannot be selected"
@@ -293,7 +333,28 @@ def station_port(port):
     return ports[0]
 
 
-def prepare(service, port, public_key, db):
+def live_mac(port):
+    reply = usb_reply(port, AUTO_STATION, [AUTO_STATION], 3, 2)
+    if reply and re.fullmatch(r"[0-9a-f]{12}", reply[1]) and re.fullmatch(RELEASE_VERSION, reply[2]):
+        return reply[1]
+    return None
+
+
+def running_image_matches(port, mac, release, *, after_reset=False):
+    prefix = [AUTO_STATION, mac, release["version"]]
+    reply = usb_reply(
+        port, f'{AUTO_STATION} {release["appSize"]}', prefix, 5,
+        25 if after_reset else 5, reconnect=after_reset,
+    )
+    return bool(
+        reply and re.fullmatch(r"0x[0-9a-f]+", reply[3])
+        and int(reply[3], 16) == LAYOUT["nearic.bin"][0]
+        and reply[4] == release["appSha256"]
+    )
+
+
+@contextlib.contextmanager
+def station_bootloader(port, expected_mac):
     import esptool
 
     chip = esptool.detect_chip(port)
@@ -304,12 +365,60 @@ def prepare(service, port, public_key, db):
         if (chip.flash_id() >> 16) != 0x18:
             raise ValueError("Expected supported ESP32-S3 board with 16 MB flash")
         mac = bytes(chip.read_mac()).hex()
+        if expected_mac is not None and mac != expected_mac:
+            raise ValueError("BOX switched during preparation. Reconnect the original device and repeat.")
+        yield chip, mac
+    finally:
+        chip._port.close()
+
+
+def flash_matches(chip, args):
+    import esptool
+
+    try:
+        # The pinned esptool applies the same flash header and padding as write_flash.
+        # The ESP32-S3 can compare flash without installing or replacing a stub.
+        esptool.main(
+            ["--chip", "esp32s3", "--no-stub", "--after", "no_reset_stub", "verify_flash", *args],
+            esp=chip,
+        )
+    except esptool.FatalError as exc:
+        if str(exc) != "Verify failed.":
+            raise
+        return False
+    return True
+
+
+def request_challenge(service, path, mac, release, device, operation):
+    challenge = request_station_stage(
+        service, path + "/challenge", {}, "запрос подтверждения", "Повторите ту же команду.",
+    )
+    binary(challenge["challengeId"], 16)
+    binary(challenge["challenge"], 32)
+    prefix = ["NEARIC_STATION_OK_V1", mac, release["version"], device, operation]
+    frame = " ".join([
+        "NEARIC_STATION_V1", *prefix[1:], challenge["challengeId"], challenge["challenge"],
+        b64(bytes.fromhex(release["appSha256"])),
+    ])
+    return challenge["challengeId"], prefix, frame
+
+
+def prepare(service, port, public_key, db):
+    import esptool
+
+    with contextlib.ExitStack() as hardware:
+        chip = None
+        mac = live_mac(port)
+        running_auto = mac is not None
+        if mac is None:
+            chip, mac = hardware.enter_context(station_bootloader(port, None))
         reply = reserve(service, db, mac)
         operation, device = reply["operationId"], reply["deviceId"]
         path = f"{service.api}/{operation}"
         print("Operation", operation, flush=True)
         if reply["status"] == "ready":
-            chip.hard_reset()
+            if chip is not None:
+                chip.hard_reset()
             label = service.request(path + "/label")
             check_reply(label, operation, device)
             return label
@@ -318,43 +427,55 @@ def prepare(service, port, public_key, db):
         release = reply["release"]
         version = release["version"]
         if (
-            not re.fullmatch(r"\d+\.\d+\.\d+(?:-rc\.\d+)?", version)
+            not re.fullmatch(RELEASE_VERSION, version)
             or len(version) > 31
             or release["bundle"]["path"] != path + "/bundle"
         ):
             raise ValueError("Invalid release or bundle location")
         with tempfile.TemporaryDirectory() as temp:
-            args = verify_bundle(
+            args, auto = verify_bundle(
                 service.request(path + "/bundle", archive=True),
                 release,
                 Path(temp),
                 public_key,
             )
-            print("Отпустите Config. Дождитесь подсказки после перезапуска.", flush=True)
-            esptool.main(
-                ["--chip", "esp32s3", "--after", "hard_reset", "write_flash", *args],
-                esp=chip,
+            if not (auto and running_auto and running_image_matches(port, mac, release)):
+                if chip is None:
+                    chip, _ = hardware.enter_context(station_bootloader(port, mac))
+                if not flash_matches(chip, args):
+                    if not auto:
+                        print("Отпустите Config на время записи.", flush=True)
+                    print("Записываем проверенную прошивку…", flush=True)
+                    esptool.main(
+                        ["--chip", "esp32s3", "--after", "no_reset_stub", "write_flash", *args],
+                        esp=chip,
+                    )
+
+        # The challenge expires and is tied to the current operator. Request it
+        # after any write and before releasing the chip from the bootloader.
+        try:
+            challenge_id, prefix, frame = request_challenge(
+                service, path, mac, release, device, operation,
             )
-    finally:
-        chip._port.close()
-    print("Нажмите и удерживайте Config до появления экрана подготовки по USB.", flush=True)
-    challenge = service.request(path + "/challenge", {})
-    binary(challenge["challengeId"], 16)
-    binary(challenge["challenge"], 32)
-    prefix = ["NEARIC_STATION_OK_V1", mac, version, device, operation]
-    frame = " ".join(
-        [
-            "NEARIC_STATION_V1",
-            *prefix[1:],
-            challenge["challengeId"],
-            challenge["challenge"],
-            b64(bytes.fromhex(release["appSha256"])),
-        ]
-    )
-    public, proof = device_proof(port, frame, prefix)
-    label = service.request(
+            if chip is not None and not auto:
+                print("При запуске удерживайте Config до появления экрана подготовки по USB.", flush=True)
+        finally:
+            if chip is not None:
+                chip.hard_reset()
+                hardware.close()
+        if auto and chip is not None and not running_image_matches(
+            port, mac, release, after_reset=True,
+        ):
+            raise ValueError(
+                "BOX не подтвердил запуск проверенного выпуска. Проверьте USB и повторите ту же команду."
+            )
+
+    public, proof = device_proof(port, frame, prefix, auto=auto)
+    label = request_station_stage(
+        service,
         path + "/complete",
-        {"challengeId": challenge["challengeId"], "publicKey": public, "proof": proof},
+        {"challengeId": challenge_id, "publicKey": public, "proof": proof},
+        "завершение подготовки", "Повторите ту же команду для получения этикетки.",
     )
     check_reply(label, operation, device)
     return label
