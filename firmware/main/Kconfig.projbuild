@@ -1,0 +1,8 @@
+menu "Nearic pilot diagnostics"
+    config NEARIC_DNS_OBSERVATION
+        bool "Trace bootstrap DNS metadata to the USB console"
+        default n
+        help
+            For diagnosing first registration on a test device. Prints the resolver
+            addresses, DNS header fields and return codes during the clock lookup.
+endmenu
