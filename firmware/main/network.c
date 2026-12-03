@@ -74,6 +74,7 @@ static void network_event(void *arg, esp_event_base_t base, int32_t id, void *da
             // The protected setup network admits one client at a time.
             xEventGroupClearBits(network_events, WIFI_SETUP_CLIENT_JOINED);
         } else if (id == WIFI_EVENT_STA_CONNECTED) {
+            ESP_LOGI("nearic_join", "stage=wifi_associated");
             xEventGroupClearBits(network_events, WIFI_CONNECTION_EVENTS);
             xEventGroupSetBits(network_events, WIFI_ASSOCIATED);
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -95,6 +96,7 @@ static void network_event(void *arg, esp_event_base_t base, int32_t id, void *da
         const ip_event_got_ip_t *event = data;
         if (event != NULL && event->esp_netif == station_netif && event->ip_info.ip.addr != 0 &&
             (xEventGroupGetBits(network_events) & WIFI_ASSOCIATED)) {
+            ESP_LOGI("nearic_join", "stage=ipv4_ready");
             xEventGroupSetBits(network_events, WIFI_HAS_ADDRESS);
         }
     }
@@ -536,6 +538,11 @@ esp_err_t nearic_network_init(bool *configured)
 bool nearic_network_radio_running(void)
 {
     return radio_running;
+}
+
+bool nearic_network_associated(void)
+{
+    return network_events != NULL && (xEventGroupGetBits(network_events) & WIFI_ASSOCIATED) != 0;
 }
 
 bool nearic_network_poll_address(void)

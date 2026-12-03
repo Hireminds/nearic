@@ -386,7 +386,8 @@ static esp_err_t save_grant(cJSON *reply, const char *device_id, const uint8_t k
 
 static esp_err_t request_grant(const nearic_update_endpoint_t *origin, mbedtls_pk_context *key,
                                const char *device_id, const uint8_t key_hash[KEY_HASH_SIZE],
-                               nearic_device_grant_t *grant, int *http_status)
+                               nearic_device_grant_t *grant, int *http_status,
+                               const nearic_join_observer_t *observer)
 {
     uint8_t der[128];
     int length = mbedtls_pk_write_pubkey_der(key, der, sizeof(der));
@@ -398,9 +399,13 @@ static esp_err_t request_grant(const nearic_update_endpoint_t *origin, mbedtls_p
     char payload[200];
     char proof[100];
     snprintf(payload, sizeof(payload), "{\"deviceId\":\"%s\"}", device_id);
+    nearic_join_step(observer, NEARIC_JOIN_CHALLENGE);
     esp_err_t error = nearic_https_post_json(origin, "/device/v1/bootstrap/challenge", payload, http_status, &reply);
     if (error == ESP_OK) {
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply, "challengeId"));
+        if (*http_status == 200) {
+            nearic_join_step(observer, NEARIC_JOIN_PROOF);
+        }
         if (*http_status != 200 ||
             !make_proof(key, reply, id, device_id, spki, (size_t)length, proof, sizeof(proof))) {
             error = ESP_ERR_INVALID_RESPONSE;
@@ -409,6 +414,8 @@ static esp_err_t request_grant(const nearic_update_endpoint_t *origin, mbedtls_p
                      "{\"deviceId\":\"%s\",\"challengeId\":\"%s\",\"proof\":\"%s\"}",
                      device_id, id, proof);
             cJSON_Delete(reply);
+            nearic_join_step(observer, NEARIC_JOIN_ACCESS);
+            *http_status = 0;
             error = nearic_https_post_json(origin, "/device/v1/bootstrap", payload, http_status, &reply);
             if (error == ESP_OK) {
                 error = save_grant(reply, device_id, key_hash, grant);
@@ -422,8 +429,10 @@ static esp_err_t request_grant(const nearic_update_endpoint_t *origin, mbedtls_p
 }
 
 esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *endpoint,
-                                   nearic_device_grant_t *grant, int *http_status)
+                                   nearic_device_grant_t *grant, int *http_status,
+                                   const nearic_join_observer_t *observer)
 {
+    nearic_join_step(observer, NEARIC_JOIN_IDENTITY);
     if (grant == NULL || http_status == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -443,7 +452,7 @@ esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *endpoint,
             error = load_grant(device_id, record.key_hash, grant);
             if (error == ESP_ERR_NVS_NOT_FOUND) {
                 error = nearic_https_valid_origin(endpoint) && endpoint->access_token == NULL
-                    ? request_grant(endpoint, &key, device_id, record.key_hash, grant, http_status)
+                    ? request_grant(endpoint, &key, device_id, record.key_hash, grant, http_status, observer)
                     : ESP_ERR_INVALID_ARG;
             }
         } else {

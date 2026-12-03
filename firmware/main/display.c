@@ -575,7 +575,7 @@ esp_err_t nearic_display_status(const char *status)
     return ESP_OK;
 }
 
-esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, bool configured)
+esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, bool configured, bool awaiting_ip)
 {
     if (status_label == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -646,6 +646,9 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
         break;
     case NEARIC_SETUP_CONNECTED:
     case NEARIC_SETUP_IDLE:
+        if (awaiting_ip) {
+            description = "Ждём IP-адрес от роутера";
+        }
         break;
     }
 
@@ -666,8 +669,32 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     return ESP_OK;
 }
 
+static const char *join_description(nearic_join_status_t join)
+{
+    switch (join.step) {
+    case NEARIC_JOIN_WORKER: return "Служба подключения не запущена";
+    case NEARIC_JOIN_CLOCK_INIT: return join.failed ? "Не удалось запустить проверку времени" : "Готовим проверку времени";
+    case NEARIC_JOIN_CLOCK_DNS: return join.failed ? "Не найден адрес службы времени" : "Ищем службу времени";
+    case NEARIC_JOIN_CLOCK_SOCKET: return join.failed ? "Не удалось открыть соединение UDP" : "Подключаемся к службе времени";
+    case NEARIC_JOIN_CLOCK_SEND: return join.failed ? "Не удалось отправить запрос времени" : "Отправляем запрос времени";
+    case NEARIC_JOIN_CLOCK_REPLY: return join.failed ? "Нет ответа от службы времени" : "Ждём ответ службы времени";
+    case NEARIC_JOIN_CLOCK_LATE: return "Ответ службы времени пришёл поздно";
+    case NEARIC_JOIN_CLOCK_VERIFY: return join.failed ? "Ответ службы времени не прошёл проверку" : "Проверяем ответ службы времени";
+    case NEARIC_JOIN_CLOCK_ACCURACY: return join.failed ? "Время вне допустимых границ" : "Проверяем точность времени";
+    case NEARIC_JOIN_CLOCK_INSTALL: return join.failed ? "Не удалось установить время" : "Устанавливаем время";
+    case NEARIC_JOIN_IDENTITY: return join.failed ? "Не удалось прочитать ключ колонки" : "Проверяем ключ колонки";
+    case NEARIC_JOIN_CHALLENGE: return join.failed ? "Не получен запрос проверки ключа" : "Запрашиваем проверку ключа";
+    case NEARIC_JOIN_PROOF: return join.failed ? "Не удалось подписать запрос Nearic" : "Подписываем запрос Nearic";
+    case NEARIC_JOIN_ACCESS: return join.failed ? "Не удалось получить доступ колонки" : "Получаем доступ колонки";
+    case NEARIC_JOIN_CODE: return join.failed ? "Не удалось получить код привязки" : "Запрашиваем код привязки";
+    case NEARIC_JOIN_PENDING: return "Nearic пока не выдал код";
+    case NEARIC_JOIN_DENIED: return "Доступ колонки отозван";
+    default: return "Подключаемся к Nearic";
+    }
+}
+
 esp_err_t nearic_display_registration(const nearic_registration_t *registration, const char *url,
-                                      bool service_reachable)
+                                      bool service_reachable, nearic_join_status_t join)
 {
     if (status_label == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -732,7 +759,8 @@ esp_err_t nearic_display_registration(const nearic_registration_t *registration,
         use_setup_button("Сменить сеть", true, false, true);
     } else {
         lv_label_set_text(heading, "Wi-Fi подключён");
-        lv_label_set_text(status_label, "Ожидаем связь с Nearic");
+        lv_label_set_text(status_label, join_description(join));
+        lv_obj_set_style_text_color(status_label, lv_color_hex(join.failed ? COLOR_WARNING : COLOR_MUTED), 0);
         use_setup_button("Сменить сеть Wi-Fi", false, false, false);
     }
     bsp_display_unlock();

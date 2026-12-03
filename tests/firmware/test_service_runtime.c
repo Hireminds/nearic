@@ -62,21 +62,24 @@ bool nearic_https_valid_origin(const nearic_update_endpoint_t *origin)
     return origin != NULL && origin->host != NULL && origin->ca_pem != NULL;
 }
 
-esp_err_t nearic_clock_sync(const nearic_clock_source_t *source)
+esp_err_t nearic_clock_sync(const nearic_clock_source_t *source, const nearic_join_observer_t *observer)
 {
     assert(strcmp(source->host, "time.fixture.invalid") == 0);
+    nearic_join_step(observer, NEARIC_JOIN_CLOCK_REPLY);
     ++clock_calls;
     return clock_calls > 1 ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *origin,
-                                   nearic_device_grant_t *grant, int *http_status)
+                                   nearic_device_grant_t *grant, int *http_status,
+                                   const nearic_join_observer_t *observer)
 {
     assert(clock_calls == 2);
     assert(origin->access_token == NULL);
     assert(strcmp(origin->host, "nearic.fixture.invalid") == 0);
     strcpy(grant->access_token, "placeholder-grant");
     *http_status = 0;
+    nearic_join_step(observer, NEARIC_JOIN_ACCESS);
     ++access_calls;
     return ESP_OK;
 }
@@ -204,8 +207,9 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         expect_result(input->operation_result, "op-2", "b", second_uptime_ms);
         // Setup may take the link offline while the server rejects the grant.
         assert(nearic_service_runtime_begin_setup());
+        nearic_join_status_t join;
         nearic_registration_t registration;
-        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(!nearic_service_runtime_get_registration(&registration, &join));
         assert(registration.phase == NEARIC_REGISTRATION_BOUND);
         output->http_status = 403;
         return ESP_FAIL;
@@ -220,22 +224,26 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
 uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
 {
     assert(clear == pdTRUE);
+    nearic_join_status_t join;
     nearic_registration_t registration;
-    const bool reachable = nearic_service_runtime_get_registration(&registration);
+    const bool reachable = nearic_service_runtime_get_registration(&registration, &join);
     switch (++waits) {
     case 1:
+        assert(join.step == NEARIC_JOIN_CLOCK_REPLY && join.failed);
         assert(delay == 4000 && clock_calls == 1 && sync_calls == 0 && access_calls == 0);
         assert(registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
     case 2:
+        assert(join.step == NEARIC_JOIN_READY && !join.failed);
         assert(sync_calls == 1 && registration.phase == NEARIC_REGISTRATION_CODE_READY);
         assert(strcmp(registration.code, "123456") == 0 && registration.remaining_seconds == 3);
         now += INT64_C(3000000);
-        nearic_service_runtime_get_registration(&registration);
+        nearic_service_runtime_get_registration(&registration, &join);
         assert(registration.phase == NEARIC_REGISTRATION_CODE_EXPIRED && registration.code[0] == '\0');
         nearic_service_runtime_renew_code();
         break;
     case 3:
+        assert(join.step == NEARIC_JOIN_IDLE && !join.failed);
         assert(sync_calls == 2 && registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
     case 4:
@@ -244,10 +252,10 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
     case 5:
         assert(sync_calls == 4 && !reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
         nearic_service_runtime_set_online(false);
-        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(!nearic_service_runtime_get_registration(&registration, &join));
         assert(registration.phase == NEARIC_REGISTRATION_BOUND);
         nearic_service_runtime_set_online(true);
-        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(!nearic_service_runtime_get_registration(&registration, &join));
         assert(registration.phase == NEARIC_REGISTRATION_BOUND);
         break;
     case 6:
@@ -259,10 +267,11 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
     case 10:
         assert(sync_calls == 9 && !reachable && registration.phase == NEARIC_REGISTRATION_WAITING);
         nearic_service_runtime_set_online(true);
-        assert(!nearic_service_runtime_get_registration(&registration));
+        assert(!nearic_service_runtime_get_registration(&registration, &join));
         assert(registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
     case 11:
+        assert(join.step == NEARIC_JOIN_DENIED && join.failed);
         assert(sync_calls == 9 && clear_calls == 1 && delay == portMAX_DELAY);
         assert(volume_snapshots == 2);
         assert(nearic_service_runtime_begin_setup());

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "join_progress.h"
+
 #include "device_https.h"
 
 enum { NEARIC_DEVICE_ID_SIZE = 16 };
@@ -35,4 +37,5 @@ esp_err_t nearic_device_station_proof(const char *device_id, const char *operati
 // Use with trusted UTC, an active Wi-Fi radio and one service owner. A saved
 // grant belongs to the prepared identity. Save a newly issued grant before use.
 esp_err_t nearic_device_get_access(const nearic_update_endpoint_t *endpoint,
-                                   nearic_device_grant_t *grant, int *http_status);
+                                   nearic_device_grant_t *grant, int *http_status,
+                                   const nearic_join_observer_t *observer);

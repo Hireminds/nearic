@@ -218,13 +218,20 @@ static void test_station(void)
     mbedtls_pk_free(&verifier);
 }
 
+static void track_step(void *context, nearic_join_step_t step)
+{
+    *(nearic_join_step_t *)context = step;
+}
+
 int main(void)
 {
+    nearic_join_step_t last_step = NEARIC_JOIN_IDLE;
+    const nearic_join_observer_t observer = {.update = track_step, .context = &last_step};
     nearic_update_endpoint_t origin = { .host = "fixture.invalid", .ca_pem = "fixture" };
     nearic_device_grant_t grant;
     int status;
-    assert(nearic_device_get_access(&origin, &grant, &status) == ESP_ERR_NVS_NOT_FOUND);
-    assert(challenge_requests == 0);
+    assert(nearic_device_get_access(&origin, &grant, &status, &observer) == ESP_ERR_NVS_NOT_FOUND);
+    assert(challenge_requests == 0 && last_step == NEARIC_JOIN_IDENTITY);
     assert(nearic_device_prepare_identity(raw_id, &prepared) == ESP_OK);
     assert(strcmp(prepared.device_id, encoded_id) == 0);
     nearic_device_public_identity_t repeated;
@@ -233,14 +240,15 @@ int main(void)
     const uint8_t other_id[NEARIC_DEVICE_ID_SIZE] = {0};
     assert(nearic_device_prepare_identity(other_id, &repeated) == ESP_ERR_INVALID_STATE);
 
-    assert(nearic_device_get_access(&origin, &grant, &status) == ESP_FAIL && grant_size == 0);
-    assert(nearic_device_get_access(&origin, &grant, &status) == ESP_ERR_INVALID_RESPONSE && grant_size == 0);
-    assert(nearic_device_get_access(&origin, &grant, &status) == ESP_OK && grant_size != 0);
+    assert(nearic_device_get_access(&origin, &grant, &status, &observer) == ESP_FAIL && grant_size == 0);
+    assert(last_step == NEARIC_JOIN_ACCESS);
+    assert(nearic_device_get_access(&origin, &grant, &status, &observer) == ESP_ERR_INVALID_RESPONSE && grant_size == 0);
+    assert(nearic_device_get_access(&origin, &grant, &status, &observer) == ESP_OK && grant_size != 0);
     assert(status == 200 && strcmp(grant.device_id, encoded_id) == 0);
     assert(strcmp(grant.access_token, access_token) == 0);
     assert(challenge_requests == 3 && proof_requests == 3);
-    assert(nearic_device_get_access(&origin, &grant, &status) == ESP_OK);
-    assert(status == 0 && challenge_requests == 3);
+    assert(nearic_device_get_access(&origin, &grant, &status, &observer) == ESP_OK);
+    assert(status == 0 && challenge_requests == 3 && last_step == NEARIC_JOIN_IDENTITY);
     assert(strcmp(grant.access_token, access_token) == 0);
 
     const size_t old_grant_size = grant_size;
@@ -276,7 +284,7 @@ int main(void)
     // cannot be used with the replacement. The next request signs as the new key.
     grant_size = old_grant_size;
     prepared = replacement;
-    assert(nearic_device_get_access(&origin, &grant, &status) == ESP_OK);
+    assert(nearic_device_get_access(&origin, &grant, &status, &observer) == ESP_OK);
     assert(status == 200 && challenge_requests == 4 && proof_requests == 4);
 
     // The station can recover a lost credential using the stable BOX ID.
