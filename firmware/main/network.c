@@ -81,6 +81,7 @@ static void network_event(void *arg, esp_event_base_t base, int32_t id, void *da
             xEventGroupClearBits(network_events, WIFI_ASSOCIATED | WIFI_HAS_ADDRESS);
             const wifi_event_sta_disconnected_t *event = data;
             if (event != NULL) {
+                ESP_LOGI("nearic_join", "stage=wifi_disconnected reason=%u", (unsigned)event->reason);
                 if (event->reason == WIFI_REASON_AUTH_FAIL ||
                     event->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
                     event->reason == WIFI_REASON_HANDSHAKE_TIMEOUT) {
@@ -291,13 +292,13 @@ static esp_err_t start_radio(void)
 static esp_err_t stop_radio(void)
 {
     // lwIP can assign a new index when the AP netif is added again.
-    if (radio_mode == WIFI_MODE_APSTA) {
+    if (radio_mode == WIFI_MODE_APSTA || radio_mode == WIFI_MODE_AP) {
         ESP_RETURN_ON_ERROR(nearic_setup_dns_stop(), "nearic_wifi", "Close setup DNS");
     }
     ESP_RETURN_ON_ERROR(stop_setup_http(), "nearic_wifi", "Stop setup HTTP server before radio restart");
     if (radio_running) {
-        EventBits_t stopped = WIFI_STATION_STOPPED;
-        if (radio_mode == WIFI_MODE_APSTA) {
+        EventBits_t stopped = radio_mode == WIFI_MODE_AP ? 0 : WIFI_STATION_STOPPED;
+        if (radio_mode != WIFI_MODE_STA) {
             stopped |= WIFI_SETUP_AP_STOPPED;
         }
         xEventGroupClearBits(network_events, stopped);
@@ -322,11 +323,27 @@ static esp_err_t stop_radio(void)
 
 static esp_err_t switch_station(wifi_config_t *profile)
 {
-    ESP_RETURN_ON_ERROR(stop_radio(), "nearic_wifi", "Stop station for profile change");
-    xEventGroupClearBits(network_events, WIFI_CONNECTION_EVENTS);
-    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, profile),
-                        "nearic_wifi", "Set station profile");
-    return start_radio();
+    // Reset only STA. The phone keeps the same AP, DHCP lease and local servers.
+    if (!radio_running || !setup_protected ||
+        (radio_mode != WIFI_MODE_APSTA && radio_mode != WIFI_MODE_AP)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (radio_mode == WIFI_MODE_APSTA) {
+        xEventGroupClearBits(network_events, WIFI_STATION_STOPPED);
+        ESP_RETURN_ON_ERROR(set_radio_mode(WIFI_MODE_AP), "nearic_wifi", "Stop station");
+    }
+    if (!wait_for_wifi_event(WIFI_STATION_STOPPED, WIFI_LIFECYCLE_TIMEOUT_MS) ||
+        esp_netif_is_netif_up(station_netif)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    // The default netif handler has torn down the old station. Its address
+    // and delayed association events cannot verify the new profile.
+    xEventGroupClearBits(network_events, WIFI_CONNECTION_EVENTS | WIFI_STATION_STARTED);
+    ESP_RETURN_ON_ERROR(set_radio_mode(WIFI_MODE_APSTA), "nearic_wifi", "Start station");
+    if (!wait_for_wifi_event(WIFI_STATION_STARTED, WIFI_LIFECYCLE_TIMEOUT_MS)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    return esp_wifi_set_config(WIFI_IF_STA, profile);
 }
 
 static void make_setup_config(wifi_config_t *config)
@@ -362,7 +379,7 @@ esp_err_t nearic_network_close_setup_ap(void)
     setup_routes = NULL;
     setup_route_count = 0;
     esp_err_t clear_error = ESP_OK;
-    if (radio_mode == WIFI_MODE_APSTA) {
+    if (radio_mode == WIFI_MODE_APSTA || radio_mode == WIFI_MODE_AP) {
         // Replace the session key while the radio is stopped. The next start
         // is in STA mode, so this placeholder is never broadcast.
         setup_protected = false;
@@ -438,7 +455,8 @@ esp_err_t nearic_network_open_setup_ap(nearic_setup_ap_t *setup,
 
 bool nearic_network_setup_ap_ready(void)
 {
-    return radio_mode == WIFI_MODE_APSTA && radio_running && setup_protected && setup_server != NULL &&
+    return (radio_mode == WIFI_MODE_APSTA || radio_mode == WIFI_MODE_AP) &&
+           radio_running && setup_protected && setup_server != NULL &&
            (xEventGroupGetBits(network_events) & WIFI_SETUP_AP_STARTED) && esp_netif_is_netif_up(setup_netif);
 }
 

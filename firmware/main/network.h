@@ -49,7 +49,7 @@ typedef enum {
 } nearic_wifi_trial_result_t;
 
 // Run on the network owner task. The caller keeps the setup session across
-// the radio restart and makes cancel() readable from the network task.
+// a station profile change and makes cancel() readable from the network task.
 // Cancellation is accepted until the verified profile starts saving.
 nearic_wifi_trial_result_t nearic_network_try_wifi_settings(
     const wifi_sta_config_t *configuration, bool (*cancel)(void *), void *context);

@@ -1,5 +1,7 @@
 #include "provisioning.h"
 
+#include "esp_log.h"
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -188,6 +190,7 @@ esp_err_t nearic_provisioning_poll(void)
     portEXIT_CRITICAL(&setup_lock);
     nearic_wifi_trial_result_t result = nearic_network_try_wifi_settings(&candidate, cancel_trial, NULL);
     explicit_bzero(&candidate, sizeof(candidate));
+    ESP_LOGI("nearic_join", "stage=wifi_trial result=%d", (int)result);
 
     now = esp_timer_get_time();
     bool ap_ready = nearic_network_setup_ap_ready();
