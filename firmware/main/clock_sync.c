@@ -13,6 +13,11 @@
 #include "roughtime_packet.h"
 #include "sodium.h"
 
+#ifdef CONFIG_NEARIC_DNS_OBSERVATION
+void nearic_dns_observation_begin(void);
+void nearic_dns_observation_end(int result);
+#endif
+
 static const char *rng_name(void)
 {
     return "esp-idf-hardware";
@@ -31,7 +36,14 @@ static esp_err_t create_socket(const nearic_clock_source_t *source, int *fd, con
     const struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_DGRAM, .ai_protocol = IPPROTO_UDP};
     struct addrinfo *addresses = NULL;
     nearic_join_step(observer, NEARIC_JOIN_CLOCK_DNS);
-    if (getaddrinfo(source->host, port, &hints, &addresses) != 0) {
+#ifdef CONFIG_NEARIC_DNS_OBSERVATION
+    nearic_dns_observation_begin();
+#endif
+    int lookup = getaddrinfo(source->host, port, &hints, &addresses);
+#ifdef CONFIG_NEARIC_DNS_OBSERVATION
+    nearic_dns_observation_end(lookup);
+#endif
+    if (lookup != 0) {
         return ESP_ERR_NOT_FOUND;
     }
 
