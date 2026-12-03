@@ -112,9 +112,11 @@ void app_main(void)
     atomic_store(&wifi_setup_requested, !configured);
     int shown_phase = -1;
     bool shown_profile = false;
+    bool shown_awaiting_ip = false;
     bool shown_phone_joined = false;
     bool shown_phone_page_active = false;
     bool showing_registration = false;
+    nearic_join_status_t shown_join = {0};
     bool shown_service_reachable = false;
     nearic_registration_t shown_registration = {0};
     while (true) {
@@ -137,30 +139,37 @@ void app_main(void)
         }
         bool setting_up = setup.phase >= NEARIC_SETUP_OPENING && setup.phase <= NEARIC_SETUP_CLOSING;
         bool online = !setting_up && nearic_network_poll_address();
+        const bool awaiting_ip = !setting_up && !online && nearic_network_associated();
         nearic_service_runtime_set_online(online);
         nearic_registration_t registration;
-        const bool service_reachable = nearic_service_runtime_get_registration(&registration);
+        nearic_join_status_t join;
+        const bool service_reachable = nearic_service_runtime_get_registration(&registration, &join);
         const bool known_home = registration.phase >= NEARIC_REGISTRATION_REGISTERED &&
             (setup.phase == NEARIC_SETUP_IDLE || setup.phase == NEARIC_SETUP_CONNECTED ||
              setup.phase == NEARIC_SETUP_CANCELLED);
         if (online || known_home) {
             if ((!showing_registration || shown_registration.phase != registration.phase ||
                  shown_registration.remaining_seconds != registration.remaining_seconds ||
+                 (registration.phase == NEARIC_REGISTRATION_WAITING &&
+                  (shown_join.step != join.step || shown_join.failed != join.failed)) ||
                  shown_service_reachable != service_reachable ||
                  strcmp(shown_registration.code, registration.code) != 0) &&
                 nearic_display_registration(&registration, profile == NULL ? NULL : profile->registration_url,
-                                             service_reachable) == ESP_OK) {
+                                             service_reachable, join) == ESP_OK) {
                 showing_registration = true;
                 shown_registration = registration;
+                shown_join = join;
                 shown_service_reachable = service_reachable;
             }
         } else if ((showing_registration || shown_phase != (int)setup.phase || shown_profile != configured ||
+                    shown_awaiting_ip != awaiting_ip ||
                     shown_phone_joined != setup.phone_joined || shown_phone_page_active != setup.phone_page_active) &&
-                   nearic_display_wifi(&setup, online, configured) == ESP_OK) {
+                   nearic_display_wifi(&setup, online, configured, awaiting_ip) == ESP_OK) {
             showing_registration = false;
             explicit_bzero(&shown_registration, sizeof(shown_registration));
             shown_phase = setup.phase;
             shown_profile = configured;
+            shown_awaiting_ip = awaiting_ip;
             shown_phone_joined = setup.phone_joined;
             shown_phone_page_active = setup.phone_page_active;
         }
