@@ -63,6 +63,7 @@ static struct {
     lv_obj_t *panel;
     lv_obj_t *content;
     lv_obj_t *button;
+    lv_obj_t *cancel;
     lv_obj_t *qr;
     nearic_setup_ap_t ap;
     wifi_page_t page;
@@ -230,7 +231,7 @@ static void render_wifi_page(void)
         wifi_manual_row("Сеть", wifi_view.ap.ssid, 45);
         wifi_manual_row("Пароль", wifi_view.ap.password, 77);
         wifi_manual_row("В браузере", wifi_view.ap.address, 111);
-        action = wifi_view.change_network ? "Отменить смену сети" : "Показать QR";
+        action = "Показать QR";
     } else if (wifi_view.page == WIFI_PORTAL_QR) {
         action = "Назад к Wi-Fi";
     }
@@ -240,14 +241,16 @@ static void render_wifi_page(void)
 static void wifi_page_clicked(lv_event_t *event)
 {
     (void)event;
-    if (wifi_view.change_network) {
-        if (request_action != NULL) {
-            request_action(true);
-        }
-        return;
-    }
     wifi_view.page = wifi_view.page == WIFI_JOIN_QR ? WIFI_MANUAL : WIFI_JOIN_QR;
     render_wifi_page();
+}
+
+static void cancel_wifi_change(lv_event_t *event)
+{
+    (void)event;
+    if (request_action != NULL) {
+        request_action(true);
+    }
 }
 
 static void show_wifi_page(const nearic_setup_status_t *setup, bool change_network)
@@ -265,14 +268,16 @@ static void show_wifi_page(const nearic_setup_status_t *setup, bool change_netwo
         wifi_view.content = wifi_container(wifi_view.panel, 320, 180);
         wifi_view.button = settings_action(wifi_view.panel, "", &nearic_wifi_action, 294, 44, wifi_page_clicked);
         lv_obj_set_pos(wifi_view.button, 13, 187);
+        wifi_view.cancel = settings_action(wifi_view.panel, "Отмена", &nearic_wifi_action, 88, 44, cancel_wifi_change);
+        lv_obj_set_pos(wifi_view.cancel, 219, 187);
+        lv_obj_set_style_bg_opa(wifi_view.cancel, LV_OPA_TRANSP, 0);
     }
     wifi_view.ap = setup->ap;
     wifi_view.joined = setup->phone_joined;
     wifi_view.change_network = change_network;
     wifi_view.page = setup->phone_joined ? WIFI_PORTAL_QR : WIFI_JOIN_QR;
-    if (change_network) {
-        wifi_view.page = WIFI_MANUAL;
-    }
+    lv_obj_set_width(wifi_view.button, change_network ? 198 : 294);
+    indicate(wifi_view.cancel, change_network && request_action != NULL);
     render_wifi_page();
 }
 
