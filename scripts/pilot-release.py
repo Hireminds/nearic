@@ -48,17 +48,18 @@ def main():
     parser.add_argument("--key", required=True, type=Path)
     parser.add_argument("--public-key", default=ROOT / "release/pilot-signing.pub", type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--purpose", choices=("station", "rollback-test"), default="station")
+    parser.add_argument("--purpose", choices=("station", "rollback-test", "usb-diagnostic"), default="station")
     args = parser.parse_args()
     rollback_test = args.purpose == "rollback-test"
-    manifest_file = "rollback-test.json" if rollback_test else "pilot.json"
+    manifest_file = {"station": "pilot.json", "rollback-test": "rollback-test.json",
+                     "usb-diagnostic": "usb-diagnostic.json"}[args.purpose]
     manifest = json.loads((ROOT / "release" / manifest_file).read_text())
     version = manifest["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?", version):
         raise ValueError("Invalid release version")
-    if rollback_test and "-rc." not in version:
-        raise ValueError("The rollback test requires an explicit candidate version")
-    kind = "rollback-test" if rollback_test else "usb"
+    if args.purpose != "station" and "-rc." not in version:
+        raise ValueError("Test images require an explicit candidate version")
+    kind = "usb" if args.purpose == "station" else args.purpose
     filename = f"nearic-box-{version}-{kind}-unsigned.tar.gz"
     if manifest["archive"] != filename or not re.fullmatch("[a-f0-9]{40}", manifest["commit"]):
         raise ValueError("Invalid release source")
@@ -70,8 +71,12 @@ def main():
         build = work / "inputs"
         bundle = work / "signed"
         read_inputs(data, version, manifest["sha256"], build)
-        if (ROLLBACK_MARKER in (build / "nearic.bin").read_bytes()) != rollback_test:
+        image = (build / "nearic.bin").read_bytes()
+        if (ROLLBACK_MARKER in image) != rollback_test:
             raise ValueError("The pinned firmware does not match the selected purpose")
+        dns_trace = b"send server=%s local_port=%u id=%u result=%d" in image
+        if dns_trace != (args.purpose == "usb-diagnostic"):
+            raise ValueError("USB DNS diagnostics must use a separate diagnostic release")
         subprocess.run([sys.executable, str(ROOT / "scripts/package-box-release.py"), "--build-dir", str(build),
                         "--signing-key", str(args.key), "--version", version, "--output", str(bundle)], check=True)
         subprocess.run([sys.executable, "-m", "espsecure", "verify_signature", "--version", "2",
@@ -88,7 +93,8 @@ def main():
         app = json.loads((bundle / "ota.json").read_text())
         admission = {"model": "esp32-s3-box-3b", "version": version, "appSha256": app["sha256"],
                      "appSize": app["size"], "bundleSha256": bundle_hash, "bundleSize": path.stat().st_size}
-        (args.output / "station-release.json").write_text(json.dumps(admission, indent=2) + "\n")
+        receipt = "usb-diagnostic.json" if args.purpose == "usb-diagnostic" else "station-release.json"
+        (args.output / receipt).write_text(json.dumps(admission, indent=2) + "\n")
 
 
 if __name__ == "__main__":
