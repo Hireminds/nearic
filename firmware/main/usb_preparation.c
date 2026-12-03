@@ -18,8 +18,12 @@
 #include "esp_ota_ops.h"
 #include "station_measurement.h"
 #include "station_usb_tx.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+
+_Static_assert(CONFIG_ESP_MAIN_TASK_STACK_SIZE >= 8192,
+               "USB preparation requires at least 8192 bytes of main task stack");
 
 enum {
     CONFIG_WINDOW_MS = 3000,
