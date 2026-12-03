@@ -11,6 +11,7 @@ let selected = null;
 let busy = false;
 let reachable = true;
 let connecting = false;
+let submittedSelection = false;
 let requestError = '';
 let networkIds = null;
 let generation = 0;
@@ -61,6 +62,7 @@ function clearSelection() {
   byId('eye-slash').setAttribute('hidden', '');
   byId('visibility').setAttribute('aria-label', 'Показать пароль');
   selected = null;
+  submittedSelection = false;
   requestError = '';
 }
 
@@ -90,7 +92,9 @@ function renderNetworks() {
   }
 
   let note = requestError;
-  if (!note && status.state === 'retry' && status.trial === 3) note = errors[3];
+  if (!note && status.state === 'retry' && status.trial >= 0) {
+    note = errors[status.trial] || 'Не удалось подключиться. Попробуйте ещё раз.';
+  }
   if (!note && status.networks.length === 0) {
     note = 'Пока нет доступных сетей. Обновите список.';
   }
@@ -102,7 +106,7 @@ function renderNetworks() {
 function renderPassword() {
   setCopy('network-name', networkName(selected));
   byId('password-control').hidden = !requiresPassword(selected);
-  const failure = status.state === 'retry' && status.trial >= 0;
+  const failure = submittedSelection && status.state === 'retry' && status.trial >= 0;
   const message = requestError || (failure
     ? (errors[status.trial] || 'Не удалось подключиться. Попробуйте ещё раз.')
     : '');
@@ -117,7 +121,7 @@ function renderPassword() {
 function render() {
   if (!reachable && (connecting || status?.state === 'closing' || status?.state === 'connected')) {
     showProgress('Продолжите на Nearic',
-      'Если на экране Nearic появился QR-код, верните телефон в сеть с интернетом и отсканируйте его.');
+      'Если колонка снова показывает настройку Wi-Fi, вернитесь в сеть Nearic. Код привязки появится после подключения к сервису.');
   } else if (!reachable) {
     showProgress('Вернитесь в сеть Nearic',
       'Подключите телефон к временной сети Nearic. Страница обновится автоматически.');
@@ -220,6 +224,7 @@ byId('connect').addEventListener('submit', event => {
     return;
   }
   key.value = '';
+  submittedSelection = true;
   post('/api/wifi/connect', password, selected);
 });
 refresh();
