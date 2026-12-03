@@ -12,12 +12,13 @@ let busy = false;
 let reachable = true;
 let connecting = false;
 let submittedSelection = false;
+let passwordError = '';
 let requestError = '';
 let networkIds = null;
 let generation = 0;
 
 const errors = {
-  2: 'Неверный пароль. Попробуйте ещё раз.',
+  2: 'Не удалось подключиться к защищённой сети. Проверьте пароль и попробуйте ещё раз.',
   3: 'Сеть стала недоступна. Выберите другую или обновите список.',
   4: 'Не удалось подключиться. Проверьте сеть и повторите.',
   5: 'Не удалось сохранить сеть. Попробуйте ещё раз.',
@@ -63,6 +64,7 @@ function clearSelection() {
   byId('visibility').setAttribute('aria-label', 'Показать пароль');
   selected = null;
   submittedSelection = false;
+  passwordError = '';
   requestError = '';
 }
 
@@ -107,11 +109,11 @@ function renderPassword() {
   setCopy('network-name', networkName(selected));
   byId('password-control').hidden = !requiresPassword(selected);
   const failure = submittedSelection && status.state === 'retry' && status.trial >= 0;
-  const message = requestError || (failure
+  const message = passwordError || requestError || (failure
     ? (errors[status.trial] || 'Не удалось подключиться. Попробуйте ещё раз.')
     : '');
   showNotice('connect-error', message);
-  key.setAttribute('aria-invalid', message && (requestError || status.trial === 2) ? 'true' : 'false');
+  key.setAttribute('aria-invalid', String(Boolean(passwordError)));
   if (message) key.setAttribute('aria-describedby', 'connect-error');
   else key.removeAttribute('aria-describedby');
   byId('submit').disabled = busy;
@@ -197,6 +199,13 @@ async function post(path, body, network) {
   }
 }
 
+key.addEventListener('input', () => {
+  if (passwordError) {
+    passwordError = '';
+    render();
+  }
+});
+
 byId('visibility').addEventListener('click', event => {
   const reveal = key.type === 'password';
   key.type = reveal ? 'text' : 'password';
@@ -217,12 +226,13 @@ byId('connect').addEventListener('submit', event => {
   if (!selected || busy) return;
   const password = encoder.encode(requiresPassword(selected) ? key.value : '');
   if (password.length > 64 || (requiresPassword(selected) && password.length === 0)) {
-    requestError = password.length === 0 ? 'Введите пароль.' : 'Пароль не должен превышать 64 байта.';
+    passwordError = password.length === 0 ? 'Введите пароль.' : 'Пароль не должен превышать 64 байта.';
     password.fill(0);
     render();
     key.focus();
     return;
   }
+  passwordError = '';
   key.value = '';
   submittedSelection = true;
   post('/api/wifi/connect', password, selected);
