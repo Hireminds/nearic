@@ -13,6 +13,7 @@ bool nearic_network_radio_running(void);
 // Call on the network owner task in station mode. Connection attempts do not
 // block the screen from opening local Wi-Fi setup.
 bool nearic_network_poll_address(void);
+bool nearic_network_associated(void);
 
 typedef struct {
     char ssid[sizeof("Nearic-000000")];

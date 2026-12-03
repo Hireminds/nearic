@@ -1,5 +1,5 @@
 name: Sign pilot USB firmware
-run-name: ${{ github.event_name == 'pull_request' && 'Verify station and rollback test firmware' || inputs.purpose == 'rollback-test' && 'Sign hardware rollback test' || 'Sign pilot USB firmware' }}
+run-name: ${{ github.event_name == 'pull_request' && 'Verify pinned firmware candidates' || inputs.purpose == 'rollback-test' && 'Sign hardware rollback test' || inputs.purpose == 'usb-diagnostic' && 'Sign diagnostic USB firmware' || 'Sign pilot USB firmware' }}
 
 on:
   pull_request:
@@ -13,6 +13,7 @@ on:
         options:
           - station
           - rollback-test
+          - usb-diagnostic
         default: station
   push:
     branches: [main]
@@ -22,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nearic-pilot-release-${{ github.ref }}${{ inputs.purpose == 'rollback-test' && '-rollback-test' || '' }}
+  group: nearic-pilot-release-${{ github.ref }}-${{ inputs.purpose || 'station' }}
   cancel-in-progress: false
 
 jobs:
@@ -49,6 +50,9 @@ jobs:
           test -f "$RUNNER_TEMP/test-bundle/station-release.json"
           python scripts/pilot-release.py --purpose rollback-test --key "$key_file" --public-key "$RUNNER_TEMP/test.pub" --output "$RUNNER_TEMP/rollback-test"
           test ! -e "$RUNNER_TEMP/rollback-test/station-release.json"
+          python scripts/pilot-release.py --purpose usb-diagnostic --key "$key_file" --public-key "$RUNNER_TEMP/test.pub" --output "$RUNNER_TEMP/usb-diagnostic"
+          test -s "$RUNNER_TEMP/usb-diagnostic/usb-diagnostic.json"
+          test ! -e "$RUNNER_TEMP/usb-diagnostic/station-release.json"
           if python scripts/pilot-release.py --key "$key_file" --output "$RUNNER_TEMP/wrong"; then exit 1; fi
 
   sign:
@@ -77,7 +81,7 @@ jobs:
           python scripts/pilot-release.py --purpose "$RELEASE_PURPOSE" --key "$key_file" --output "$RUNNER_TEMP/signed-pilot"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: ${{ inputs.purpose == 'rollback-test' && 'nearic-rollback-test' || 'nearic-pilot-signed' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.purpose == 'rollback-test' && 'nearic-rollback-test' || inputs.purpose == 'usb-diagnostic' && 'nearic-usb-diagnostic' || 'nearic-pilot-signed' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/signed-pilot/
           if-no-files-found: error
           retention-days: 30

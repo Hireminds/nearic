@@ -24,3 +24,8 @@ if(NEARIC_HOME_CHARACTER_SOURCE)
     target_sources(${COMPONENT_LIB} PRIVATE "${nearic_home_character}")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NEARIC_HAS_HOME_CHARACTER=1)
 endif()
+
+if(CONFIG_NEARIC_DNS_OBSERVATION)
+    target_sources(${COMPONENT_LIB} PRIVATE "dns_observation.c")
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=udp_sendto" "-Wl,--wrap=udp_input")
+endif()

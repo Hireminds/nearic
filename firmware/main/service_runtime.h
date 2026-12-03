@@ -21,5 +21,5 @@ void nearic_service_runtime_set_online(bool online);
 // Reserve the link for local setup unless the verified OTA is being activated.
 bool nearic_service_runtime_begin_setup(void);
 // Return whether the current link has a successful service response.
-bool nearic_service_runtime_get_registration(nearic_registration_t *registration);
+bool nearic_service_runtime_get_registration(nearic_registration_t *registration, nearic_join_status_t *join);
 void nearic_service_runtime_renew_code(void);

@@ -27,6 +27,7 @@ enum {
 typedef struct {
     bool online;
     bool activating;
+    nearic_join_status_t join;
     uint32_t generation;
     char renewal[sizeof(((nearic_registration_t *)0)->revision)];
 } service_link_t;
@@ -76,6 +77,49 @@ static service_link_t read_link(void)
     return current;
 }
 
+typedef struct {
+    uint32_t generation;
+    nearic_join_step_t step;
+    bool trace;
+} join_attempt_t;
+
+static const char *const step_names[] = {
+    [NEARIC_JOIN_IDLE] = "idle", [NEARIC_JOIN_WORKER] = "worker",
+    [NEARIC_JOIN_CLOCK_INIT] = "clock_init", [NEARIC_JOIN_CLOCK_DNS] = "clock_dns",
+    [NEARIC_JOIN_CLOCK_SOCKET] = "clock_socket", [NEARIC_JOIN_CLOCK_SEND] = "clock_send",
+    [NEARIC_JOIN_CLOCK_REPLY] = "clock_receive", [NEARIC_JOIN_CLOCK_LATE] = "clock_late",
+    [NEARIC_JOIN_CLOCK_VERIFY] = "clock_verify",
+    [NEARIC_JOIN_CLOCK_ACCURACY] = "clock_accuracy", [NEARIC_JOIN_CLOCK_INSTALL] = "clock_install",
+    [NEARIC_JOIN_IDENTITY] = "device_identity", [NEARIC_JOIN_CHALLENGE] = "https_challenge",
+    [NEARIC_JOIN_PROOF] = "sign_challenge", [NEARIC_JOIN_ACCESS] = "https_access",
+    [NEARIC_JOIN_CODE] = "https_sync", [NEARIC_JOIN_PENDING] = "code_pending",
+    [NEARIC_JOIN_READY] = "ready", [NEARIC_JOIN_DENIED] = "access_revoked",
+};
+
+static void publish_step(join_attempt_t *attempt, nearic_join_step_t step, esp_err_t error, int http)
+{
+    const bool failed = error != ESP_OK;
+    portENTER_CRITICAL(&service_lock);
+    const bool current = service_link.online && service_link.generation == attempt->generation;
+    const bool changed = service_link.join.step != step || service_link.join.failed != failed;
+    if (current) {
+        service_link.join = (nearic_join_status_t){.step = step, .failed = failed};
+    }
+    portEXIT_CRITICAL(&service_lock);
+    if (current && changed) {
+        ESP_LOGI("nearic_join", "stage=%s err=0x%x http=%d", step_names[step], (unsigned)error, http);
+    }
+}
+
+static void observe_step(void *context, nearic_join_step_t step)
+{
+    join_attempt_t *attempt = context;
+    attempt->step = step;
+    if (attempt->trace) {
+        publish_step(attempt, step, ESP_OK, 0);
+    }
+}
+
 static bool can_update(void *context)
 {
     update_context_t *update = context;
@@ -97,6 +141,9 @@ static void publish_registration(uint32_t generation, const nearic_registration_
     // replace the screen. Rejection still invalidates the same device grant.
     if (rejected || (service_link.online && service_link.generation == generation)) {
         service_reachable = received;
+        if (rejected) {
+            service_link.join = (nearic_join_status_t){NEARIC_JOIN_DENIED, true};
+        }
         if (received || rejected || latest_registration.phase < NEARIC_REGISTRATION_REGISTERED) {
             latest_registration = *registration;
             sampled_at = request_started;
@@ -131,9 +178,14 @@ static void poll_service(void *context)
             continue;
         }
 
+        join_attempt_t attempt = {.generation = current.generation,
+                                  .trace = current.join.step != NEARIC_JOIN_READY &&
+                                           current.join.step != NEARIC_JOIN_PENDING};
+        const nearic_join_observer_t observer = {.update = observe_step, .context = &attempt};
+        int http_status = 0;
         esp_err_t error = ESP_OK;
         if (!time_verified) {
-            error = nearic_clock_sync(&profile->clock);
+            error = nearic_clock_sync(&profile->clock, &observer);
             time_verified = error == ESP_OK;
         }
         service_link_t latest_link = read_link();
@@ -141,8 +193,7 @@ static void poll_service(void *context)
             continue;
         }
         if (error == ESP_OK && endpoint.access_token == NULL) {
-            int http_status;
-            error = nearic_device_get_access(&endpoint, &grant, &http_status);
+            error = nearic_device_get_access(&endpoint, &grant, &http_status, &observer);
             if (error == ESP_OK) {
                 endpoint.access_token = grant.access_token;
             }
@@ -152,6 +203,7 @@ static void poll_service(void *context)
         nearic_registration_t registration = {0};
         latest_link = read_link();
         if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
+            nearic_join_step(&observer, NEARIC_JOIN_CODE);
             cJSON *result = nearic_service_status_result(&status, esp_app_get_description()->version);
             nearic_volume_change_t volume_change;
             const bool sending_volume = volume_negotiated && nearic_audio_volume_prepare(&volume_change);
@@ -168,6 +220,7 @@ static void poll_service(void *context)
             nearic_service_sync_output_t output = {0};
             error = status.pending && result == NULL ? ESP_ERR_NO_MEM
                 : nearic_service_sync(&ota, &endpoint, &input, &output);
+            http_status = output.http_status;
             cJSON_Delete(result);
             latest_link = read_link();
             if (sending_volume && output.http_status == 400) {
@@ -202,6 +255,12 @@ static void poll_service(void *context)
                     ESP_LOGW("nearic_service", "Could not clear the rejected grant: %s", esp_err_to_name(clear_error));
                 }
             }
+        }
+        if (error == ESP_OK) {
+            publish_step(&attempt, registration.phase == NEARIC_REGISTRATION_WAITING
+                         ? NEARIC_JOIN_PENDING : NEARIC_JOIN_READY, ESP_OK, http_status);
+        } else {
+            publish_step(&attempt, grant_rejected ? NEARIC_JOIN_DENIED : attempt.step, error, http_status);
         }
         publish_registration(current.generation, &registration, started, error == ESP_OK, grant_rejected);
         explicit_bzero(&registration, sizeof(registration));
@@ -239,6 +298,9 @@ static bool change_link(bool online)
     }
     service_link.online = online;
     ++service_link.generation;
+    if (service_link.join.step != NEARIC_JOIN_DENIED) {
+        service_link.join = (nearic_join_status_t){0};
+    }
     service_reachable = false;
     if (latest_registration.phase < NEARIC_REGISTRATION_REGISTERED) {
         explicit_bzero(&latest_registration, sizeof(latest_registration));
@@ -286,11 +348,12 @@ static void read_registration(nearic_registration_t *registration, int64_t now)
     }
 }
 
-bool nearic_service_runtime_get_registration(nearic_registration_t *registration)
+bool nearic_service_runtime_get_registration(nearic_registration_t *registration, nearic_join_status_t *join)
 {
     const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&service_lock);
     read_registration(registration, now);
+    *join = worker == NULL ? (nearic_join_status_t){NEARIC_JOIN_WORKER, true} : service_link.join;
     const bool reachable = service_reachable;
     portEXIT_CRITICAL(&service_lock);
     return reachable;
