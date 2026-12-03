@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -28,6 +29,7 @@ esp_err_t nearic_network_open_setup_ap(nearic_setup_ap_t *setup,
                                       const httpd_uri_t *routes, uint16_t route_count);
 esp_err_t nearic_network_close_setup_ap(void);
 bool nearic_network_setup_ap_ready(void);
+bool nearic_network_setup_address(char *address, size_t capacity);
 bool nearic_network_setup_client_joined(void);
 
 // Run on the network task during setup. Pass the capacity in *count and

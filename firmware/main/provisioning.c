@@ -209,14 +209,21 @@ esp_err_t nearic_provisioning_poll(void)
     return close_setup();
 }
 
+static bool portal_address(char address[sizeof(session.ap.address)])
+{
+    portENTER_CRITICAL(&setup_lock);
+    const bool opening = session.phase == NEARIC_SETUP_OPENING;
+    memcpy(address, session.ap.address, sizeof(session.ap.address));
+    portEXIT_CRITICAL(&setup_lock);
+    // The phone can probe the live HTTP listener before open_setup_ap returns.
+    return address[0] != '\0' || (opening && nearic_network_setup_address(address, sizeof(session.ap.address)));
+}
+
 static bool local_host(httpd_req_t *request)
 {
     char address[sizeof(session.ap.address)];
-    portENTER_CRITICAL(&setup_lock);
-    memcpy(address, session.ap.address, sizeof(address));
-    portEXIT_CRITICAL(&setup_lock);
     char host[sizeof(address) + sizeof(":80") - 1];
-    if (address[0] == '\0' || httpd_req_get_hdr_value_str(request, "Host", host, sizeof(host)) != ESP_OK) {
+    if (!portal_address(address) || httpd_req_get_hdr_value_str(request, "Host", host, sizeof(host)) != ESP_OK) {
         return false;
     }
     char address_with_port[sizeof(host)];
@@ -274,10 +281,7 @@ static esp_err_t redirect_portal_probe(httpd_req_t *request)
         return reject_request(request, HTTPD_404_NOT_FOUND);
     }
     char address[sizeof(session.ap.address)];
-    portENTER_CRITICAL(&setup_lock);
-    memcpy(address, session.ap.address, sizeof(address));
-    portEXIT_CRITICAL(&setup_lock);
-    if (!address[0]) {
+    if (!portal_address(address)) {
         httpd_resp_set_status(request, "503 Service Unavailable");
         return httpd_resp_sendstr(request, "Starting Nearic Wi-Fi setup.");
     }

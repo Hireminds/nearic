@@ -377,6 +377,16 @@ esp_err_t nearic_network_close_setup_ap(void)
     return clear_error;
 }
 
+bool nearic_network_setup_address(char *address, size_t capacity)
+{
+    esp_netif_ip_info_t info;
+    if (setup_netif == NULL || esp_netif_get_ip_info(setup_netif, &info) != ESP_OK || !info.ip.addr) {
+        return false;
+    }
+    int length = snprintf(address, capacity, IPSTR, IP2STR(&info.ip));
+    return length > 0 && (size_t)length < capacity;
+}
+
 esp_err_t nearic_network_open_setup_ap(nearic_setup_ap_t *setup,
                                       const httpd_uri_t *routes, uint16_t route_count)
 {
@@ -410,15 +420,12 @@ esp_err_t nearic_network_open_setup_ap(nearic_setup_ap_t *setup,
         error = start_radio();
     }
 
-    esp_netif_ip_info_t address;
-    if (error == ESP_OK &&
-        (esp_netif_get_ip_info(setup_netif, &address) != ESP_OK || address.ip.addr == 0)) {
+    if (error == ESP_OK && !nearic_network_setup_address(setup->address, sizeof(setup->address))) {
         error = ESP_ERR_INVALID_STATE;
     }
     if (error == ESP_OK) {
         memcpy(setup->ssid, config.ap.ssid, sizeof(setup->ssid));
         memcpy(setup->password, config.ap.password, sizeof(setup->password));
-        snprintf(setup->address, sizeof(setup->address), IPSTR, IP2STR(&address.ip));
     } else {
         esp_err_t cleanup = nearic_network_close_setup_ap();
         if (cleanup != ESP_OK) {
