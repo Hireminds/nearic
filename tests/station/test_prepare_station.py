@@ -90,7 +90,7 @@ class StationTests(unittest.TestCase):
                     self.assertRaises(SystemExit),
                 ):
                     station.main()
-                self.assertIn(command, stderr.getvalue())
+                self.assertIn(command + ("." if mode == "1" else " с"), stderr.getvalue())
                 self.assertNotIn("недоступно", stderr.getvalue())
 
     def test_first_unified_login_prompts_for_valid_origin_before_secret(self):
