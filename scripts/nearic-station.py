@@ -805,6 +805,8 @@ def main():
         except (EOFError, KeyboardInterrupt):
             parser.exit(1, "\nВход отменён.\n")
     if not origin:
+        if unified:
+            parser.error(f"Сначала выполните {login_command}.")
         parser.error(f"Сначала выполните {login_command} с HTTPS-адресом вашего сервиса.")
     origin = service_origin(origin)
     if args.command == "login":
@@ -863,6 +865,8 @@ def main():
     with keyring_access():
         token = keyring.get_password("nearic-station", origin)
     if not token:
+        if unified:
+            parser.exit(1, f"Сначала выполните {login_command}. Для отдельного сервера укажите его адрес при входе.\n")
         parser.exit(
             1,
             f"Для этого сервиса сначала выполните {login_command} с его HTTPS-адресом.\n",
