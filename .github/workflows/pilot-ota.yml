@@ -1,0 +1,67 @@
+name: Deploy signed pilot OTA
+on:
+  workflow_run:
+    workflows: [Sign pilot USB firmware]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      signing_run:
+        description: Successful station signing run on main
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: pilot-ota
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.display_title == 'Sign pilot USB firmware'))
+    runs-on: ubuntu-24.04
+    environment: pilot-deploy
+    timeout-minutes: 10
+    steps:
+      - name: Verify signing source and select the current pilot image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.signing_run || github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/$RUN" > run.json
+          jq -e '.path == ".github/workflows/pilot-signing.yml" and .head_branch == "main"
+            and (.event == "push" or .event == "workflow_dispatch") and .conclusion == "success"' run.json
+          source=$(jq -r .head_sha run.json)
+          attempt=$(jq -r .run_attempt run.json)
+          for ref in "$source" main; do
+            gh api "$api/contents/release/pilot.json?ref=$ref" --jq .content | base64 -d > "$ref.json"
+          done
+          cmp "$source.json" main.json
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "nearic-pilot-signed-$RUN-$attempt"
+          sha256sum -c SHA256SUMS
+          version=$(jq -r .version main.json)
+          unzip -p "nearic-$version-usb.zip" nearic.bin > nearic.bin
+          test "$(sha256sum nearic.bin | cut -d' ' -f1)" = "$(jq -r .appSha256 station-release.json)"
+      - name: Verify signature on the pilot host and activate OTA
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" "root@$DEPLOY_HOST" ota < nearic.bin
