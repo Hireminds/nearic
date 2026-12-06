@@ -84,6 +84,20 @@ jobs:
             fi
           fi
 
+      - name: Pair the standard image with the pinned BOX preview
+        shell: bash
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("firmware/main/ui_box/source.json"))["version"])')
+          archive="nearic-ui-box-$version.tgz"
+          curl -fsSL --retry 3 "https://github.com/Hireminds/nearic-design-system/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
+          python3 scripts/import-box-ui.py "$RUNNER_TEMP/$archive" --revision "$GITHUB_SHA" --preview "$RUNNER_TEMP/box-preview"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: box-preview-${{ github.sha }}
+          path: ${{ runner.temp }}/box-preview/
+          if-no-files-found: error
+
       - name: Build with the pilot profile
         if: github.event_name == 'pull_request'
         shell: bash

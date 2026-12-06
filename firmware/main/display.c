@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "audio_volume.h"
+#include "ui_box/volume.h"
+#include "volume_settings.h"
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
 
@@ -26,8 +28,6 @@ LV_IMAGE_DECLARE(nearic_home_character);
 #define COLOR_ON_ACCENT 0x05291f
 #define COLOR_ACTION 0x303634
 #define COLOR_SURFACE 0x202324
-#define COLOR_TRACK 0x48514c
-#define COLOR_SOUND 0xffad72
 #define COLOR_ACCENT_SURFACE 0x203d36
 #define COLOR_SUCCESS 0x8ae0a8
 
@@ -50,10 +50,7 @@ static lv_obj_t *home_panel;
 static lv_obj_t *home_connection;
 static lv_obj_t *home_dot;
 static lv_obj_t *binding_label;
-static lv_obj_t *volume_card;
-static lv_obj_t *volume_value;
-static lv_obj_t *volume_bar;
-static lv_obj_t *volume_up;
+static box_volume_t volume_view;
 static nearic_wifi_setup_action_t request_action;
 static void (*request_renewal)(void);
 static bool cancels_setup;
@@ -283,17 +280,16 @@ static void show_wifi_page(const nearic_setup_status_t *setup, bool change_netwo
 
 static void show_volume(uint8_t value)
 {
-    lv_label_set_text_fmt(volume_value, "%u%%", (unsigned)value);
-    lv_bar_set_value(volume_bar, value, LV_ANIM_OFF);
+    box_volume_set(&volume_view, value, NEARIC_VOLUME_STEP, false);
 }
 
 static void refresh_volume(lv_timer_t *timer)
 {
     (void)timer;
     if (!lv_obj_has_flag(settings_panel, LV_OBJ_FLAG_HIDDEN) &&
-        !lv_obj_has_flag(volume_card, LV_OBJ_FLAG_HIDDEN)) {
+        !lv_obj_has_flag(volume_view.card, LV_OBJ_FLAG_HIDDEN)) {
         uint8_t volume = nearic_audio_volume_level();
-        if (lv_bar_get_value(volume_bar) != volume) {
+        if (lv_bar_get_value(volume_view.bar) != volume) {
             show_volume(volume);
         }
     }
@@ -303,7 +299,7 @@ static void open_settings(lv_event_t *event)
 {
     (void)event;
     const bool volume_available = nearic_audio_volume_available();
-    indicate(volume_card, volume_available);
+    indicate(volume_view.card, volume_available);
     if (volume_available) {
         show_volume(nearic_audio_volume_level());
     }
@@ -322,9 +318,9 @@ static void settings_wifi(lv_event_t *event)
     request_action(false);
 }
 
-static void change_volume(lv_event_t *event)
+static void change_volume(int step, void *user)
 {
-    const int step = lv_event_get_target(event) == volume_up ? 5 : -5;
+    (void)user;
     show_volume(nearic_audio_volume_adjust(step));
 }
 
@@ -346,36 +342,8 @@ static void create_settings(lv_obj_t *screen)
     lv_label_set_text(title, "Настройки");
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 68, 18);
 
-    lv_obj_t *card = lv_obj_create(settings_panel);
-    volume_card = card;
-    lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 296, 94);
-    lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_SURFACE), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, 20, 0);
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(card, LV_ALIGN_TOP_LEFT, 12, 64);
-    lv_obj_t *sound = create_label(card, LV_FONT_DEFAULT, COLOR_SOUND);
-    lv_label_set_text(sound, LV_SYMBOL_VOLUME_MAX);
-    lv_obj_align(sound, LV_ALIGN_TOP_LEFT, 15, 11);
-    lv_obj_t *caption = create_label(card, &nearic_setup_bold, COLOR_TEXT);
-    lv_label_set_text(caption, "Громкость");
-    lv_obj_align(caption, LV_ALIGN_TOP_LEFT, 39, 9);
-    volume_value = create_label(card, &nearic_setup_bold, COLOR_ACCENT);
-    lv_obj_align(volume_value, LV_ALIGN_TOP_RIGHT, -15, 9);
-
-    lv_obj_t *volume_down = settings_action(card, "-", &lv_font_montserrat_28, 44, 44, change_volume);
-    lv_obj_align(volume_down, LV_ALIGN_BOTTOM_LEFT, 12, -9);
-    volume_up = settings_action(card, "+", &lv_font_montserrat_28, 44, 44, change_volume);
-    lv_obj_align(volume_up, LV_ALIGN_BOTTOM_RIGHT, -12, -9);
-    volume_bar = lv_bar_create(card);
-    lv_obj_set_size(volume_bar, 160, 8);
-    lv_obj_set_style_bg_color(volume_bar, lv_color_hex(COLOR_TRACK), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(volume_bar, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
-    lv_obj_set_style_radius(volume_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_radius(volume_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-    lv_bar_set_range(volume_bar, 0, NEARIC_VOLUME_MAX);
-    lv_obj_align(volume_bar, LV_ALIGN_BOTTOM_MID, 0, -27);
+    box_volume_create(&volume_view, settings_panel, &nearic_setup_bold, change_volume, NULL);
+    lv_obj_align(volume_view.card, LV_ALIGN_TOP_LEFT, 12, 64);
     if (request_action != NULL) {
         lv_obj_t *wifi = settings_action(settings_panel, "Сменить сеть Wi-Fi", &nearic_setup_bold,
                                          296, 44, settings_wifi);

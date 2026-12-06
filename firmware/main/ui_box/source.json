@@ -1,0 +1,11 @@
+{
+  "package": "@nearic/ui-box",
+  "version": "0.1.0-preview.4",
+  "archiveSha256": "6fe87d47cf5551101e0cde624fe6e018507c810895d175ee95a76fa830b927fc",
+  "previewSha256": "31cf3de83685603b7dc6e04c4ef44f033058537e3d5e5a97c645964e0f928d16",
+  "files": {
+    "volume.c": "6f0b939092af10ee8629bd76d371e2e6d39b48084cf4c06f8f88daec170eca59",
+    "volume.h": "d4f5b7580e755c383a39e32bb51cde5160b880f770629f197b2274e6346a5a48",
+    "box_tokens.h": "33f573d40ef19bfc989fdffee91cc61cb88f8b2ae23bdfd1d921812aa9b968ec"
+  }
+}
