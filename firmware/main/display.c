@@ -2,6 +2,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "audio_volume.h"
@@ -57,7 +58,7 @@ static lv_obj_t *volume_up;
 static nearic_wifi_setup_action_t request_action;
 static void (*request_renewal)(void);
 static bool cancels_setup;
-typedef enum { WIFI_JOIN_QR, WIFI_PORTAL_QR, WIFI_MANUAL } wifi_page_t;
+typedef enum { WIFI_JOIN_QR, WIFI_WAIT, WIFI_PORTAL_QR, WIFI_MANUAL } wifi_page_t;
 
 static struct {
     lv_obj_t *panel;
@@ -67,7 +68,7 @@ static struct {
     lv_obj_t *qr;
     nearic_setup_ap_t ap;
     wifi_page_t page;
-    bool joined;
+    int64_t joined_at;
     bool change_network;
 } wifi_view;
 static char rendered_code[sizeof(((nearic_registration_t *)0)->code)];
@@ -217,11 +218,93 @@ static bool show_wifi_qr(bool portal)
     return true;
 }
 
+static lv_obj_t *signal_shape(lv_obj_t *parent, int x, int y, int w, int h,
+                              int radius, uint32_t color)
+{
+    lv_obj_t *shape = wifi_container(parent, w, h);
+    lv_obj_set_pos(shape, x, y);
+    lv_obj_set_style_radius(shape, radius, 0);
+    lv_obj_set_style_bg_color(shape, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(shape, LV_OPA_COVER, 0);
+    return shape;
+}
+
+// A soft crest travels from BOX to phone, then leaves a short quiet interval.
+static void animate_signal(void *target, int32_t phase)
+{
+    lv_obj_t *wave = target;
+    for (int i = 0; i < 9; ++i) {
+        int distance = abs(phase - 18 - i * 7);
+        int strength = 0;
+        if (distance < 21) {
+            int remaining = 21 - distance;
+            strength = 255 * remaining * remaining / (21 * 21);
+        }
+        int height = 4 + 28 * strength / 255;
+        lv_obj_t *bar = lv_obj_get_child(wave, i);
+        lv_obj_set_height(bar, height);
+        lv_obj_set_y(bar, (36 - height) / 2);
+        lv_obj_set_style_bg_color(bar, lv_color_mix(lv_color_hex(COLOR_ACCENT),
+                                  lv_color_hex(COLOR_TRACK), strength), 0);
+    }
+    // The phone lights up as the crest reaches it.
+    lv_obj_t *list = lv_obj_get_user_data(wave);
+    for (int i = 0; i < 3; ++i) {
+        int distance = abs(phase - 80 - i * 4);
+        int strength = distance < 16 ? 255 * (16 - distance) / 16 : 0;
+        lv_obj_set_style_bg_color(lv_obj_get_child(list, i),
+                                  lv_color_mix(lv_color_hex(COLOR_NETWORK),
+                                               lv_color_hex(COLOR_TRACK), strength), 0);
+    }
+}
+
+static void show_wifi_wait(void)
+{
+    lv_obj_t *parent = wifi_view.content;
+    lv_obj_t *box = signal_shape(parent, 60, 33, 50, 40, 10, COLOR_ACCENT);
+    signal_shape(box, 3, 3, 44, 29, 7, COLOR_CANVAS);
+    signal_shape(box, 16, 13, 4, 8, 2, COLOR_ACCENT);
+    signal_shape(box, 30, 13, 4, 8, 2, COLOR_ACCENT);
+    lv_obj_t *phone = signal_shape(parent, 222, 24, 34, 58, 8, COLOR_NETWORK);
+    signal_shape(phone, 3, 3, 28, 52, 5, COLOR_CANVAS);
+    signal_shape(phone, 12, 5, 10, 2, 1, COLOR_NETWORK);
+    signal_shape(phone, 11, 49, 12, 2, 1, COLOR_NETWORK);
+
+    lv_obj_t *list = wifi_container(phone, 18, 23);
+    lv_obj_set_pos(list, 8, 18);
+    for (int i = 0; i < 3; ++i) {
+        signal_shape(list, 0, i * 9, 18, 3, 2, COLOR_TRACK);
+    }
+    lv_obj_t *wave = wifi_container(parent, 84, 36);
+    lv_obj_set_user_data(wave, list);
+    lv_obj_set_pos(wave, 124, 35);
+    for (int i = 0; i < 9; ++i) {
+        signal_shape(wave, i * 10, 16, 4, 4, 2, COLOR_TRACK);
+    }
+    // LVGL removes animations bound to the wave when the page is deleted.
+    lv_anim_t pulse;
+    lv_anim_init(&pulse);
+    lv_anim_set_var(&pulse, wave);
+    lv_anim_set_exec_cb(&pulse, animate_signal);
+    lv_anim_set_values(&pulse, 0, 108);
+    lv_anim_set_duration(&pulse, 2100);
+    lv_anim_set_repeat_count(&pulse, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&pulse);
+
+    lv_obj_align(wifi_text(parent, "Телефон подключён", &nearic_setup_bold, COLOR_TEXT),
+                 LV_ALIGN_TOP_MID, 0, 100);
+    lv_obj_t *hint = wifi_text(parent, "Ждём окно настройки Wi-Fi.\nЭто может занять полминуты.",
+                               &nearic_setup_regular, COLOR_MUTED);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 130);
+}
+
 static void render_wifi_page(void)
 {
     clear_wifi_qr();
     lv_obj_clean(wifi_view.content);
-    if (wifi_view.page != WIFI_MANUAL && !show_wifi_qr(wifi_view.page == WIFI_PORTAL_QR)) {
+    if ((wifi_view.page == WIFI_JOIN_QR || wifi_view.page == WIFI_PORTAL_QR) &&
+        !show_wifi_qr(wifi_view.page == WIFI_PORTAL_QR)) {
         wifi_view.page = WIFI_MANUAL;
     }
     const char *action = "Ввести вручную";
@@ -232,16 +315,32 @@ static void render_wifi_page(void)
         wifi_manual_row("Пароль", wifi_view.ap.password, 77);
         wifi_manual_row("В браузере", wifi_view.ap.address, 111);
         action = "Показать QR";
+    } else if (wifi_view.page == WIFI_WAIT) {
+        show_wifi_wait();
+        action = "Открыть вручную";
     } else if (wifi_view.page == WIFI_PORTAL_QR) {
         action = "Назад к Wi-Fi";
     }
-    lv_label_set_text_static(lv_obj_get_child(wifi_view.button, 0), action);
+    lv_obj_t *label = lv_obj_get_child(wifi_view.button, 0);
+    lv_obj_set_style_text_font(label, wifi_view.page == WIFI_WAIT ? &nearic_setup_bold : &nearic_wifi_action, 0);
+    lv_label_set_text_static(label, action);
 }
 
 static void wifi_page_clicked(lv_event_t *event)
 {
     (void)event;
-    wifi_view.page = wifi_view.page == WIFI_JOIN_QR ? WIFI_MANUAL : WIFI_JOIN_QR;
+    switch (wifi_view.page) {
+    case WIFI_WAIT:
+        wifi_view.page = WIFI_PORTAL_QR;
+        break;
+    case WIFI_JOIN_QR:
+        wifi_view.page = WIFI_MANUAL;
+        break;
+    case WIFI_PORTAL_QR:
+    case WIFI_MANUAL:
+        wifi_view.page = WIFI_JOIN_QR;
+        break;
+    }
     render_wifi_page();
 }
 
@@ -255,9 +354,13 @@ static void cancel_wifi_change(lv_event_t *event)
 
 static void show_wifi_page(const nearic_setup_status_t *setup, bool change_network)
 {
-    if (wifi_view.panel != NULL && wifi_view.joined == setup->phone_joined &&
+    if (wifi_view.panel != NULL && wifi_view.joined_at == setup->phone_joined_at &&
         wifi_view.change_network == change_network &&
         memcmp(&wifi_view.ap, &setup->ap, sizeof(wifi_view.ap)) == 0) {
+        if (wifi_view.page == WIFI_WAIT && setup->phone == PHONE_SHOW_ADDRESS) {
+            wifi_view.page = WIFI_PORTAL_QR;
+            render_wifi_page();
+        }
         return;
     }
 
@@ -273,9 +376,12 @@ static void show_wifi_page(const nearic_setup_status_t *setup, bool change_netwo
         lv_obj_set_style_bg_opa(wifi_view.cancel, LV_OPA_TRANSP, 0);
     }
     wifi_view.ap = setup->ap;
-    wifi_view.joined = setup->phone_joined;
+    wifi_view.joined_at = setup->phone_joined_at;
     wifi_view.change_network = change_network;
-    wifi_view.page = setup->phone_joined ? WIFI_PORTAL_QR : WIFI_JOIN_QR;
+    wifi_view.page = WIFI_JOIN_QR;
+    if (setup->phone_joined_at) {
+        wifi_view.page = setup->phone == PHONE_SHOW_ADDRESS ? WIFI_PORTAL_QR : WIFI_WAIT;
+    }
     lv_obj_set_width(wifi_view.button, change_network ? 198 : 294);
     indicate(wifi_view.cancel, change_network && request_action != NULL);
     render_wifi_page();
@@ -599,7 +705,7 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     indicate(binding_label, false);
     const bool accepts_phone = setup->phase == NEARIC_SETUP_READY || setup->phase == NEARIC_SETUP_SCANNING ||
                                setup->phase == NEARIC_SETUP_RETRY;
-    if (accepts_phone && !setup->phone_page_active && setup->ap.ssid[0] &&
+    if (accepts_phone && setup->phone != PHONE_PAGE_ACTIVE && setup->ap.ssid[0] &&
         setup->ap.password[0] && setup->ap.address[0]) {
         indicate(settings_panel, false);
         show_wifi_page(setup, configured);
@@ -611,13 +717,9 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     case NEARIC_SETUP_SCANNING:
     case NEARIC_SETUP_READY:
     case NEARIC_SETUP_RETRY:
-        if (setup->phone_page_active) {
-            title = "Настройка с телефона";
-            description = "Продолжите в браузере телефона";
-        } else {
-            title = "Настройка Wi-Fi";
-            description = "Открываем временную сеть";
-        }
+        title = "Настройка Wi-Fi";
+        description = setup->phone == PHONE_PAGE_ACTIVE ? "Продолжите на телефоне" :
+                                                        "Открываем временную сеть";
         button = configured ? "Отменить смену сети" : NULL;
         cancel = configured;
         break;

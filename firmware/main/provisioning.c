@@ -10,8 +10,6 @@
 #include "freertos/FreeRTOS.h"
 
 #define SETUP_DURATION_US INT64_C(600000000)
-// The setup page normally polls every 900 ms.
-#define PHONE_PAGE_ACTIVITY_US INT64_C(5000000)
 #define MAX_SETUP_NETWORKS 16
 
 typedef struct {
@@ -24,7 +22,7 @@ typedef struct {
 static portMUX_TYPE setup_lock = portMUX_INITIALIZER_UNLOCKED;
 static nearic_setup_status_t session;
 static int64_t deadline;
-static int64_t phone_page_active_until;
+static int64_t last_page_request;
 static bool cancelled;
 static nearic_setup_phase_t after_close;
 static wifi_sta_config_t pending;
@@ -56,10 +54,11 @@ void nearic_provisioning_get_status(nearic_setup_status_t *status)
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&setup_lock);
     *status = session;
-    status->phone_page_active = now < phone_page_active_until;
+    int64_t last_request = last_page_request;
     portEXIT_CRITICAL(&setup_lock);
-    status->phone_joined = active(status->phase) && nearic_network_setup_client_joined();
-    status->phone_page_active = status->phone_joined && status->phone_page_active;
+    int64_t joined = active(status->phase) ? nearic_network_setup_joined_at() : 0;
+    status->phone_joined_at = joined;
+    status->phone = nearic_setup_phone_state(now, joined, last_request);
 }
 
 void nearic_provisioning_cancel(void)
@@ -77,7 +76,7 @@ static void begin_close(nearic_setup_phase_t terminal)
 {
     portENTER_CRITICAL(&setup_lock);
     session.phase = NEARIC_SETUP_CLOSING;
-    phone_page_active_until = 0;
+    last_page_request = 0;
     after_close = terminal;
     explicit_bzero(&session.ap, sizeof(session.ap));
     explicit_bzero(&pending, sizeof(pending));
@@ -290,6 +289,7 @@ static esp_err_t redirect_portal_probe(httpd_req_t *request)
     }
     char url[sizeof("http:///") + sizeof(address)];
     snprintf(url, sizeof(url), "http://%s/", address);
+    nearic_portal_mark(PORTAL_REDIRECT);
     httpd_resp_set_status(request, "302 Found");
     httpd_resp_set_hdr(request, "Location", url);
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
@@ -308,6 +308,9 @@ static esp_err_t send_setup_asset(httpd_req_t *request)
         return reject_request(request, HTTPD_400_BAD_REQUEST);
     }
     const setup_asset_t *asset = request->user_ctx;
+    if (asset == &setup_index) {
+        nearic_portal_mark(PORTAL_PAGE);
+    }
     httpd_resp_set_type(request, asset->content_type);
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
     httpd_resp_set_hdr(request, "Content-Security-Policy",
@@ -325,6 +328,7 @@ static esp_err_t send_status(httpd_req_t *request)
         return reject_request(request, HTTPD_400_BAD_REQUEST);
     }
     int64_t now = esp_timer_get_time();
+    nearic_portal_mark(PORTAL_NETWORKS);
     setup_network_t snapshot[MAX_SETUP_NETWORKS];
     portENTER_CRITICAL(&setup_lock);
     nearic_setup_phase_t phase = session.phase;
@@ -332,7 +336,7 @@ static esp_err_t send_status(httpd_req_t *request)
         phase = NEARIC_SETUP_CLOSING;
     }
     if (phase >= NEARIC_SETUP_SCANNING && phase <= NEARIC_SETUP_RETRY) {
-        phone_page_active_until = now + PHONE_PAGE_ACTIVITY_US;
+        last_page_request = now;
     }
     int result = session.has_trial_result ? (int)session.trial_result : -1;
     uint16_t count = phase == NEARIC_SETUP_CLOSING ? 0 : network_count;

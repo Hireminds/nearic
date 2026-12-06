@@ -30,7 +30,13 @@ esp_err_t nearic_network_open_setup_ap(nearic_setup_ap_t *setup,
 esp_err_t nearic_network_close_setup_ap(void);
 bool nearic_network_setup_ap_ready(void);
 bool nearic_network_setup_address(char *address, size_t capacity);
-bool nearic_network_setup_client_joined(void);
+int64_t nearic_network_setup_joined_at(void);
+
+typedef enum {
+    PORTAL_ADDRESS, PORTAL_DNS, PORTAL_IPV4, PORTAL_REDIRECT, PORTAL_PAGE, PORTAL_NETWORKS
+} nearic_portal_stage_t;
+
+void nearic_portal_mark(nearic_portal_stage_t stage);
 
 // Run on the network task during setup. Pass the capacity in *count and
 // receive up to that many visible access points, strongest signal first.
