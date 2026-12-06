@@ -47,6 +47,8 @@ jobs:
           cc "${flags[@]}" tests/firmware/test_setup_dns.c firmware/main/setup_dns_packet.c \
             -o "$RUNNER_TEMP/nearic-setup-dns-test"
           "$RUNNER_TEMP/nearic-setup-dns-test"
+          cc "${flags[@]}" tests/firmware/test_setup_phone.c -o "$RUNNER_TEMP/nearic-setup-phone-test"
+          "$RUNNER_TEMP/nearic-setup-phone-test"
           cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_station_usb_tx.c \
             firmware/main/station_usb_tx.c -o "$RUNNER_TEMP/nearic-station-usb-tx-test"
           "$RUNNER_TEMP/nearic-station-usb-tx-test"

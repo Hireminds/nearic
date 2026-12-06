@@ -1,4 +1,5 @@
 #include "setup_dns.h"
+#include "network.h"
 #include "setup_dns_packet.h"
 
 #include "esp_netif_net_stack.h"
@@ -19,8 +20,13 @@ static void receive_query(void *arg, struct udp_pcb *pcb, struct pbuf *query,
         if (size > 0) {
             struct pbuf *reply = pbuf_alloc(PBUF_TRANSPORT, size, PBUF_RAM);
             if (reply != NULL) {
-                if (pbuf_take(reply, packet, size) == ERR_OK) {
-                    udp_sendto(pcb, reply, client, port);
+                if (pbuf_take(reply, packet, size) == ERR_OK &&
+                    udp_sendto(pcb, reply, client, port) == ERR_OK) {
+                    nearic_portal_mark(PORTAL_DNS);
+                    // The responder only sets ANCOUNT for an IPv4 answer.
+                    if (packet[7] == 1) {
+                        nearic_portal_mark(PORTAL_IPV4);
+                    }
                 }
                 pbuf_free(reply);
             }

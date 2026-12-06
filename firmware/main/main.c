@@ -113,8 +113,8 @@ void app_main(void)
     int shown_phase = -1;
     bool shown_profile = false;
     bool shown_awaiting_ip = false;
-    bool shown_phone_joined = false;
-    bool shown_phone_page_active = false;
+    int64_t shown_phone_joined_at = 0;
+    nearic_phone_state_t shown_phone = PHONE_DISCONNECTED;
     bool showing_registration = false;
     nearic_join_status_t shown_join = {0};
     bool shown_service_reachable = false;
@@ -163,15 +163,15 @@ void app_main(void)
             }
         } else if ((showing_registration || shown_phase != (int)setup.phase || shown_profile != configured ||
                     shown_awaiting_ip != awaiting_ip ||
-                    shown_phone_joined != setup.phone_joined || shown_phone_page_active != setup.phone_page_active) &&
+                    shown_phone_joined_at != setup.phone_joined_at || shown_phone != setup.phone) &&
                    nearic_display_wifi(&setup, online, configured, awaiting_ip) == ESP_OK) {
             showing_registration = false;
             explicit_bzero(&shown_registration, sizeof(shown_registration));
             shown_phase = setup.phase;
             shown_profile = configured;
             shown_awaiting_ip = awaiting_ip;
-            shown_phone_joined = setup.phone_joined;
-            shown_phone_page_active = setup.phone_page_active;
+            shown_phone_joined_at = setup.phone_joined_at;
+            shown_phone = setup.phone;
         }
         explicit_bzero(&registration, sizeof(registration));
         explicit_bzero(&setup, sizeof(setup));

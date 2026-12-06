@@ -1,6 +1,7 @@
 #pragma once
 
 #include "network.h"
+#include "setup_phone.h"
 
 typedef enum {
     NEARIC_SETUP_IDLE,
@@ -19,8 +20,8 @@ typedef enum {
 typedef struct {
     nearic_setup_phase_t phase;
     nearic_setup_ap_t ap;
-    bool phone_joined;
-    bool phone_page_active;
+    int64_t phone_joined_at;
+    nearic_phone_state_t phone;
     bool has_trial_result;
     nearic_wifi_trial_result_t trial_result;
 } nearic_setup_status_t;

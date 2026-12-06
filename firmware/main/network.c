@@ -27,7 +27,6 @@
 #define WIFI_SETUP_AP_STARTED BIT6
 #define WIFI_SETUP_AP_STOPPED BIT7
 #define WIFI_ASSOCIATION_TIMED_OUT BIT8
-#define WIFI_SETUP_CLIENT_JOINED BIT9
 #define WIFI_CONNECTION_EVENTS (WIFI_ASSOCIATED | WIFI_HAS_ADDRESS | WIFI_AUTH_FAILED | \
                                 WIFI_AP_UNAVAILABLE | WIFI_ASSOCIATION_TIMED_OUT)
 #define WIFI_LIFECYCLE_TIMEOUT_MS 2000
@@ -52,6 +51,39 @@ static wifi_sta_config_t candidate_settings;
 static uint32_t last_attempt_id;
 static uint32_t pending_attempt_id;
 
+// One phone per setup AP. Keep the association clock independent of UI refreshes.
+static portMUX_TYPE portal_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t joined_at;
+static unsigned portal_stages;
+
+static void set_phone_joined(bool joined)
+{
+    portENTER_CRITICAL(&portal_lock);
+    joined_at = joined ? esp_timer_get_time() : 0;
+    portal_stages = 0;
+    portEXIT_CRITICAL(&portal_lock);
+    if (joined) {
+        ESP_LOGI("nearic_portal", "joined +0 ms");
+    }
+}
+
+void nearic_portal_mark(nearic_portal_stage_t stage)
+{
+    static const char *const names[] = {
+        [PORTAL_ADDRESS] = "dhcp", [PORTAL_DNS] = "dns", [PORTAL_IPV4] = "dns_ipv4",
+        [PORTAL_REDIRECT] = "redirect",
+        [PORTAL_PAGE] = "page", [PORTAL_NETWORKS] = "networks",
+    };
+    portENTER_CRITICAL(&portal_lock);
+    bool first = joined_at && !(portal_stages & (1u << stage));
+    int64_t elapsed = esp_timer_get_time() - joined_at;
+    portal_stages |= 1u << stage;
+    portEXIT_CRITICAL(&portal_lock);
+    if (first) {
+        ESP_LOGI("nearic_portal", "%s +%ld ms", names[stage], (long)(elapsed / 1000));
+    }
+}
+
 static void network_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -66,13 +98,14 @@ static void network_event(void *arg, esp_event_base_t base, int32_t id, void *da
             xEventGroupClearBits(network_events, WIFI_SETUP_AP_STOPPED);
             xEventGroupSetBits(network_events, WIFI_SETUP_AP_STARTED);
         } else if (id == WIFI_EVENT_AP_STOP) {
-            xEventGroupClearBits(network_events, WIFI_SETUP_AP_STARTED | WIFI_SETUP_CLIENT_JOINED);
+            set_phone_joined(false);
+            xEventGroupClearBits(network_events, WIFI_SETUP_AP_STARTED);
             xEventGroupSetBits(network_events, WIFI_SETUP_AP_STOPPED);
         } else if (id == WIFI_EVENT_AP_STACONNECTED) {
-            xEventGroupSetBits(network_events, WIFI_SETUP_CLIENT_JOINED);
+            set_phone_joined(true);
         } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
             // The protected setup network admits one client at a time.
-            xEventGroupClearBits(network_events, WIFI_SETUP_CLIENT_JOINED);
+            set_phone_joined(false);
         } else if (id == WIFI_EVENT_STA_CONNECTED) {
             ESP_LOGI("nearic_join", "stage=wifi_associated");
             xEventGroupClearBits(network_events, WIFI_CONNECTION_EVENTS);
@@ -93,6 +126,8 @@ static void network_event(void *arg, esp_event_base_t base, int32_t id, void *da
                 }
             }
         }
+    } else if (base == IP_EVENT && id == IP_EVENT_AP_STAIPASSIGNED) {
+        nearic_portal_mark(PORTAL_ADDRESS);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = data;
         if (event != NULL && event->esp_netif == station_netif && event->ip_info.ip.addr != 0 &&
@@ -460,9 +495,12 @@ bool nearic_network_setup_ap_ready(void)
            (xEventGroupGetBits(network_events) & WIFI_SETUP_AP_STARTED) && esp_netif_is_netif_up(setup_netif);
 }
 
-bool nearic_network_setup_client_joined(void)
+int64_t nearic_network_setup_joined_at(void)
 {
-    return network_events && (xEventGroupGetBits(network_events) & WIFI_SETUP_CLIENT_JOINED);
+    portENTER_CRITICAL(&portal_lock);
+    int64_t start = joined_at;
+    portEXIT_CRITICAL(&portal_lock);
+    return start;
 }
 
 esp_err_t nearic_network_scan_setup_wifi(wifi_ap_record_t *records, uint16_t *count)
@@ -536,6 +574,9 @@ static esp_err_t init_wifi(wifi_config_t *config)
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED,
                                                    network_event, NULL),
                         "nearic_wifi", "Register setup client leave handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED,
+                                                   network_event, NULL),
+                        "nearic_wifi", "Register setup DHCP handler");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                    network_event, NULL),
                         "nearic_wifi", "Register address handler");
