@@ -63,5 +63,14 @@ jobs:
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$key"
           printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
-          ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" "root@$DEPLOY_HOST" ota < nearic.bin
+          for attempt in 1 2 3 4; do
+            ssh -i "$key" -o ConnectTimeout=12 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+              -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" "root@$DEPLOY_HOST" ota < nearic.bin && exit 0
+            status=$?
+            if [[ "$status" != 255 || "$attempt" == 4 ]]; then
+              exit "$status"
+            fi
+            echo "SSH connection failed. Retrying transfer."
+            sleep 3
+          done
