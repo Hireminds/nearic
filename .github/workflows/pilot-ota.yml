@@ -52,7 +52,7 @@ jobs:
           version=$(jq -r .version main.json)
           unzip -p "nearic-$version-usb.zip" nearic.bin > nearic.bin
           test "$(sha256sum nearic.bin | cut -d' ' -f1)" = "$(jq -r .appSha256 station-release.json)"
-      - name: Verify signature on the pilot host and activate OTA
+      - name: Verify signature on the pilot host and publish to the OTA catalog
         env:
           DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
           KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
