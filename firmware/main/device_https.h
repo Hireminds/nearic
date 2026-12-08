@@ -26,3 +26,7 @@ esp_err_t nearic_https_request(const nearic_update_endpoint_t *endpoint, const c
 // Read a bounded JSON response from HTTP 200 or 201. The caller owns the returned object.
 esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const char *path,
                                 const char *body, int *http_status, cJSON **reply);
+
+esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoint_t *endpoint,
+                                                     const char *path, const char *body, const char *reason,
+                                                     int *http_status, cJSON **reply);

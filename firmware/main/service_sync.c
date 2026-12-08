@@ -11,6 +11,7 @@ static const char hex[] = "0123456789abcdef";
 
 typedef struct {
     bool pending;
+    const char *reason;
     uint8_t sha256[NEARIC_UPDATE_SHA256_SIZE];
 } rollback_report_t;
 
@@ -64,11 +65,11 @@ static char *make_request(const nearic_service_sync_input_t *input, const rollba
     return body;
 }
 
-static esp_err_t post_sync(const nearic_update_endpoint_t *endpoint, const char *body,
+static esp_err_t post_sync(const nearic_update_endpoint_t *endpoint, const char *body, const char *reason,
                            nearic_service_sync_output_t *output)
 {
-    esp_err_t error = nearic_https_post_json(endpoint, sync_path, body, &output->http_status,
-                                            &output->snapshot);
+    esp_err_t error = nearic_https_post_json_with_rollback_reason(endpoint, sync_path, body, reason,
+                                                                &output->http_status, &output->snapshot);
     if (error != ESP_OK) {
         return error;
     }
@@ -208,7 +209,7 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
     }
 
     rollback_report_t report = {0};
-    const esp_err_t journal = nearic_update_read_rollback(report.sha256);
+    const esp_err_t journal = nearic_update_read_rollback(report.sha256, &report.reason);
     report.pending = journal == ESP_OK;
     if (journal != ESP_ERR_NOT_FOUND && journal != ESP_OK) {
         output->ota_error = journal;
@@ -217,7 +218,7 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
     if (body == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    const esp_err_t error = post_sync(endpoint, body, output);
+    const esp_err_t error = post_sync(endpoint, body, report.pending ? report.reason : NULL, output);
     cJSON_free(body);
     if (output->http_status == 401 || output->http_status == 403) {
         output->ota_error = discard_offer(ota);

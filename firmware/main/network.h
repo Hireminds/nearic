@@ -8,7 +8,7 @@
 #include "esp_http_server.h"
 #include "esp_wifi_types.h"
 
-esp_err_t nearic_network_init(bool *configured);
+esp_err_t nearic_network_init(bool require_settings, bool *configured, bool *settings_loaded);
 bool nearic_network_radio_running(void);
 // Call on the network owner task in station mode. Connection attempts do not
 // block the screen from opening local Wi-Fi setup.

@@ -214,11 +214,21 @@ static esp_err_t activate_image(void)
     if (error != ESP_ERR_NOT_FOUND) {
         return error == ESP_OK ? ESP_ERR_INVALID_STATE : error;
     }
+    // Remove any previous diagnostic before recording a new attempt, even if
+    // the service later offers the same digest again.
+    error = nearic_update_journal_clear_reason();
+    if (error != ESP_OK) {
+        return error;
+    }
     journal.source_slot = running->subtype;
     journal.target_slot = staged_partition->subtype;
     memcpy(journal.attempt_sha256, staged_sha256, sizeof(staged_sha256));
     error = nearic_update_journal_store(&journal);
-    return error == ESP_OK ? esp_ota_set_boot_partition(staged_partition) : error;
+    if (error != ESP_OK) {
+        return error;
+    }
+    nearic_update_journal_arm_startup(&journal);
+    return esp_ota_set_boot_partition(staged_partition);
 }
 
 esp_err_t nearic_update_activate(void)
@@ -244,7 +254,7 @@ esp_err_t nearic_update_discard(void)
     return ESP_OK;
 }
 
-esp_err_t nearic_update_read_rollback(uint8_t sha256[NEARIC_UPDATE_SHA256_SIZE])
+esp_err_t nearic_update_read_rollback(uint8_t sha256[NEARIC_UPDATE_SHA256_SIZE], const char **reason)
 {
     if (!start_action()) {
         return ESP_ERR_INVALID_STATE;
@@ -254,8 +264,13 @@ esp_err_t nearic_update_read_rollback(uint8_t sha256[NEARIC_UPDATE_SHA256_SIZE])
     if (error == ESP_OK) {
         if (journal.rollback != NEARIC_ROLLBACK_PENDING) {
             error = ESP_ERR_NOT_FOUND;
-        } else if (sha256 != NULL) {
-            memcpy(sha256, journal.rejected_sha256, sizeof(journal.rejected_sha256));
+        } else {
+            if (sha256 != NULL) {
+                memcpy(sha256, journal.rejected_sha256, sizeof(journal.rejected_sha256));
+            }
+            if (reason != NULL) {
+                *reason = nearic_update_journal_read_reason(&journal);
+            }
         }
     }
     finish_action();
@@ -279,6 +294,9 @@ esp_err_t nearic_update_acknowledge_rollback(const uint8_t sha256[NEARIC_UPDATE_
         } else if (journal.rollback == NEARIC_ROLLBACK_PENDING) {
             journal.rollback = NEARIC_ROLLBACK_ACKNOWLEDGED;
             error = nearic_update_journal_store(&journal);
+            if (error == ESP_OK) {
+                nearic_update_journal_clear_reason();
+            }
         }
     }
     finish_action();

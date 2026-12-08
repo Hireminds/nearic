@@ -586,14 +586,15 @@ static esp_err_t init_wifi(wifi_config_t *config)
     return start_radio();
 }
 
-esp_err_t nearic_network_init(bool *configured)
+esp_err_t nearic_network_init(bool require_settings, bool *configured, bool *settings_loaded)
 {
     station_configured = false;
     explicit_bzero(&candidate_settings, sizeof(candidate_settings));
     pending_attempt_id = 0;
     wifi_config_t wifi = { 0 };
     esp_err_t error = nearic_wifi_settings_load(&wifi.sta, configured, &settings_need_migration);
-    if (error == ESP_OK) {
+    *settings_loaded = error == ESP_OK;
+    if (*settings_loaded && (!require_settings || *configured)) {
         error = init_wifi(&wifi);
         station_configured = error == ESP_OK && *configured;
     }

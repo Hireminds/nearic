@@ -14,6 +14,7 @@ static const char *response;
 static const nearic_volume_change_t *expected_volume_change;
 static int status = 200;
 static bool report_pending;
+static const char *rollback_reason;
 static unsigned downloads;
 static unsigned activations;
 static unsigned discards;
@@ -34,17 +35,22 @@ bool nearic_https_valid_path(const char *path)
     return path != NULL && strcmp(path, "/release/0.1.1.bin") == 0;
 }
 
-esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const char *path,
-                                const char *body, int *http_status, cJSON **reply)
+esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoint_t *endpoint,
+                                                     const char *path, const char *body, const char *reason,
+                                                     int *http_status, cJSON **reply)
 {
     assert(endpoint == &origin && strcmp(path, "/device/v1/sync") == 0);
     cJSON *request = cJSON_Parse(body);
     assert(request != NULL);
     const cJSON *report = cJSON_GetObjectItemCaseSensitive(request, "otaResult");
     if (report_pending) {
+        assert(cJSON_GetObjectItemCaseSensitive(report, "reason") == NULL);
+        assert(cJSON_GetArraySize(report) == 2);
+        assert((reason == NULL && rollback_reason == NULL) ||
+               (reason != NULL && rollback_reason != NULL && strcmp(reason, rollback_reason) == 0));
         assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(report, "sha256")), IMAGE_SHA) == 0);
     } else {
-        assert(cJSON_IsNull(report));
+        assert(cJSON_IsNull(report) && reason == NULL);
     }
     const cJSON *volume = cJSON_GetObjectItemCaseSensitive(request, "volumeChange");
     if (expected_volume_change != NULL) {
@@ -64,10 +70,13 @@ esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const
     return status == 200 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 
-esp_err_t nearic_update_read_rollback(uint8_t hash[NEARIC_UPDATE_SHA256_SIZE])
+esp_err_t nearic_update_read_rollback(uint8_t hash[NEARIC_UPDATE_SHA256_SIZE], const char **reason)
 {
     if (!report_pending) {
         return ESP_ERR_NOT_FOUND;
+    }
+    if (reason != NULL) {
+        *reason = rollback_reason;
     }
     const uint8_t pattern[] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
     for (size_t i = 0; i < NEARIC_UPDATE_SHA256_SIZE; i += sizeof(pattern)) {
@@ -79,7 +88,7 @@ esp_err_t nearic_update_read_rollback(uint8_t hash[NEARIC_UPDATE_SHA256_SIZE])
 esp_err_t nearic_update_acknowledge_rollback(const uint8_t hash[NEARIC_UPDATE_SHA256_SIZE])
 {
     uint8_t expected[NEARIC_UPDATE_SHA256_SIZE];
-    assert(nearic_update_read_rollback(expected) == ESP_OK);
+    assert(nearic_update_read_rollback(expected, NULL) == ESP_OK);
     assert(memcmp(hash, expected, sizeof(expected)) == 0);
     report_pending = false;
     return ESP_OK;
@@ -182,6 +191,14 @@ int main(void)
 
     report_pending = true;
     sync(&ota, &input, registered_offer, ESP_OK);
+    assert(report_pending && downloads == 1);
+    rollback_reason = "startup_timeout";
+    status = 500;
+    sync(&ota, &input, NULL, ESP_ERR_INVALID_RESPONSE);
+    assert(report_pending);
+    status = 200;
+    sync(&ota, &input, "{\"registrationStatus\":\"registered\",\"acknowledgedOtaSha256\":\""
+         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}", ESP_OK);
     assert(report_pending && downloads == 1);
     sync(&ota, &input, "{\"registrationStatus\":\"registered\",\"acknowledgedOtaSha256\":\"" IMAGE_SHA "\"," OFFER "}", ESP_OK);
     assert(!report_pending && downloads == 1);
