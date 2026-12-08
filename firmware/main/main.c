@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "network.h"
+#include "ota_startup.h"
 #include "nvs_flash.h"
 #include "service_runtime.h"
 #include "update.h"
@@ -29,24 +30,43 @@ static void wifi_setup_action(bool cancel)
     }
 }
 
-static void restart_unconfirmed_image(void *arg)
+static nearic_startup_check_t startup_check;
+
+static void restart_unconfirmed_image(nearic_startup_reason_t reason)
 {
-    (void)arg;
+    nearic_update_note_startup_failure(reason);
+    // The bootloader aborts PENDING_VERIFY and selects the previous image.
     esp_restart();
 }
 
-static esp_err_t check_startup(bool pending_update, bool *configured)
+static void startup_timed_out(void *arg)
 {
+    (void)arg;
+    if (nearic_startup_claim(&startup_check)) {
+        restart_unconfirmed_image(NEARIC_STARTUP_TIMEOUT);
+    }
+}
+
+static esp_err_t check_startup(bool pending_update, bool *configured, nearic_startup_reason_t *reason)
+{
+    *reason = NEARIC_STARTUP_DISPLAY_FAILED;
     esp_err_t error = nearic_display_init(esp_app_get_description()->version, wifi_setup_action,
                                           nearic_service_runtime_renew_code);
     if (error == ESP_OK) {
+        *reason = NEARIC_STARTUP_STORAGE_FAILED;
         error = nvs_flash_init();
     }
     if (error == ESP_OK) {
         if (!pending_update) {
             nearic_usb_prepare_if_requested();
         }
-        error = nearic_network_init(configured);
+        bool settings_loaded;
+        error = nearic_network_init(pending_update, configured, &settings_loaded);
+        *reason = settings_loaded ? NEARIC_STARTUP_NETWORK_FAILED : NEARIC_STARTUP_STORAGE_FAILED;
+    }
+    if (error == ESP_OK && pending_update && !*configured) {
+        *reason = NEARIC_STARTUP_SETTINGS_MISSING;
+        return ESP_ERR_INVALID_STATE;
     }
     return error;
 }
@@ -60,23 +80,40 @@ void app_main(void)
 
     esp_timer_handle_t startup_deadline = NULL;
     esp_err_t error = ESP_OK;
+    nearic_startup_reason_t reason = NEARIC_STARTUP_VALIDATION_FAILED;
     if (pending) {
+        nearic_update_begin_startup(running->subtype);
         const esp_timer_create_args_t timer = {
-            .callback = restart_unconfirmed_image,
+            .callback = startup_timed_out,
             .name = "ota_startup",
         };
         error = esp_timer_create(&timer, &startup_deadline);
         if (error == ESP_OK) {
-            error = esp_timer_start_once(startup_deadline, 15 * 1000 * 1000);
+            nearic_startup_begin(&startup_check, esp_timer_get_time());
+            error = esp_timer_start_once(startup_deadline, NEARIC_STARTUP_WINDOW_US);
         }
     }
 
     bool configured = false;
     if (error == ESP_OK) {
-        error = check_startup(pending, &configured);
+        error = check_startup(pending, &configured, &reason);
+        if (pending) {
+            if (!nearic_startup_claim(&startup_check)) {
+                return;
+            }
+            if (nearic_startup_expired(&startup_check, esp_timer_get_time())) {
+                restart_unconfirmed_image(NEARIC_STARTUP_TIMEOUT);
+                return;
+            }
+        }
+        if (pending && error == ESP_OK) {
+            reason = NEARIC_STARTUP_VALIDATION_FAILED;
+            error = esp_ota_mark_app_valid_cancel_rollback();
+        }
     }
-    if (error == ESP_OK && pending) {
-        error = configured ? esp_ota_mark_app_valid_cancel_rollback() : ESP_ERR_INVALID_STATE;
+    if (pending && error != ESP_OK) {
+        restart_unconfirmed_image(reason);
+        return;
     }
     if (startup_deadline != NULL) {
         esp_timer_stop(startup_deadline);
@@ -85,9 +122,6 @@ void app_main(void)
     if (error != ESP_OK) {
         ESP_LOGE(TAG, "Startup check failed: %s", esp_err_to_name(error));
         nearic_display_status("Startup failed\nUSB recovery");
-        if (pending && esp_ota_check_rollback_is_possible()) {
-            esp_ota_mark_app_invalid_rollback_and_reboot();
-        }
         return;
     }
 
@@ -96,7 +130,7 @@ void app_main(void)
         ESP_LOGW(TAG, "Speaker volume unavailable: %s", esp_err_to_name(error));
     }
 
-    error = nearic_update_read_rollback(NULL);
+    error = nearic_update_read_rollback(NULL, NULL);
     if (error != ESP_OK && error != ESP_ERR_NOT_FOUND) {
         ESP_LOGW(TAG, "OTA journal unavailable: %s", esp_err_to_name(error));
     }

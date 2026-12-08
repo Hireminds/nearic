@@ -41,6 +41,8 @@ jobs:
             firmware/main/service_sync.c firmware/main/volume_state.c firmware/main/volume_wire.c "${sources[@]}" \
             -lm -o "$RUNNER_TEMP/nearic-service-sync-test"
           "$RUNNER_TEMP/nearic-service-sync-test"
+          cc "${flags[@]}" tests/firmware/test_ota_startup.c -o "$RUNNER_TEMP/nearic-ota-startup-test"
+          "$RUNNER_TEMP/nearic-ota-startup-test"
           cc "${flags[@]}" tests/firmware/test_volume_state.c firmware/main/volume_state.c \
             -o "$RUNNER_TEMP/nearic-volume-state-test"
           "$RUNNER_TEMP/nearic-volume-state-test"

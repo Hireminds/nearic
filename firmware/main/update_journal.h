@@ -20,3 +20,7 @@ typedef struct {
 
 esp_err_t nearic_update_journal_load(nearic_update_journal_t *journal);
 esp_err_t nearic_update_journal_store(const nearic_update_journal_t *journal);
+
+void nearic_update_journal_arm_startup(const nearic_update_journal_t *journal);
+esp_err_t nearic_update_journal_clear_reason(void);
+const char *nearic_update_journal_read_reason(const nearic_update_journal_t *journal);

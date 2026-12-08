@@ -155,8 +155,9 @@ static esp_err_t read_json(esp_http_client_handle_t http, cJSON **snapshot)
     return error;
 }
 
-esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const char *path,
-                                const char *body, int *http_status, cJSON **reply)
+esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoint_t *endpoint,
+                                                     const char *path, const char *body, const char *reason,
+                                                     int *http_status, cJSON **reply)
 {
     *http_status = 0;
     *reply = NULL;
@@ -166,6 +167,10 @@ esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const
         return error;
     }
     error = esp_http_client_set_header(http, "Content-Type", "application/json");
+    if (error == ESP_OK && reason != NULL) {
+        // A failed optional header must leave the base rollback report sendable.
+        esp_http_client_set_header(http, "Nearic-OTA-Rollback-Reason", reason);
+    }
     const int length = strlen(body);
     if (error == ESP_OK) {
         error = esp_http_client_open(http, length);
@@ -195,4 +200,10 @@ esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const
     }
     esp_http_client_cleanup(http);
     return error;
+}
+
+esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const char *path,
+                                const char *body, int *http_status, cJSON **reply)
+{
+    return nearic_https_post_json_with_rollback_reason(endpoint, path, body, NULL, http_status, reply);
 }
