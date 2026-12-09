@@ -17,7 +17,7 @@
 #define CHUNK_SAMPLES 320 /* 20 ms at 16 kHz */
 #define AUDIO_TASK_STACK 6144
 #define STREAM_RING_BYTES (256 * 1024) /* ~8 seconds of 16 kHz 16-bit mono PCM in PSRAM */
-#define STREAM_PREBUFFER_BYTES 3200    /* 100 ms pre-buffer before DAC open */
+#define STREAM_PREBUFFER_BYTES 11200   /* 350 ms jitter cushion before DAC open */
 #define TAIL_SILENCE_CHUNKS 3          /* 60 ms silence tail so DMA never clips last syllable */
 
 static const char tag[] = "nearic_audio";
@@ -215,10 +215,12 @@ static void play_stream(esp_codec_dev_handle_t speaker, uint32_t token)
             break;
         }
         if (got_bytes == 0) {
-            if (eof || ++stall_count > 120) {
+            if (eof || ++stall_count > 100) {
                 break;
             }
-            vTaskDelay(pdMS_TO_TICKS(15));
+            // Feed clean silence instead of stalling I2S DMA so transient Wi-Fi jitter never buzzes.
+            memset(stereo, 0, sizeof(stereo));
+            esp_codec_dev_write(speaker, stereo, (int)sizeof(stereo));
             continue;
         }
         stall_count = 0;

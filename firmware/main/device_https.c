@@ -217,7 +217,7 @@ static esp_err_t acquire_keepalive(const nearic_update_endpoint_t *endpoint, con
         .disable_auto_redirect = true,
         .timeout_ms = timeout_ms,
         .keep_alive_enable = true,
-        .buffer_size = 4096,
+        .buffer_size = 8192,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL) {
@@ -333,7 +333,7 @@ esp_err_t nearic_https_stream_binary(const nearic_update_endpoint_t *endpoint, c
     }
     *http_status = 0;
     const int timeout_ms = (endpoint != NULL && endpoint->timeout_ms > 5000) ? endpoint->timeout_ms : 5000;
-    static uint8_t stream_buf[2048];
+    static uint8_t stream_buf[4096];
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         *http_status = 0;
