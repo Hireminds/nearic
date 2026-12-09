@@ -54,6 +54,7 @@ typedef struct {
     char speak_text[257];
     char audio_path[97];
     uint32_t audio_revision;
+    bool has_audio;
     bool has_question;
     nearic_demo_question_t question;
     uint8_t chat_count;

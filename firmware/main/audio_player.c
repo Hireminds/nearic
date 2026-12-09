@@ -22,6 +22,7 @@ static SemaphoreHandle_t queue_lock;
 static TaskHandle_t audio_task;
 static uint8_t *pending_pcm;
 static size_t pending_bytes;
+static bool pending_is_speech;
 static atomic_bool stop_requested;
 static atomic_bool playing_now;
 static portMUX_TYPE level_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -68,7 +69,22 @@ static void update_levels_from_chunk(const int16_t *samples, size_t count)
     set_levels(next);
 }
 
-static void play_buffer(esp_codec_dev_handle_t speaker, const int16_t *samples, size_t sample_count)
+static size_t find_speech_start(const int16_t *samples, size_t sample_count)
+{
+    // Trim leading encoder silence (up to 350 ms), keeping 10 ms lead-in so speech onset stays crisp.
+    const size_t max_trim = SAMPLE_RATE_HZ * 350 / 1000;
+    const size_t lead_in = SAMPLE_RATE_HZ * 10 / 1000;
+    const size_t limit = sample_count < max_trim ? sample_count : max_trim;
+    for (size_t i = 0; i < limit; ++i) {
+        int32_t v = samples[i];
+        if (v < -300 || v > 300) {
+            return i > lead_in ? (i - lead_in) : 0;
+        }
+    }
+    return 0;
+}
+
+static void play_buffer(esp_codec_dev_handle_t speaker, const int16_t *samples, size_t sample_count, bool is_speech)
 {
     esp_codec_dev_sample_info_t fs = {
         .bits_per_sample = 16,
@@ -82,7 +98,8 @@ static void play_buffer(esp_codec_dev_handle_t speaker, const int16_t *samples, 
     esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
 
     static int16_t stereo[CHUNK_SAMPLES * 2];
-    size_t offset = 0;
+    size_t offset = is_speech ? find_speech_start(samples, sample_count) : 0;
+    bool visual_started = false;
     while (offset < sample_count && !atomic_load(&stop_requested)) {
         size_t chunk = sample_count - offset;
         if (chunk > CHUNK_SAMPLES) {
@@ -93,19 +110,29 @@ static void play_buffer(esp_codec_dev_handle_t speaker, const int16_t *samples, 
             stereo[i * 2] = s;
             stereo[i * 2 + 1] = s;
         }
-        update_levels_from_chunk(samples + offset, chunk);
+        if (is_speech && visual_started && !atomic_load(&stop_requested)) {
+            update_levels_from_chunk(samples + offset, chunk);
+        }
         if (esp_codec_dev_write(speaker, stereo, (int)(chunk * 2 * sizeof(int16_t))) != ESP_CODEC_DEV_OK) {
             ESP_LOGW(tag, "Speaker write interrupted");
             break;
         }
+        if (is_speech && !visual_started && !atomic_load(&stop_requested)) {
+            update_levels_from_chunk(samples + offset, chunk);
+            atomic_store(&playing_now, true);
+            visual_started = true;
+        }
         offset += chunk;
     }
 
+    if (is_speech) {
+        atomic_store(&playing_now, false);
+        clear_levels();
+    }
     // Flush a brief silence tail to prevent speaker click on close.
     memset(stereo, 0, sizeof(stereo));
     esp_codec_dev_write(speaker, stereo, (int)sizeof(stereo));
     esp_codec_dev_close(speaker);
-    clear_levels();
 }
 
 static void audio_worker(void *arg)
@@ -116,11 +143,14 @@ static void audio_worker(void *arg)
         while (true) {
             uint8_t *buf = NULL;
             size_t len = 0;
+            bool is_speech = false;
             xSemaphoreTake(queue_lock, portMAX_DELAY);
             buf = pending_pcm;
             len = pending_bytes;
+            is_speech = pending_is_speech;
             pending_pcm = NULL;
             pending_bytes = 0;
+            pending_is_speech = false;
             xSemaphoreGive(queue_lock);
 
             if (buf == NULL || len < 2) {
@@ -133,8 +163,7 @@ static void audio_worker(void *arg)
                 break;
             }
             atomic_store(&stop_requested, false);
-            atomic_store(&playing_now, true);
-            play_buffer(speaker, (const int16_t *)buf, len / 2);
+            play_buffer(speaker, (const int16_t *)buf, len / 2, is_speech);
             atomic_store(&playing_now, false);
             free(buf);
         }
@@ -159,7 +188,7 @@ esp_err_t nearic_audio_player_init(void)
     return ESP_OK;
 }
 
-void nearic_audio_player_play_pcm(uint8_t *pcm_bytes, size_t byte_len)
+static void enqueue_pcm(uint8_t *pcm_bytes, size_t byte_len, bool is_speech)
 {
     if (pcm_bytes == NULL || byte_len < 2 || queue_lock == NULL || audio_task == NULL) {
         free(pcm_bytes);
@@ -169,9 +198,19 @@ void nearic_audio_player_play_pcm(uint8_t *pcm_bytes, size_t byte_len)
     free(pending_pcm);
     pending_pcm = pcm_bytes;
     pending_bytes = byte_len & ~(size_t)1;
+    pending_is_speech = is_speech;
     atomic_store(&stop_requested, true);
+    if (!is_speech) {
+        atomic_store(&playing_now, false);
+        clear_levels();
+    }
     xSemaphoreGive(queue_lock);
     xTaskNotifyGive(audio_task);
+}
+
+void nearic_audio_player_play_pcm(uint8_t *pcm_bytes, size_t byte_len)
+{
+    enqueue_pcm(pcm_bytes, byte_len, true);
 }
 
 static void add_tone(int16_t *pcm, size_t total, size_t start, size_t dur, float freq_hz, float gain)
@@ -220,7 +259,7 @@ void nearic_audio_player_play_chime(nearic_chime_t chime)
         add_tone(pcm, samples, samples / 2, samples / 2, 587.33f, 0.55f);
         break;
     }
-    nearic_audio_player_play_pcm((uint8_t *)pcm, bytes);
+    enqueue_pcm((uint8_t *)pcm, bytes, false);
 }
 
 void nearic_audio_player_stop(void)
@@ -232,7 +271,10 @@ void nearic_audio_player_stop(void)
     free(pending_pcm);
     pending_pcm = NULL;
     pending_bytes = 0;
+    pending_is_speech = false;
     atomic_store(&stop_requested, true);
+    atomic_store(&playing_now, false);
+    clear_levels();
     xSemaphoreGive(queue_lock);
 }
 

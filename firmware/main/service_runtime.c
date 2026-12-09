@@ -21,7 +21,7 @@
 
 enum {
     SERVICE_POLL_MS = 2000,
-    SERVICE_DEMO_POLL_MS = 500,
+    SERVICE_DEMO_POLL_MS = 350,
     SERVICE_RETRY_LIMIT_MS = 30000,
     SERVICE_STACK_BYTES = 16384,
 };
@@ -273,11 +273,11 @@ static void poll_service(void *context)
             publish_step(&attempt, grant_rejected ? NEARIC_JOIN_DENIED : attempt.step, error, http_status);
         }
         publish_registration(current.generation, &registration, started, error == ESP_OK, grant_rejected);
+        const bool is_registered = registration.phase >= NEARIC_REGISTRATION_REGISTERED;
         explicit_bzero(&registration, sizeof(registration));
 
         if (error == ESP_OK) {
-            delay_ms = registration.phase >= NEARIC_REGISTRATION_REGISTERED
-                ? SERVICE_DEMO_POLL_MS : SERVICE_POLL_MS;
+            delay_ms = is_registered ? SERVICE_DEMO_POLL_MS : SERVICE_POLL_MS;
         } else if (delay_ms < SERVICE_RETRY_LIMIT_MS) {
             delay_ms *= 2;
             if (delay_ms > SERVICE_RETRY_LIMIT_MS) {

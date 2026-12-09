@@ -253,7 +253,7 @@ esp_err_t nearic_https_get_binary(const nearic_update_endpoint_t *endpoint, cons
         return ESP_ERR_INVALID_SIZE;
     }
 
-    size_t capacity = declared > 0 ? (size_t)declared : 32768;
+    size_t capacity = declared > 0 ? (size_t)declared + 1 : 32768;
     if (capacity > max_bytes) {
         capacity = max_bytes;
     }
