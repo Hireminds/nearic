@@ -145,20 +145,24 @@ static lv_obj_t *make_overlay_shell(lv_obj_t *parent, const char *title, lv_even
     return panel;
 }
 
-static const nearic_demo_question_t *active_question(nearic_demo_question_t *fallback)
+static const nearic_demo_question_t default_question = {
+    .id = "q-local",
+    .title = "Перенести созвон на пятницу 15:00?",
+    .detail = "В четверг слот занят съёмкой ролика",
+    .yes = "Перенести",
+    .no = "Оставить",
+    .positive = "Встреча перенесена на пятницу",
+    .negative = "Оставили встречу в четверг",
+};
+
+static nearic_demo_state_t scratch_state;
+
+static const nearic_demo_question_t *active_question(void)
 {
     if (ui.state.active && ui.state.has_question) {
         return &ui.state.question;
     }
-    memset(fallback, 0, sizeof(*fallback));
-    strcpy(fallback->id, "q-local");
-    strcpy(fallback->title, "Перенести созвон на пятницу 15:00?");
-    strcpy(fallback->detail, "В четверг слот занят съёмкой ролика");
-    strcpy(fallback->yes, "Перенести");
-    strcpy(fallback->no, "Оставить");
-    strcpy(fallback->positive, "Встреча перенесена на пятницу");
-    strcpy(fallback->negative, "Оставили встречу в четверг");
-    return fallback;
+    return &default_question;
 }
 
 static nearic_demo_mode_t compute_effective_mode(void)
@@ -299,8 +303,7 @@ static void on_wifi_clicked(lv_event_t *event)
 static void on_decision_clicked(lv_event_t *event)
 {
     const bool is_yes = lv_event_get_user_data(event) != NULL;
-    nearic_demo_question_t fallback;
-    const nearic_demo_question_t *q = active_question(&fallback);
+    const nearic_demo_question_t *q = active_question();
     const char *label = is_yes ? q->yes : q->no;
     const char *receipt = is_yes ? q->positive : q->negative;
 
@@ -501,8 +504,7 @@ static void rebuild_questions(void)
         lv_obj_center(b);
     }
 
-    nearic_demo_question_t fallback;
-    const nearic_demo_question_t *q = active_question(&fallback);
+    const nearic_demo_question_t *q = active_question();
 
     lv_obj_t *card = box_card(ui.questions_list);
     lv_obj_set_width(card, 296);
@@ -601,8 +603,7 @@ static void rebuild_chat(void)
 
 static void rebuild_request(bool show_receipt, const char *receipt_text)
 {
-    nearic_demo_question_t fallback;
-    const nearic_demo_question_t *q = active_question(&fallback);
+    const nearic_demo_question_t *q = active_question();
 
     set_visible(ui.request_body, !show_receipt);
     set_visible(ui.request_receipt, show_receipt);
@@ -683,17 +684,16 @@ static void ui_tick(lv_timer_t *timer)
     }
     update_clock();
 
-    // Sync demo state from network runtime
-    nearic_demo_state_t latest;
-    nearic_demo_runtime_get_state(&latest);
-    const bool active_changed = latest.active != ui.state.active;
-    const bool rev_changed = latest.active && latest.revision != ui.rendered_revision;
+    // Sync demo state from network runtime (static scratch avoids 2 KB LVGL stack usage)
+    nearic_demo_runtime_get_state(&scratch_state);
+    const bool active_changed = scratch_state.active != ui.state.active;
+    const bool rev_changed = scratch_state.active && scratch_state.revision != ui.rendered_revision;
     if (active_changed || rev_changed) {
-        ui.state = latest;
-        ui.rendered_revision = latest.active ? latest.revision : 0;
-        if (latest.active) {
+        ui.state = scratch_state;
+        ui.rendered_revision = scratch_state.active ? scratch_state.revision : 0;
+        if (scratch_state.active) {
             ui.local_cycle_active = false;
-            if (latest.has_question && strcmp(ui.answered_question_id, latest.question.id) != 0) {
+            if (scratch_state.has_question && strcmp(ui.answered_question_id, scratch_state.question.id) != 0) {
                 ui.answered_question_id[0] = '\0';
             }
         }
@@ -709,8 +709,8 @@ static void ui_tick(lv_timer_t *timer)
         } else if (ui.overlay == OVERLAY_REQUEST) {
             rebuild_request(false, NULL);
         }
-        if (latest.active && latest.screen != NEARIC_DEMO_SCREEN_UNCHANGED) {
-            apply_screen_command(latest.screen);
+        if (scratch_state.active && scratch_state.screen != NEARIC_DEMO_SCREEN_UNCHANGED) {
+            apply_screen_command(scratch_state.screen);
         }
     }
 
