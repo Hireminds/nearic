@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "sdkconfig.h"
 
 #if !CONFIG_MBEDTLS_HAVE_TIME_DATE || !CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS
@@ -103,7 +104,7 @@ esp_err_t nearic_https_request(const nearic_update_endpoint_t *endpoint, const c
     return error;
 }
 
-enum { RESPONSE_LIMIT = 4096 };
+enum { RESPONSE_LIMIT = 8192 };
 
 static bool has_null_escape(const char *body)
 {
@@ -206,4 +207,109 @@ esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const
                                 const char *body, int *http_status, cJSON **reply)
 {
     return nearic_https_post_json_with_rollback_reason(endpoint, path, body, NULL, http_status, reply);
+}
+
+static uint8_t *alloc_binary_buffer(size_t size)
+{
+    uint8_t *buf = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = malloc(size);
+    }
+    return buf;
+}
+
+esp_err_t nearic_https_get_binary(const nearic_update_endpoint_t *endpoint, const char *path,
+                                  size_t max_bytes, uint8_t **out_data, size_t *out_len, int *http_status)
+{
+    if (out_data == NULL || out_len == NULL || http_status == NULL || max_bytes == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_data = NULL;
+    *out_len = 0;
+    *http_status = 0;
+
+    esp_http_client_handle_t http = NULL;
+    esp_err_t error = nearic_https_request(endpoint, path, HTTP_METHOD_GET, &http);
+    if (error != ESP_OK) {
+        return error;
+    }
+    error = esp_http_client_open(http, 0);
+    if (error != ESP_OK) {
+        esp_http_client_cleanup(http);
+        return error;
+    }
+    const int64_t declared = esp_http_client_fetch_headers(http);
+    if (declared < 0) {
+        esp_http_client_cleanup(http);
+        return declared == -ESP_ERR_HTTP_EAGAIN ? ESP_ERR_TIMEOUT : ESP_ERR_HTTP_FETCH_HEADER;
+    }
+    *http_status = esp_http_client_get_status_code(http);
+    if (*http_status != 200) {
+        esp_http_client_cleanup(http);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    if ((uint64_t)declared > max_bytes) {
+        esp_http_client_cleanup(http);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    size_t capacity = declared > 0 ? (size_t)declared : 32768;
+    if (capacity > max_bytes) {
+        capacity = max_bytes;
+    }
+    uint8_t *buffer = alloc_binary_buffer(capacity);
+    if (buffer == NULL) {
+        esp_http_client_cleanup(http);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t total = 0;
+    while (true) {
+        if (total == capacity) {
+            if (capacity >= max_bytes) {
+                char extra;
+                int probe = esp_http_client_read(http, &extra, 1);
+                if (probe > 0) {
+                    error = ESP_ERR_INVALID_SIZE;
+                } else if (probe == -ESP_ERR_HTTP_EAGAIN) {
+                    error = ESP_ERR_TIMEOUT;
+                }
+                break;
+            }
+            size_t next_cap = capacity * 2;
+            if (next_cap > max_bytes) {
+                next_cap = max_bytes;
+            }
+            uint8_t *grown = alloc_binary_buffer(next_cap);
+            if (grown == NULL) {
+                error = ESP_ERR_NO_MEM;
+                break;
+            }
+            memcpy(grown, buffer, total);
+            free(buffer);
+            buffer = grown;
+            capacity = next_cap;
+        }
+        int count = esp_http_client_read(http, (char *)buffer + total, capacity - total);
+        if (count > 0) {
+            total += (size_t)count;
+        } else if (count == 0) {
+            if (!esp_http_client_is_complete_data_received(http)) {
+                error = ESP_ERR_INVALID_RESPONSE;
+            }
+            break;
+        } else {
+            error = count == -ESP_ERR_HTTP_EAGAIN ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_RESPONSE;
+            break;
+        }
+    }
+
+    esp_http_client_cleanup(http);
+    if (error != ESP_OK || total == 0) {
+        free(buffer);
+        return error != ESP_OK ? error : ESP_ERR_INVALID_RESPONSE;
+    }
+    *out_data = buffer;
+    *out_len = total;
+    return ESP_OK;
 }

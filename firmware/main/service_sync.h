@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cJSON.h"
+#include "demo_wire.h"
 #include "registration.h"
 #include "update_download.h"
 #include "volume_state.h"
@@ -18,6 +19,7 @@ typedef struct {
     const cJSON *operation_result;
     const char *renew_registration_code;
     const nearic_volume_change_t *volume_change;
+    const nearic_demo_answer_t *demo_answer;
     bool (*can_update)(void *context);
     void *context;
 } nearic_service_sync_input_t;
@@ -27,6 +29,7 @@ typedef struct {
     nearic_registration_t registration;
     nearic_volume_snapshot_t volume;
     bool volume_available;
+    nearic_demo_state_t demo_state;
     int http_status;
     int file_status;
     esp_err_t ota_error;

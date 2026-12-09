@@ -58,7 +58,9 @@ static char *make_request(const nearic_service_sync_input_t *input, const rollba
         (input->renew_registration_code == NULL ||
          cJSON_AddStringToObject(json, "renewRegistrationCode", input->renew_registration_code)) &&
         (input->volume_change == NULL ||
-         add_json(json, "volumeChange", nearic_volume_encode_change(input->volume_change)))) {
+         add_json(json, "volumeChange", nearic_volume_encode_change(input->volume_change))) &&
+        (input->demo_answer == NULL || !input->demo_answer->pending ||
+         add_json(json, "demoAnswer", nearic_demo_encode_answer(input->demo_answer)))) {
         body = cJSON_PrintUnformatted(json);
     }
     cJSON_Delete(json);
@@ -84,6 +86,7 @@ static esp_err_t post_sync(const nearic_update_endpoint_t *endpoint, const char 
     }
     if (output->registration.phase >= NEARIC_REGISTRATION_REGISTERED) {
         output->volume_available = nearic_volume_parse_snapshot(json, &output->volume);
+        nearic_demo_parse_snapshot(json, &output->demo_state);
     }
     return ESP_OK;
 }

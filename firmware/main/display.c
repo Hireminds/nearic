@@ -7,6 +7,7 @@
 
 #include "audio_volume.h"
 #include "bsp/esp-bsp.h"
+#include "demo_ui.h"
 #include "lvgl.h"
 
 LV_FONT_DECLARE(nearic_wifi_action)
@@ -48,8 +49,6 @@ static lv_obj_t *renew_button;
 static lv_obj_t *settings_button;
 static lv_obj_t *settings_panel;
 static lv_obj_t *home_panel;
-static lv_obj_t *home_connection;
-static lv_obj_t *home_dot;
 static lv_obj_t *binding_label;
 static lv_obj_t *volume_card;
 static lv_obj_t *volume_value;
@@ -494,7 +493,14 @@ static void create_settings(lv_obj_t *screen)
     lv_timer_create(refresh_volume, 200, NULL);
 }
 
-static void create_home(lv_obj_t *screen)
+static void demo_wifi_action(void)
+{
+    if (request_action != NULL) {
+        request_action(false);
+    }
+}
+
+static void create_home(lv_obj_t *screen, const char *version)
 {
     home_panel = lv_obj_create(screen);
     lv_obj_remove_style_all(home_panel);
@@ -503,44 +509,13 @@ static void create_home(lv_obj_t *screen)
     lv_obj_set_style_bg_opa(home_panel, LV_OPA_COVER, 0);
     lv_obj_remove_flag(home_panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = create_label(home_panel, &nearic_setup_bold, COLOR_TEXT);
-    lv_label_set_text(title, "Мой Nearic");
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 12, 6);
-    home_connection = create_label(home_panel, &nearic_setup_regular, COLOR_SUCCESS);
-    lv_obj_align(home_connection, LV_ALIGN_TOP_RIGHT, -12, 6);
-    home_dot = lv_obj_create(home_panel);
-    lv_obj_remove_style_all(home_dot);
-    lv_obj_set_size(home_dot, 7, 7);
-    lv_obj_set_style_radius(home_dot, LV_RADIUS_CIRCLE, 0);
-
-#ifdef NEARIC_HAS_HOME_CHARACTER
-    lv_obj_t *character = lv_image_create(home_panel);
-    lv_image_set_src(character, &nearic_home_character);
-    lv_obj_align(character, LV_ALIGN_TOP_MID, 0, 32);
-#endif
-
-    lv_obj_t *settings = settings_action(home_panel, "Настройки", &nearic_setup_bold, 292, 46, open_settings);
-    lv_obj_set_style_bg_color(settings, lv_color_hex(COLOR_ACCENT_SURFACE), 0);
-    lv_obj_t *label = lv_obj_get_child(settings, 0);
-    lv_obj_set_style_text_color(label, lv_color_hex(COLOR_ACCENT), 0);
-    lv_obj_align(label, LV_ALIGN_CENTER, 12, 0);
-    lv_obj_t *symbol = create_label(settings, LV_FONT_DEFAULT, COLOR_ACCENT);
-    lv_label_set_text(symbol, LV_SYMBOL_SETTINGS);
-    lv_obj_align_to(symbol, label, LV_ALIGN_OUT_LEFT_MID, -7, 0);
-    lv_obj_align(settings, LV_ALIGN_BOTTOM_MID, 0, -5);
+    nearic_demo_ui_create(home_panel, version, request_action != NULL ? demo_wifi_action : NULL);
     indicate(home_panel, false);
 }
 
 static void render_home(nearic_registration_phase_t phase, bool service_reachable)
 {
-    const lv_color_t color = lv_color_hex(service_reachable ? COLOR_SUCCESS : COLOR_MUTED);
-    lv_label_set_text(home_connection, service_reachable ? "В сети" : "Вне сети");
-    lv_obj_set_style_text_color(home_connection, color, 0);
-    lv_obj_set_style_bg_color(home_dot, color, 0);
-    lv_obj_set_style_bg_opa(home_dot, service_reachable ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_color(home_dot, color, 0);
-    lv_obj_set_style_border_width(home_dot, service_reachable ? 0 : 1, 0);
-    lv_obj_align_to(home_dot, home_connection, LV_ALIGN_OUT_LEFT_MID, -7, 0);
+    nearic_demo_ui_set_connection(phase, service_reachable);
     lv_label_set_text(binding_label, phase == NEARIC_REGISTRATION_BOUND ? "Привязан к разговору" : "Готов к привязке");
     indicate(binding_label, service_reachable);
     indicate(home_panel, true);
@@ -658,7 +633,7 @@ esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t ac
         lv_obj_add_event_cb(renew_button, renew_button_clicked, LV_EVENT_CLICKED, NULL);
     }
     hide_registration();
-    create_home(screen);
+    create_home(screen, version);
     create_settings(screen);
 
     bsp_display_unlock();
@@ -677,6 +652,7 @@ esp_err_t nearic_display_status(const char *status)
     close_wifi_view();
     hide_registration();
     lv_label_set_text(status_label, status);
+    nearic_demo_ui_hide_overlays();
     indicate(home_panel, false);
     indicate(binding_label, false);
     lv_obj_add_flag(setup_button, LV_OBJ_FLAG_HIDDEN);
@@ -701,6 +677,7 @@ esp_err_t nearic_display_wifi(const nearic_setup_status_t *setup, bool online, b
     bool warning = false;
     bool cancel = false;
     hide_registration();
+    nearic_demo_ui_hide_overlays();
     indicate(home_panel, false);
     indicate(binding_label, false);
     const bool accepts_phone = setup->phase == NEARIC_SETUP_READY || setup->phase == NEARIC_SETUP_SCANNING ||
@@ -819,6 +796,7 @@ esp_err_t nearic_display_registration(const nearic_registration_t *registration,
         return ESP_OK;
     }
     if (!lv_obj_has_flag(home_panel, LV_OBJ_FLAG_HIDDEN)) {
+        nearic_demo_ui_hide_overlays();
         indicate(settings_panel, false);
     }
     indicate(home_panel, false);

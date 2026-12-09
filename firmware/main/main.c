@@ -1,8 +1,12 @@
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include "audio_player.h"
 #include "audio_volume.h"
+#include "demo_runtime.h"
 #include "display.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -128,6 +132,13 @@ void app_main(void)
     error = nearic_audio_volume_init();
     if (error != ESP_OK) {
         ESP_LOGW(TAG, "Speaker volume unavailable: %s", esp_err_to_name(error));
+    }
+    setenv("TZ", "MSK-3", 1);
+    tzset();
+    nearic_demo_runtime_init();
+    error = nearic_audio_player_init();
+    if (error != ESP_OK) {
+        ESP_LOGW(TAG, "Audio player unavailable: %s", esp_err_to_name(error));
     }
 
     error = nearic_update_read_rollback(NULL, NULL);
