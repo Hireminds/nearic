@@ -14,6 +14,7 @@ bool nearic_network_radio_running(void);
 // block the screen from opening local Wi-Fi setup.
 bool nearic_network_poll_address(void);
 bool nearic_network_associated(void);
+bool nearic_network_current_ssid(char *ssid, size_t capacity);
 
 typedef struct {
     char ssid[sizeof("Nearic-000000")];

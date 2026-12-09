@@ -8,10 +8,10 @@
 #include "audio_volume.h"
 #include "box_ui/box_tokens.h"
 #include "box_ui/box_ui.h"
-#include "box_ui/volume.h"
 #include "demo_runtime.h"
 #include "esp_timer.h"
 #include "hero_player.h"
+#include "network.h"
 
 LV_FONT_DECLARE(box_font_badge)
 LV_FONT_DECLARE(box_font_body)
@@ -23,28 +23,87 @@ LV_FONT_DECLARE(box_font_title)
 enum {
     SCREEN_W = 320,
     SCREEN_H = 240,
-    HERO_BASE_Y = 26,
+    WATCH_ORANGE = 0xff9230,
+    WATCH_CYAN = 0x3cd3fe,
+    SESSION_COUNT = 3,
 };
 
 typedef enum {
     OVERLAY_NONE = 0,
     OVERLAY_CHAT,
+    OVERLAY_AUDIO,
+    OVERLAY_INBOX,
     OVERLAY_REQUEST,
-    OVERLAY_SETTINGS,
+    OVERLAY_RECEIPT,
 } active_overlay_t;
+
+typedef enum {
+    SETTINGS_TILE_NONE = 0,
+    SETTINGS_TILE_VOLUME,
+    SETTINGS_TILE_WIFI,
+} settings_tile_t;
+
+typedef struct {
+    const char *agent;
+    const char *name;
+    const char *title;
+} demo_session_meta_t;
+
+static const demo_session_meta_t SESSION_META[SESSION_COUNT] = {
+    { "Codex", "Прошивка", "Codex · Прошивка" },
+    { "Claude", "Кабинет", "Claude · Кабинет" },
+    { "Codex", "Документы", "Codex · Документы" },
+};
+
+static const nearic_demo_question_t default_q_fw = {
+    .id = "q-fw",
+    .title = "Запустить тесты?",
+    .detail = "Проверю последние изменения. Разрешение действует только на этот запуск.",
+    .yes = "Запустить",
+    .no = "Отказать",
+    .positive = "Тесты запущены",
+    .negative = "Запуск отменён",
+};
+
+static const nearic_demo_question_t default_q_web = {
+    .id = "q-web",
+    .title = "Какой отчёт подготовить?",
+    .detail = "Есть результаты проверки кабинета. Можно собрать краткую сводку или полный отчёт с журналом ошибок.",
+    .yes = "Краткий",
+    .no = "Полный",
+    .positive = "Готовлю сводку",
+    .negative = "Готовлю отчёт",
+};
+
+static const nearic_demo_question_t default_q_docs = {
+    .id = "q-docs",
+    .title = "Обновить инструкцию?",
+    .detail = "Добавлю в инструкцию новый способ входа в кабинет.",
+    .yes = "Обновить",
+    .no = "Пропустить",
+    .positive = "Инструкция обновлена",
+    .negative = "Инструкция без изменений",
+};
+
+static nearic_demo_state_t scratch_state;
 
 static struct {
     lv_obj_t *root;
+
+    // 2-level tileview: vertical (Settings <-> Main), horizontal inside Main (Home <-> Sessions <-> Questions)
+    lv_obj_t *vert_tv;
+    lv_obj_t *tile_settings;
+    lv_obj_t *tile_main;
     lv_obj_t *pager;
     lv_obj_t *tile_home;
     lv_obj_t *tile_sessions;
     lv_obj_t *tile_questions;
     lv_obj_t *page_dots_wrap;
-    lv_obj_t *page_dots;
 
     // Home page
-    lv_obj_t *clock_label;
-    lv_obj_t *status_wrap;
+    lv_obj_t *home_session_label;
+    lv_obj_t *home_clock_label;
+    lv_obj_t *home_status_wrap;
     lv_obj_t *hero_img;
     lv_obj_t *orb_wrap;
     lv_obj_t *slot_wrap;
@@ -52,31 +111,56 @@ static struct {
     bool home_voice_created;
 
     // Sessions & Questions pages
+    lv_obj_t *sessions_clock_label;
+    lv_obj_t *sessions_status_wrap;
     lv_obj_t *sessions_list;
+    lv_obj_t *questions_clock_label;
+    lv_obj_t *questions_status_wrap;
     lv_obj_t *questions_list;
-    lv_obj_t *questions_badge_wrap;
+
+    // Settings sheet (top tile 0,0)
+    settings_tile_t expanded_tile;
+    lv_obj_t *vol_tile;
+    lv_obj_t *vol_val_label;
+    lv_obj_t *vol_controls;
+    lv_obj_t *vol_down;
+    lv_obj_t *vol_bar;
+    lv_obj_t *vol_up;
+    lv_obj_t *wifi_tile;
+    lv_obj_t *wifi_val_label;
+    lv_obj_t *wifi_actions;
 
     // Chat overlay
     lv_obj_t *chat_overlay;
-    lv_obj_t *chat_corner_wrap;
+    lv_obj_t *chat_title_label;
+    lv_obj_t *chat_wave_btn;
     lv_obj_t *chat_list;
+    lv_obj_t *chat_corner_wrap;
     lv_obj_t *chat_footer;
     box_voice_bar_t chat_voice_bar;
     bool chat_voice_created;
 
+    // Audio info overlay
+    lv_obj_t *audio_overlay;
+    lv_obj_t *audio_title_label;
+    lv_obj_t *audio_body;
+    lv_obj_t *audio_activate_btn;
+
+    // Session inbox overlay (multiple questions in one session)
+    lv_obj_t *inbox_overlay;
+    lv_obj_t *inbox_title_label;
+    lv_obj_t *inbox_list;
+
     // Request / Receipt overlay
     lv_obj_t *request_overlay;
+    lv_obj_t *request_title_bar_label;
+    lv_obj_t *request_later_btn;
     lv_obj_t *request_body;
-    lv_obj_t *request_receipt;
-    lv_obj_t *request_title;
-    lv_obj_t *request_detail;
+    lv_obj_t *request_prompt_title;
+    lv_obj_t *request_prompt_detail;
     lv_obj_t *request_actions_wrap;
-    lv_obj_t *receipt_label;
-
-    // Settings overlay
-    lv_obj_t *settings_overlay;
-    box_volume_t settings_volume;
-    lv_obj_t *settings_meta;
+    lv_obj_t *request_receipt;
+    lv_obj_t *receipt_heading;
 
     // Runtime state
     nearic_demo_wifi_cb_t on_wifi_change;
@@ -84,8 +168,13 @@ static struct {
     nearic_registration_phase_t reg_phase;
     bool service_reachable;
     bool last_rendered_online;
+    bool settings_open;
     int active_page;
+    int active_session_idx;
+    int current_session_idx;
+    int current_question_slot; // 0 = active/fw question, 1 = web question, 2 = docs question
     active_overlay_t overlay;
+    active_overlay_t overlay_return;
 
     // Demo state tracking
     nearic_demo_state_t state;
@@ -96,8 +185,10 @@ static struct {
     uint8_t clock_tap_count;
     int64_t clock_tap_window_us;
     char answered_question_id[65];
+    char answered_choice_label[65];
     bool last_audio_playing;
     int last_minute;
+    int last_volume_shown;
 } ui;
 
 static void rebuild_home_dynamic(void);
@@ -105,9 +196,15 @@ static void rebuild_page_dots(void);
 static void rebuild_sessions(void);
 static void rebuild_questions(void);
 static void rebuild_chat(void);
+static void rebuild_audio(void);
+static void rebuild_inbox(void);
 static void rebuild_request(bool show_receipt, const char *receipt_text);
+static void refresh_settings_values(void);
+static void set_settings_expanded(settings_tile_t next);
 static void show_overlay(active_overlay_t next);
 static void go_to_tile(int col, bool animate);
+static void open_settings_sheet(bool animate);
+static void close_settings_sheet(bool animate);
 
 static void set_visible(lv_obj_t *obj, bool visible)
 {
@@ -119,7 +216,7 @@ static void set_visible(lv_obj_t *obj, bool visible)
     }
 }
 
-static lv_obj_t *plain_box(lv_obj_t *parent, int w, int h)
+static lv_obj_t *plain_box(lv_obj_t *parent, int32_t w, int32_t h)
 {
     lv_obj_t *obj = lv_obj_create(parent);
     lv_obj_remove_style_all(obj);
@@ -128,41 +225,59 @@ static lv_obj_t *plain_box(lv_obj_t *parent, int w, int h)
     return obj;
 }
 
-static lv_obj_t *make_overlay_shell(lv_obj_t *parent, const char *title, lv_event_cb_t on_back)
+static lv_obj_t *make_icon_hit(lv_obj_t *parent, const char *icon_name, box_icon_size_t size,
+                               uint32_t color, lv_event_cb_t on_click)
 {
-    lv_obj_t *panel = plain_box(parent, SCREEN_W, SCREEN_H);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(BOX_COLORS_CANVAS), 0);
-    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
-
-    lv_obj_t *back = box_icon_button(panel, "back", BOX_QUIET);
-    lv_obj_set_pos(back, 6, 4);
-    lv_obj_add_event_cb(back, on_back, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *heading = box_text(panel, title, &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_pos(heading, 54, 15);
-
-    set_visible(panel, false);
-    return panel;
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_size(btn, BOX_SIZE_TOUCH, BOX_SIZE_TOUCH);
+    lv_obj_set_style_opa(btn, LV_OPA_70, LV_STATE_PRESSED);
+    lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *ic = box_icon(btn, icon_name, size, color);
+    if (ic != NULL) {
+        lv_obj_center(ic);
+    }
+    if (on_click != NULL) {
+        lv_obj_add_event_cb(btn, on_click, LV_EVENT_CLICKED, NULL);
+    }
+    return btn;
 }
 
-static const nearic_demo_question_t default_question = {
-    .id = "q-local",
-    .title = "Перенести созвон на пятницу 15:00?",
-    .detail = "В четверг слот занят съёмкой ролика",
-    .yes = "Перенести",
-    .no = "Оставить",
-    .positive = "Встреча перенесена на пятницу",
-    .negative = "Оставили встречу в четверг",
-};
-
-static nearic_demo_state_t scratch_state;
-
-static const nearic_demo_question_t *active_question(void)
+static lv_obj_t *make_hairline(lv_obj_t *parent, int32_t w)
 {
-    if (ui.state.active && ui.state.has_question) {
-        return &ui.state.question;
+    lv_obj_t *line = plain_box(parent, w, 1);
+    lv_obj_set_style_bg_color(line, lv_color_hex(BOX_COLORS_LINE), 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(line, LV_OBJ_FLAG_CLICKABLE);
+    return line;
+}
+
+static lv_obj_t *make_row_divider(lv_obj_t *parent)
+{
+    lv_obj_t *wrap = plain_box(parent, SCREEN_W, 1);
+    lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *line = make_hairline(wrap, SCREEN_W - 24);
+    lv_obj_set_pos(line, 12, 0);
+    return wrap;
+}
+
+static const nearic_demo_question_t *question_for_slot(int slot)
+{
+    if (slot == 0) {
+        if (ui.state.active && ui.state.has_question) {
+            return &ui.state.question;
+        }
+        return &default_q_fw;
     }
-    return &default_question;
+    if (slot == 1) {
+        return &default_q_web;
+    }
+    return &default_q_docs;
+}
+
+static const nearic_demo_question_t *current_question(void)
+{
+    return question_for_slot(ui.current_question_slot);
 }
 
 static nearic_demo_mode_t compute_effective_mode(void)
@@ -179,29 +294,53 @@ static nearic_demo_mode_t compute_effective_mode(void)
     return NEARIC_DEMO_MODE_IDLE;
 }
 
+static bool is_online_display(void)
+{
+    return ui.service_reachable && ui.effective_mode != NEARIC_DEMO_MODE_OFFLINE;
+}
+
+static bool is_primary_question_answered(void)
+{
+    const nearic_demo_question_t *q = question_for_slot(0);
+    return ui.answered_question_id[0] != '\0' && strcmp(ui.answered_question_id, q->id) == 0;
+}
+
 static uint8_t compute_unread_count(nearic_demo_mode_t mode)
 {
     if (ui.state.active) {
         return ui.state.unread_count;
     }
-    if (mode == NEARIC_DEMO_MODE_BUSY) {
-        return 3;
-    }
+    if (mode == NEARIC_DEMO_MODE_BUSY) return 3;
+    if (mode == NEARIC_DEMO_MODE_SPEAK) return 1;
+    if (mode == NEARIC_DEMO_MODE_OFFLINE) return 2;
     return 0;
 }
 
 static uint8_t compute_question_count(nearic_demo_mode_t mode)
 {
     if (ui.state.active) {
-        if (ui.state.has_question && ui.answered_question_id[0] != '\0' &&
-            strcmp(ui.answered_question_id, ui.state.question.id) == 0) {
+        if (ui.state.has_question && is_primary_question_answered()) {
             return ui.state.question_count > 1 ? (uint8_t)(ui.state.question_count - 1) : 0;
         }
         return ui.state.question_count;
     }
-    if (mode == NEARIC_DEMO_MODE_BUSY) return 2;
-    if (mode == NEARIC_DEMO_MODE_ASK) return 1;
+    if (mode == NEARIC_DEMO_MODE_BUSY || mode == NEARIC_DEMO_MODE_OFFLINE) {
+        return is_primary_question_answered() ? 1 : 2;
+    }
+    if (mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_ALERT) {
+        return is_primary_question_answered() ? 0 : 1;
+    }
     return 0;
+}
+
+static void format_session_count(char *buf, size_t cap, int n)
+{
+    const int mod10 = n % 10;
+    const bool teen = (n % 100 >= 11 && n % 100 <= 14);
+    const char *word = (!teen && mod10 == 1) ? "сессия"
+                     : (!teen && mod10 >= 2 && mod10 <= 4) ? "сессии"
+                     : "сессий";
+    snprintf(buf, cap, "%d %s", n, word);
 }
 
 static void update_hero_pose_and_motion(nearic_demo_mode_t mode, bool audio_playing)
@@ -209,45 +348,224 @@ static void update_hero_pose_and_motion(nearic_demo_mode_t mode, bool audio_play
     nearic_hero_player_set_state(mode, audio_playing);
 }
 
-static void refresh_connection_badge(void)
+static void fill_status_badge(lv_obj_t *wrap, bool online)
 {
-    const bool online = ui.service_reachable && ui.effective_mode != NEARIC_DEMO_MODE_OFFLINE;
-    lv_obj_clean(ui.status_wrap);
-    lv_obj_t *st = box_status(ui.status_wrap, online ? "В сети" : "Вне сети",
-                              &box_font_label, online ? BOX_COLORS_SUCCESS : BOX_COLORS_MUTED);
-    lv_obj_align(st, LV_ALIGN_RIGHT_MID, 0, 0);
+    if (wrap == NULL) return;
+    lv_obj_clean(wrap);
+    lv_obj_t *st = box_status(wrap, online ? "В сети" : "Вне сети",
+                              &box_font_label, online ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED);
+    lv_obj_align(st, LV_ALIGN_RIGHT_MID, 0, 1);
+}
+
+static void refresh_connection_badges(void)
+{
+    const bool online = is_online_display();
+    fill_status_badge(ui.home_status_wrap, online);
+    fill_status_badge(ui.sessions_status_wrap, online);
+    fill_status_badge(ui.questions_status_wrap, online);
     ui.last_rendered_online = online;
+}
+
+static void update_page_dots_position(void)
+{
+    if (ui.page_dots_wrap == NULL || ui.pager == NULL) return;
+    if (ui.overlay != OVERLAY_NONE) {
+        set_visible(ui.page_dots_wrap, false);
+        return;
+    }
+    const int32_t sx = lv_obj_get_scroll_x(ui.pager);
+    // Match agent-home.css: --lift = clamp(0, (travel - 0.51) / 0.19, 1)
+    // travel = sx / 320.0 -> 0.51 * 320 = 163, 0.70 * 320 = 224
+    if (sx <= 163 && ui.active_page == 0) {
+        set_visible(ui.page_dots_wrap, false);
+        return;
+    }
+    set_visible(ui.page_dots_wrap, true);
+    int32_t lift_permille = 1000;
+    if (sx < 224) {
+        lift_permille = sx <= 163 ? 0 : ((sx - 163) * 1000) / (224 - 163);
+    }
+    const int32_t offset_y = (24 * (1000 - lift_permille)) / 1000;
+    lv_obj_set_pos(ui.page_dots_wrap, 0, SCREEN_H - BOX_SIZE_TOUCH + offset_y);
+}
+
+static void rebuild_page_dots(void)
+{
+    if (ui.page_dots_wrap == NULL) return;
+    lv_obj_clean(ui.page_dots_wrap);
+    const int accent = compute_question_count(ui.effective_mode) > 0 ? 2 : -1;
+    lv_obj_t *dots = box_page_dots(ui.page_dots_wrap, 3, ui.active_page, accent);
+    lv_obj_center(dots);
+    update_page_dots_position();
+}
+
+static void show_overlay(active_overlay_t next)
+{
+    ui.overlay = next;
+    set_visible(ui.chat_overlay, next == OVERLAY_CHAT);
+    set_visible(ui.audio_overlay, next == OVERLAY_AUDIO);
+    set_visible(ui.inbox_overlay, next == OVERLAY_INBOX);
+    set_visible(ui.request_overlay, next == OVERLAY_REQUEST || next == OVERLAY_RECEIPT);
+    update_page_dots_position();
+}
+
+static void go_to_tile(int col, bool animate)
+{
+    if (col < 0) col = 0;
+    if (col > 2) col = 2;
+    lv_tileview_set_tile_by_index(ui.pager, (uint32_t)col, 0, animate ? LV_ANIM_ON : LV_ANIM_OFF);
+    ui.active_page = col;
+    rebuild_page_dots();
+}
+
+static void open_settings_sheet(bool animate)
+{
+    refresh_settings_values();
+    ui.settings_open = true;
+    lv_tileview_set_tile_by_index(ui.vert_tv, 0, 0, animate ? LV_ANIM_ON : LV_ANIM_OFF);
+}
+
+static void close_settings_sheet(bool animate)
+{
+    ui.settings_open = false;
+    set_settings_expanded(SETTINGS_TILE_NONE);
+    lv_tileview_set_tile_by_index(ui.vert_tv, 0, 1, animate ? LV_ANIM_ON : LV_ANIM_OFF);
+}
+
+static void on_go_sessions(lv_event_t *event)
+{
+    (void)event;
+    show_overlay(OVERLAY_NONE);
+    go_to_tile(1, true);
+}
+
+static void on_go_questions(lv_event_t *event)
+{
+    (void)event;
+    show_overlay(OVERLAY_NONE);
+    go_to_tile(2, true);
+}
+
+static void on_go_home(lv_event_t *event)
+{
+    (void)event;
+    show_overlay(OVERLAY_NONE);
+    go_to_tile(0, true);
 }
 
 static void on_close_overlay(lv_event_t *event)
 {
     (void)event;
+    if (ui.overlay == OVERLAY_AUDIO) {
+        rebuild_chat();
+        show_overlay(OVERLAY_CHAT);
+        return;
+    }
+    if (ui.overlay == OVERLAY_INBOX) {
+        rebuild_chat();
+        show_overlay(OVERLAY_CHAT);
+        return;
+    }
+    if ((ui.overlay == OVERLAY_REQUEST || ui.overlay == OVERLAY_RECEIPT) &&
+        ui.overlay_return != OVERLAY_NONE) {
+        active_overlay_t back = ui.overlay_return;
+        ui.overlay_return = OVERLAY_NONE;
+        if (back == OVERLAY_CHAT) rebuild_chat();
+        else if (back == OVERLAY_INBOX) rebuild_inbox();
+        show_overlay(back);
+        return;
+    }
+    ui.overlay_return = OVERLAY_NONE;
     show_overlay(OVERLAY_NONE);
 }
 
-static void on_open_chat(lv_event_t *event)
+static void open_chat_for_session(int session_idx)
 {
-    (void)event;
+    if (session_idx < 0 || session_idx >= SESSION_COUNT) session_idx = ui.active_session_idx;
+    ui.current_session_idx = session_idx;
+    ui.overlay_return = OVERLAY_NONE;
     rebuild_chat();
     show_overlay(OVERLAY_CHAT);
 }
 
-static void on_open_request(lv_event_t *event)
+static void on_open_active_chat(lv_event_t *event)
 {
     (void)event;
+    open_chat_for_session(ui.active_session_idx);
+}
+
+static void on_session_row_clicked(lv_event_t *event)
+{
+    const int idx = (int)(intptr_t)lv_event_get_user_data(event);
+    open_chat_for_session(idx);
+}
+
+static void open_question_slot(int slot, active_overlay_t return_to)
+{
+    if (slot < 0 || slot > 2) slot = 0;
+    ui.current_question_slot = slot;
+    ui.current_session_idx = slot == 1 ? 1 : (slot == 2 ? 2 : ui.active_session_idx);
+    ui.overlay_return = return_to;
     rebuild_request(false, NULL);
     show_overlay(OVERLAY_REQUEST);
 }
 
-static void on_open_settings(lv_event_t *event)
+static void on_open_primary_question(lv_event_t *event)
 {
     (void)event;
-    const bool has_vol = nearic_audio_volume_available();
-    box_volume_set(&ui.settings_volume, nearic_audio_volume_level(), 5, !has_vol);
-    lv_label_set_text_fmt(ui.settings_meta, "%s · %s",
-                          ui.reg_phase == NEARIC_REGISTRATION_BOUND ? "Привязан" : "Готов",
-                          ui.firmware_version);
-    show_overlay(OVERLAY_SETTINGS);
+    open_question_slot(0, OVERLAY_NONE);
+}
+
+static void on_question_row_clicked(lv_event_t *event)
+{
+    const int slot = (int)(intptr_t)lv_event_get_user_data(event);
+    const active_overlay_t ret = (ui.overlay == OVERLAY_INBOX) ? OVERLAY_INBOX : OVERLAY_NONE;
+    open_question_slot(slot, ret);
+}
+
+static void on_home_ask_orb_clicked(lv_event_t *event)
+{
+    (void)event;
+    const uint8_t qcount = compute_question_count(ui.effective_mode);
+    if (qcount <= 1) {
+        open_question_slot(0, OVERLAY_NONE);
+    } else {
+        on_go_questions(NULL);
+    }
+}
+
+static void on_chat_corner_orb_clicked(lv_event_t *event)
+{
+    (void)event;
+    const uint8_t qcount = compute_question_count(ui.effective_mode);
+    if (qcount > 1 && ui.current_session_idx == 1) {
+        rebuild_inbox();
+        show_overlay(OVERLAY_INBOX);
+    } else {
+        open_question_slot(ui.current_session_idx == 1 ? 1 : 0, OVERLAY_CHAT);
+    }
+}
+
+static void on_chat_question_bubble_clicked(lv_event_t *event)
+{
+    (void)event;
+    open_question_slot(ui.current_session_idx == 1 ? 1 : 0, OVERLAY_CHAT);
+}
+
+static void on_open_audio_info(lv_event_t *event)
+{
+    (void)event;
+    rebuild_audio();
+    show_overlay(OVERLAY_AUDIO);
+}
+
+static void on_make_session_active(lv_event_t *event)
+{
+    (void)event;
+    ui.active_session_idx = ui.current_session_idx;
+    rebuild_sessions();
+    rebuild_chat();
+    show_overlay(OVERLAY_CHAT);
 }
 
 static void on_stop_voice(lv_event_t *event)
@@ -256,6 +574,8 @@ static void on_stop_voice(lv_event_t *event)
     nearic_audio_player_stop();
     if (ui.local_cycle_active && ui.local_cycle_mode == NEARIC_DEMO_MODE_SPEAK) {
         ui.local_cycle_mode = NEARIC_DEMO_MODE_IDLE;
+        ui.effective_mode = compute_effective_mode();
+        update_hero_pose_and_motion(ui.effective_mode, false);
     }
     rebuild_home_dynamic();
     if (ui.overlay == OVERLAY_CHAT) {
@@ -277,44 +597,43 @@ static void on_clock_clicked(lv_event_t *event)
         ui.local_cycle_active = true;
         ui.local_cycle_mode = (nearic_demo_mode_t)((ui.local_cycle_mode + 1) % 8);
         ui.effective_mode = compute_effective_mode();
-        refresh_connection_badge();
+        refresh_connection_badges();
         update_hero_pose_and_motion(ui.effective_mode, nearic_audio_player_is_playing());
         rebuild_home_dynamic();
         rebuild_page_dots();
-    }
-}
-
-static void on_volume_adjust(int delta, void *user)
-{
-    (void)user;
-    uint8_t next = nearic_audio_volume_adjust(delta);
-    box_volume_set(&ui.settings_volume, next, 5, !nearic_audio_volume_available());
-}
-
-static void on_wifi_clicked(lv_event_t *event)
-{
-    (void)event;
-    show_overlay(OVERLAY_NONE);
-    if (ui.on_wifi_change != NULL) {
-        ui.on_wifi_change();
+        rebuild_sessions();
+        rebuild_questions();
     }
 }
 
 static void on_decision_clicked(lv_event_t *event)
 {
     const bool is_yes = lv_event_get_user_data(event) != NULL;
-    const nearic_demo_question_t *q = active_question();
+    const nearic_demo_question_t *q = current_question();
     const char *label = is_yes ? q->yes : q->no;
     const char *receipt = is_yes ? q->positive : q->negative;
 
     strncpy(ui.answered_question_id, q->id, sizeof(ui.answered_question_id) - 1);
     ui.answered_question_id[sizeof(ui.answered_question_id) - 1] = '\0';
+    strncpy(ui.answered_choice_label, label, sizeof(ui.answered_choice_label) - 1);
+    ui.answered_choice_label[sizeof(ui.answered_choice_label) - 1] = '\0';
+
     nearic_demo_runtime_submit_answer(q->id, is_yes, label);
     nearic_audio_player_play_chime(NEARIC_CHIME_CONFIRM);
-    rebuild_request(true, receipt);
     rebuild_home_dynamic();
     rebuild_page_dots();
+    rebuild_sessions();
     rebuild_questions();
+
+    if (ui.overlay_return == OVERLAY_CHAT) {
+        ui.overlay_return = OVERLAY_NONE;
+        rebuild_chat();
+        show_overlay(OVERLAY_CHAT);
+        return;
+    }
+    ui.overlay_return = OVERLAY_NONE;
+    rebuild_request(true, receipt);
+    show_overlay(OVERLAY_RECEIPT);
 }
 
 static void on_pager_changed(lv_event_t *event)
@@ -327,227 +646,368 @@ static void on_pager_changed(lv_event_t *event)
     if (next_page != ui.active_page) {
         ui.active_page = next_page;
         rebuild_page_dots();
+    } else {
+        update_page_dots_position();
     }
 }
 
-static void go_to_tile(int col, bool animate)
+static void on_pager_scroll(lv_event_t *event)
 {
-    if (col < 0) col = 0;
-    if (col > 2) col = 2;
-    lv_tileview_set_tile_by_index(ui.pager, (uint32_t)col, 0, animate ? LV_ANIM_ON : LV_ANIM_OFF);
-    ui.active_page = col;
-    rebuild_page_dots();
+    (void)event;
+    update_page_dots_position();
 }
 
-static void show_overlay(active_overlay_t next)
+static void on_vert_changed(lv_event_t *event)
 {
-    ui.overlay = next;
-    set_visible(ui.chat_overlay, next == OVERLAY_CHAT);
-    set_visible(ui.request_overlay, next == OVERLAY_REQUEST);
-    set_visible(ui.settings_overlay, next == OVERLAY_SETTINGS);
+    (void)event;
+    lv_obj_t *active = lv_tileview_get_tile_active(ui.vert_tv);
+    const bool now_open = (active == ui.tile_settings);
+    if (now_open && !ui.settings_open) {
+        ui.settings_open = true;
+        refresh_settings_values();
+    } else if (!now_open && ui.settings_open) {
+        ui.settings_open = false;
+        set_settings_expanded(SETTINGS_TILE_NONE);
+    }
 }
 
-static void rebuild_page_dots(void)
+static void on_dismiss_settings(lv_event_t *event)
 {
-    lv_obj_clean(ui.page_dots_wrap);
-    const int accent = compute_question_count(ui.effective_mode) > 0 ? 2 : -1;
-    ui.page_dots = box_page_dots(ui.page_dots_wrap, 3, ui.active_page, accent);
-    lv_obj_center(ui.page_dots);
+    (void)event;
+    close_settings_sheet(true);
 }
 
-static lv_obj_t *make_capsule(lv_obj_t *parent, uint32_t bg, uint32_t border, bool clickable)
+static void set_settings_expanded(settings_tile_t next)
 {
-    lv_obj_t *cap = clickable ? lv_button_create(parent) : lv_obj_create(parent);
-    lv_obj_remove_style_all(cap);
-    lv_obj_set_size(cap, LV_SIZE_CONTENT, 36);
-    lv_obj_set_style_radius(cap, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(cap, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_opa(cap, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(cap, 1, 0);
-    lv_obj_set_style_border_color(cap, lv_color_hex(border), 0);
-    lv_obj_set_style_pad_hor(cap, 14, 0);
-    lv_obj_set_flex_flow(cap, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(cap, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(cap, 7, 0);
-    lv_obj_remove_flag(cap, LV_OBJ_FLAG_SCROLLABLE);
-    return cap;
+    ui.expanded_tile = next;
+    const bool vol_open = (next == SETTINGS_TILE_VOLUME);
+    const bool wifi_open = (next == SETTINGS_TILE_WIFI);
+    lv_obj_set_height(ui.vol_tile, vol_open ? 98 : 48);
+    set_visible(ui.vol_controls, vol_open);
+    lv_obj_set_height(ui.wifi_tile, wifi_open ? 98 : 48);
+    set_visible(ui.wifi_actions, wifi_open);
+}
+
+static void on_vol_tile_toggle(lv_event_t *event)
+{
+    (void)event;
+    refresh_settings_values();
+    set_settings_expanded(ui.expanded_tile == SETTINGS_TILE_VOLUME ? SETTINGS_TILE_NONE : SETTINGS_TILE_VOLUME);
+}
+
+static void on_wifi_tile_toggle(lv_event_t *event)
+{
+    (void)event;
+    refresh_settings_values();
+    set_settings_expanded(ui.expanded_tile == SETTINGS_TILE_WIFI ? SETTINGS_TILE_NONE : SETTINGS_TILE_WIFI);
+}
+
+static void apply_volume_display(int level, bool available)
+{
+    level = LV_CLAMP(0, level, 100);
+    ui.last_volume_shown = level;
+    lv_label_set_text_fmt(ui.vol_val_label, "%d%%", level);
+    lv_bar_set_value(ui.vol_bar, level, LV_ANIM_OFF);
+    lv_obj_set_state(ui.vol_down, LV_STATE_DISABLED, !available || level == 0);
+    lv_obj_set_state(ui.vol_up, LV_STATE_DISABLED, !available || level == 100);
+}
+
+static void on_vol_step_clicked(lv_event_t *event)
+{
+    const int delta = (lv_event_get_user_data(event) != NULL) ? 5 : -5;
+    uint8_t next = nearic_audio_volume_adjust(delta);
+    apply_volume_display(next, nearic_audio_volume_available());
+}
+
+static void on_wifi_change_clicked(lv_event_t *event)
+{
+    (void)event;
+    close_settings_sheet(false);
+    show_overlay(OVERLAY_NONE);
+    if (ui.on_wifi_change != NULL) {
+        ui.on_wifi_change();
+    }
+}
+
+static void refresh_settings_values(void)
+{
+    apply_volume_display(nearic_audio_volume_level(), nearic_audio_volume_available());
+    char ssid[36];
+    if (nearic_network_current_ssid(ssid, sizeof(ssid))) {
+        lv_label_set_text(ui.wifi_val_label, ssid);
+    } else {
+        lv_label_set_text(ui.wifi_val_label, is_online_display() ? "Подключён" : "Вне сети");
+    }
 }
 
 static void rebuild_home_dynamic(void)
 {
     const nearic_demo_mode_t mode = ui.effective_mode;
+    const bool online = is_online_display();
     const bool audio_playing = nearic_audio_player_is_playing();
     const uint8_t unread = compute_unread_count(mode);
     const uint8_t qcount = compute_question_count(mode);
 
-    // Rebuild right-side orbs
+    char sess_buf[24];
+    format_session_count(sess_buf, sizeof(sess_buf), SESSION_COUNT);
+    lv_label_set_text(ui.home_session_label, sess_buf);
+
+    // Rebuild right-side notification orbs at exact mockup coords: right: 8px -> x=268, top: 40px & 86px
     lv_obj_clean(ui.orb_wrap);
+    int32_t next_orb_y = 40;
     if (unread > 0) {
         lv_obj_t *orb = box_orb_ex(ui.orb_wrap, "message", BOX_REGULAR, unread, true, &box_font_badge);
-        lv_obj_add_event_cb(orb, on_open_chat, LV_EVENT_CLICKED, NULL);
+        lv_obj_set_pos(orb, 268, next_orb_y);
+        lv_obj_add_event_cb(orb, on_go_sessions, LV_EVENT_CLICKED, NULL);
+        next_orb_y = 86;
     }
     if (qcount > 0 || mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_ALERT) {
-        int32_t shown_q = qcount > 0 ? qcount : 1;
+        const int32_t shown_q = qcount > 0 ? qcount : 1;
         lv_obj_t *orb = box_orb_ex(ui.orb_wrap, "question", BOX_LARGE, shown_q, true, &box_font_badge);
-        lv_obj_add_event_cb(orb, on_open_request, LV_EVENT_CLICKED, NULL);
+        lv_obj_set_pos(orb, 268, next_orb_y);
+        lv_obj_add_event_cb(orb, on_home_ask_orb_clicked, LV_EVENT_CLICKED, NULL);
     }
 
-    // Rebuild bottom status slot
+    // Rebuild bottom status slot (bottom: 5px -> y=189, h=46) matching AgentHomeFlow + HeroAnimationsFlow
     lv_obj_clean(ui.slot_wrap);
     ui.home_voice_created = false;
 
-    if (audio_playing || mode == NEARIC_DEMO_MODE_SPEAK) {
+    if (!online) {
+        lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
+        lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(hit, on_open_active_chat, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *lbl = box_text(hit, "Нет связи с сервисом", &box_font_body, BOX_COLORS_MUTED);
+        lv_obj_center(lbl);
+    } else if (audio_playing || mode == NEARIC_DEMO_MODE_SPEAK) {
         ui.home_voice_bar = box_voice_bar(ui.slot_wrap);
         ui.home_voice_created = true;
-        lv_obj_set_width(ui.home_voice_bar.row, 280);
+        lv_obj_set_width(ui.home_voice_bar.row, 296);
         lv_obj_center(ui.home_voice_bar.row);
-        lv_obj_add_event_cb(ui.home_voice_bar.open, on_open_chat, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_event_cb(ui.home_voice_bar.open, on_open_active_chat, LV_EVENT_CLICKED, NULL);
         lv_obj_add_event_cb(ui.home_voice_bar.stop, on_stop_voice, LV_EVENT_CLICKED, NULL);
         if (!audio_playing) {
             box_voice_bar_set_playing(&ui.home_voice_bar, true);
         }
+    } else if (mode == NEARIC_DEMO_MODE_BUSY) {
+        const char *work_lbl = (ui.state.active && ui.state.work_text[0] != '\0')
+            ? ui.state.work_text : "В работе";
+        lv_obj_t *pill = box_waiting_pill(ui.slot_wrap, "Ждёт ответа", work_lbl,
+                                          &box_font_control, &box_font_label);
+        lv_obj_add_event_cb(pill, on_open_primary_question, LV_EVENT_CLICKED, NULL);
+        lv_obj_center(pill);
+    } else if (mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_ALERT ||
+               (ui.state.active && qcount > 0 && ui.state.has_question && !is_primary_question_answered())) {
+        lv_obj_t *pill = box_waiting_pill(ui.slot_wrap, "Ждёт ответа", NULL,
+                                          &box_font_control, &box_font_label);
+        lv_obj_add_event_cb(pill, on_open_primary_question, LV_EVENT_CLICKED, NULL);
+        lv_obj_center(pill);
     } else if (mode == NEARIC_DEMO_MODE_LISTEN) {
-        lv_obj_t *cap = make_capsule(ui.slot_wrap, BOX_COLORS_ACCENT_SURFACE, BOX_COLORS_ACCENT, false);
-        box_activity_dots(cap, true, BOX_COLORS_ACCENT);
-        box_text(cap, "Слушаю…", &box_font_control, BOX_COLORS_ACCENT);
-        lv_obj_center(cap);
+        lv_obj_t *act = box_activity(ui.slot_wrap, "Слушаю…", &box_font_body, true);
+        lv_obj_center(act);
     } else if (mode == NEARIC_DEMO_MODE_WORK) {
         const char *caption = (ui.state.active && ui.state.work_text[0] != '\0')
-            ? ui.state.work_text : "Собираю отчёт";
-        lv_obj_t *act = box_activity(ui.slot_wrap, caption, &box_font_label, true);
+            ? ui.state.work_text : "Проверяю сборку";
+        lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
+        lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(hit, on_open_active_chat, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *act = box_activity(hit, caption, &box_font_body, true);
         lv_obj_center(act);
-    } else if (mode == NEARIC_DEMO_MODE_ASK) {
-        lv_obj_t *pill = box_waiting_pill(ui.slot_wrap, "Есть вопрос", NULL,
-                                          &box_font_control, &box_font_label);
-        lv_obj_add_event_cb(pill, on_open_request, LV_EVENT_CLICKED, NULL);
-        lv_obj_center(pill);
-    } else if (mode == NEARIC_DEMO_MODE_BUSY) {
-        lv_obj_t *pill = box_waiting_pill(ui.slot_wrap, "Новые события",
-                                          ui.state.work_text[0] ? ui.state.work_text : "В работе",
-                                          &box_font_control, &box_font_label);
-        lv_obj_add_event_cb(pill, on_open_chat, LV_EVENT_CLICKED, NULL);
-        lv_obj_center(pill);
-    } else if (mode == NEARIC_DEMO_MODE_ALERT) {
-        lv_obj_t *cap = make_capsule(ui.slot_wrap, BOX_COLORS_ON_DESTRUCTIVE, BOX_COLORS_DESTRUCTIVE, true);
-        box_icon(cap, "warning", BOX_SMALL, BOX_COLORS_ERROR);
-        box_text(cap, "Нужно внимание", &box_font_control, BOX_COLORS_ERROR);
-        lv_obj_add_event_cb(cap, on_open_request, LV_EVENT_CLICKED, NULL);
-        lv_obj_center(cap);
-    } else if (mode == NEARIC_DEMO_MODE_OFFLINE) {
-        lv_obj_t *cap = make_capsule(ui.slot_wrap, BOX_COLORS_SURFACE, BOX_COLORS_LINE, false);
-        box_icon(cap, "wifi", BOX_SMALL, BOX_COLORS_MUTED);
-        box_text(cap, "Нет связи с сервисом", &box_font_label, BOX_COLORS_MUTED);
-        lv_obj_center(cap);
+    } else {
+        lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
+        lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(hit, on_go_sessions, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *lbl = box_text(hit, "Нет активных задач", &box_font_body, BOX_COLORS_MUTED);
+        lv_obj_center(lbl);
     }
 }
 
-static void add_session_card(const char *title, const char *subtitle, uint32_t dot_color, lv_event_cb_t cb)
+static void add_session_row(int session_idx, const char *status_text, uint8_t unread, bool add_divider)
 {
-    lv_obj_t *card = box_card(ui.sessions_list);
-    lv_obj_set_size(card, 296, 52);
-    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_hor(card, 14, 0);
-    lv_obj_set_style_pad_ver(card, 8, 0);
-    lv_obj_add_event_cb(card, cb, LV_EVENT_CLICKED, NULL);
+    const bool is_active = (session_idx == ui.active_session_idx);
+    const bool online = is_online_display();
 
-    lv_obj_t *col = box_stack(card);
-    lv_obj_set_flex_grow(col, 1);
-    lv_obj_set_style_pad_gap(col, 2, 0);
+    lv_obj_t *row = lv_button_create(ui.sessions_list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, SCREEN_W, 50);
+    lv_obj_set_style_bg_color(row, lv_color_hex(BOX_COLORS_SURFACE), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_pad_left(row, 12, 0);
+    lv_obj_set_style_pad_right(row, 8, 0);
+    lv_obj_set_style_pad_ver(row, 5, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(row, 7, 0);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(row, on_session_row_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)session_idx);
 
-    lv_obj_t *top = box_row(col);
-    lv_obj_set_style_pad_gap(top, 7, 0);
-    lv_obj_t *dot = plain_box(top, 7, 7);
-    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(dot, lv_color_hex(dot_color), 0);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-    box_text(top, title, &box_font_control, BOX_COLORS_TEXT);
+    lv_obj_t *lines = box_stack(row);
+    lv_obj_set_flex_grow(lines, 1);
+    lv_obj_set_style_pad_gap(lines, 3, 0);
 
-    lv_obj_t *sub = box_text(col, subtitle, &box_font_label, BOX_COLORS_MUTED);
-    lv_obj_set_width(sub, 232);
+    lv_obj_t *title_row = plain_box(lines, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(title_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(title_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(title_row, 6, 0);
+    lv_obj_remove_flag(title_row, LV_OBJ_FLAG_CLICKABLE);
+    if (is_active) {
+        box_icon(title_row, "wave", BOX_REGULAR, online ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED);
+    }
+    lv_obj_t *title_lbl = box_text(title_row, SESSION_META[session_idx].title, &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_flex_grow(title_lbl, 1);
+    lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_MODE_DOTS);
+
+    lv_obj_t *sub = box_text(lines, status_text, &box_font_label, BOX_COLORS_MUTED);
+    lv_obj_set_width(sub, lv_pct(100));
     lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
 
-    box_icon(card, "next", BOX_SMALL, BOX_COLORS_MUTED);
+    if (unread > 0) {
+        lv_obj_t *cnt = plain_box(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(cnt, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(cnt, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_gap(cnt, 4, 0);
+        lv_obj_remove_flag(cnt, LV_OBJ_FLAG_CLICKABLE);
+        box_icon(cnt, "message", BOX_SMALL, BOX_COLORS_ACCENT);
+        char nbuf[8];
+        if (unread > 99) snprintf(nbuf, sizeof(nbuf), "99+");
+        else snprintf(nbuf, sizeof(nbuf), "%u", (unsigned)unread);
+        box_text(cnt, nbuf, &box_font_body, BOX_COLORS_ACCENT);
+    }
+
+    box_icon(row, "next", BOX_SMALL, BOX_COLORS_TEXT);
+
+    if (add_divider) {
+        make_row_divider(ui.sessions_list);
+    }
 }
 
 static void rebuild_sessions(void)
 {
     lv_obj_clean(ui.sessions_list);
-    const char *primary_sub = "Готов к работе";
-    if (ui.state.active && ui.state.chat_count > 0) {
-        primary_sub = ui.state.chat[ui.state.chat_count - 1].text;
-    } else if (ui.state.active && ui.state.work_text[0] != '\0') {
-        primary_sub = ui.state.work_text;
-    } else if (ui.effective_mode == NEARIC_DEMO_MODE_WORK) {
-        primary_sub = "Собираю отчёт…";
+    const nearic_demo_mode_t mode = ui.effective_mode;
+    const uint8_t total_unread = compute_unread_count(mode);
+    const uint8_t qcount = compute_question_count(mode);
+    const bool many = (mode == NEARIC_DEMO_MODE_BUSY || mode == NEARIC_DEMO_MODE_OFFLINE);
+
+    // Order: active session first, then remaining sessions (matches AgentHomeFlow.tsx)
+    int order[SESSION_COUNT];
+    order[0] = ui.active_session_idx;
+    int pos = 1;
+    for (int i = 0; i < SESSION_COUNT; ++i) {
+        if (i != ui.active_session_idx) order[pos++] = i;
     }
-    add_session_card("Claude Code · Nearic", primary_sub, BOX_COLORS_ACCENT, on_open_chat);
 
-    const bool has_q = compute_question_count(ui.effective_mode) > 0;
-    add_session_card("Календарь и встречи",
-                     has_q ? "Ждёт подтверждения" : "Свободно на пятницу",
-                     has_q ? BOX_COLORS_WARNING : BOX_COLORS_SUCCESS,
-                     has_q ? on_open_request : on_open_chat);
+    for (int k = 0; k < SESSION_COUNT; ++k) {
+        const int idx = order[k];
+        const char *st = "Нет задач";
+        uint8_t u = 0;
+        if (idx == 0) {
+            if (qcount > 0 && !is_primary_question_answered()) {
+                st = "Есть вопрос";
+            } else if (ui.state.active && ui.state.work_text[0] != '\0') {
+                st = ui.state.work_text;
+            } else if (mode == NEARIC_DEMO_MODE_WORK) {
+                st = "Проверяю сборку";
+            }
+            if (total_unread > 0) {
+                u = many ? 1 : total_unread;
+            }
+        } else if (idx == 1) {
+            if (many) {
+                st = "Есть вопрос";
+                u = total_unread > 1 ? 1 : 0;
+            }
+        } else if (idx == 2) {
+            if (many) {
+                st = "Собираю отчёт";
+                u = total_unread > 2 ? (uint8_t)(total_unread - 2) : 0;
+            }
+        }
+        add_session_row(idx, st, u, k + 1 < SESSION_COUNT);
+    }
+}
 
-    add_session_card("Сводка продаж", "Отчёт обновлён сегодня", BOX_COLORS_MUTED, on_open_chat);
+static void add_question_row(lv_obj_t *list, int slot, bool show_session, bool add_divider)
+{
+    const nearic_demo_question_t *q = question_for_slot(slot);
+    const int sess_idx = slot == 1 ? 1 : (slot == 2 ? 2 : ui.active_session_idx);
+
+    lv_obj_t *row = lv_button_create(list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, SCREEN_W, show_session ? LV_SIZE_CONTENT : 57);
+    if (show_session) {
+        lv_obj_set_style_min_height(row, 50, 0);
+    }
+    lv_obj_set_style_bg_color(row, lv_color_hex(BOX_COLORS_SURFACE), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_pad_left(row, 12, 0);
+    lv_obj_set_style_pad_right(row, 8, 0);
+    lv_obj_set_style_pad_ver(row, show_session ? 6 : 5, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(row, 7, 0);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(row, on_question_row_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
+
+    lv_obj_t *lines = box_stack(row);
+    lv_obj_set_flex_grow(lines, 1);
+    lv_obj_set_style_pad_gap(lines, 3, 0);
+
+    lv_obj_t *t = box_text(lines, q->title, &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_width(t, lv_pct(100));
+    lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_WRAP);
+
+    if (show_session) {
+        lv_obj_t *s = box_text(lines, SESSION_META[sess_idx].title, &box_font_label, BOX_COLORS_MUTED);
+        lv_obj_set_width(s, lv_pct(100));
+        lv_label_set_long_mode(s, LV_LABEL_LONG_MODE_DOTS);
+    }
+
+    box_icon(row, "next", BOX_SMALL, BOX_COLORS_TEXT);
+
+    if (add_divider) {
+        make_row_divider(list);
+    }
 }
 
 static void rebuild_questions(void)
 {
     lv_obj_clean(ui.questions_list);
-    lv_obj_clean(ui.questions_badge_wrap);
-
     const uint8_t qcount = compute_question_count(ui.effective_mode);
-    if (qcount > 0) {
-        lv_obj_t *b = box_badge(ui.questions_badge_wrap, qcount, 99, BOX_BADGE_ACCENT, false, false, &box_font_badge);
-        lv_obj_center(b);
+    const bool primary_open = !is_primary_question_answered();
+    const bool show_primary = (qcount > 0 && primary_open);
+    const bool show_second = (qcount > 1) || (qcount == 1 && !primary_open);
+
+    if (!show_primary && !show_second) {
+        lv_obj_t *empty = plain_box(ui.questions_list, SCREEN_W, 120);
+        lv_obj_remove_flag(empty, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *lbl = box_text(empty, "Нет открытых вопросов", &box_font_body, BOX_COLORS_MUTED);
+        lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 56);
+        return;
     }
 
-    const nearic_demo_question_t *q = active_question();
-
-    lv_obj_t *card = box_card(ui.questions_list);
-    lv_obj_set_width(card, 296);
-    lv_obj_set_height(card, LV_SIZE_CONTENT);
-    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(BOX_COLORS_ACCENT), 0);
-    lv_obj_set_style_pad_all(card, 12, 0);
-    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(card, 4, 0);
-    lv_obj_add_event_cb(card, on_open_request, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *t = box_text(card, q->title, &box_font_control, BOX_COLORS_TEXT);
-    lv_obj_set_width(t, 268);
-    lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_WRAP);
-    if (q->detail[0] != '\0') {
-        lv_obj_t *d = box_text(card, q->detail, &box_font_label, BOX_COLORS_MUTED);
-        lv_obj_set_width(d, 268);
-        lv_label_set_long_mode(d, LV_LABEL_LONG_MODE_WRAP);
+    if (show_primary) {
+        add_question_row(ui.questions_list, 0, true, show_second);
     }
-
-    lv_obj_t *card2 = box_card(ui.questions_list);
-    lv_obj_set_width(card2, 296);
-    lv_obj_set_height(card2, LV_SIZE_CONTENT);
-    lv_obj_add_flag(card2, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_pad_all(card2, 12, 0);
-    lv_obj_set_flex_flow(card2, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(card2, 4, 0);
-    lv_obj_add_event_cb(card2, on_open_request, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *t2 = box_text(card2, "Отправить сводку команде?", &box_font_control, BOX_COLORS_TEXT);
-    lv_obj_set_width(t2, 268);
-    lv_obj_t *d2 = box_text(card2, "Канал #product-updates · 4 графика", &box_font_label, BOX_COLORS_MUTED);
-    lv_obj_set_width(d2, 268);
+    if (show_second) {
+        add_question_row(ui.questions_list, 1, true, false);
+    }
 }
 
-static void add_chat_row(const char *text, bool outgoing)
+static void add_chat_bubble_row(const char *text, bool outgoing, bool clickable,
+                                const char *action_label, const char *action_icon,
+                                uint32_t action_color, lv_event_cb_t on_click)
 {
-    lv_obj_t *row = plain_box(ui.chat_list, 296, LV_SIZE_CONTENT);
+    lv_obj_t *row = plain_box(ui.chat_list, SCREEN_W - 24, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, outgoing ? LV_FLEX_ALIGN_END : LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    box_chat_bubble(row, text, outgoing ? BOX_BUBBLE_OUTGOING : BOX_BUBBLE_INCOMING,
-                    false, NULL, NULL, BOX_COLORS_ACCENT, &box_font_body, &box_font_label);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *b = box_chat_bubble(row, text, outgoing ? BOX_BUBBLE_OUTGOING : BOX_BUBBLE_INCOMING,
+                                  clickable, action_label, action_icon, action_color,
+                                  &box_font_body, &box_font_label);
+    if (clickable && on_click != NULL && b != NULL) {
+        lv_obj_add_event_cb(b, on_click, LV_EVENT_CLICKED, NULL);
+    }
 }
 
 static void rebuild_chat(void)
@@ -557,64 +1017,153 @@ static void rebuild_chat(void)
     lv_obj_clean(ui.chat_footer);
     ui.chat_voice_created = false;
 
+    const int sess = ui.current_session_idx;
+    const bool is_active = (sess == ui.active_session_idx);
+    const bool online = is_online_display();
+
+    lv_label_set_text(ui.chat_title_label, SESSION_META[sess].title);
+    lv_obj_clean(ui.chat_wave_btn);
+    lv_obj_t *wave_ic = box_icon(ui.chat_wave_btn, "wave", BOX_REGULAR,
+                                 (is_active && online) ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED);
+    if (wave_ic != NULL) lv_obj_center(wave_ic);
+
     const uint8_t qcount = compute_question_count(ui.effective_mode);
-    if (qcount > 0 || ui.effective_mode == NEARIC_DEMO_MODE_ASK) {
-        lv_obj_t *orb = box_orb_ex(ui.chat_corner_wrap, "question", BOX_REGULAR,
-                                   qcount > 0 ? qcount : 1, true, &box_font_badge);
-        lv_obj_add_event_cb(orb, on_open_request, LV_EVENT_CLICKED, NULL);
-        lv_obj_center(orb);
+    const bool show_q_bubble = (sess == 0 && (qcount > 0 || ui.effective_mode == NEARIC_DEMO_MODE_ASK)) ||
+                               (sess == 1 && (ui.effective_mode == NEARIC_DEMO_MODE_BUSY || ui.effective_mode == NEARIC_DEMO_MODE_OFFLINE));
+
+    if (ui.state.active && ui.state.chat_count > 0 && sess == ui.active_session_idx) {
+        for (uint8_t i = 0; i < ui.state.chat_count; ++i) {
+            add_chat_bubble_row(ui.state.chat[i].text, ui.state.chat[i].from_user,
+                                false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+        }
+    } else if (sess == 0) {
+        add_chat_bubble_row("Исправил ошибку в настройках.", false, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+        add_chat_bubble_row("Проверь сборку перед тестами.", true, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+        add_chat_bubble_row("Сборка готова.", false, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+    } else if (sess == 1) {
+        add_chat_bubble_row("Нашёл ошибку в проверке почты.", false, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+        add_chat_bubble_row("Исправь вход и пришли отчёт.", true, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+        add_chat_bubble_row("Исправил вход в кабинет.", false, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+    } else {
+        add_chat_bubble_row("Проверил раздел про Wi-Fi.", false, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+        add_chat_bubble_row("Обнови инструкцию.", true, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
+        add_chat_bubble_row("Добавил описание подключения BOX.", false, false, NULL, NULL, BOX_COLORS_ACCENT, NULL);
     }
 
-    if (ui.state.active && ui.state.chat_count > 0) {
-        for (uint8_t i = 0; i < ui.state.chat_count; ++i) {
-            add_chat_row(ui.state.chat[i].text, ui.state.chat[i].from_user);
+    if (show_q_bubble) {
+        const nearic_demo_question_t *q = question_for_slot(sess == 1 ? 1 : 0);
+        if (sess == 0 && is_primary_question_answered()) {
+            add_chat_bubble_row(q->title, false, false,
+                                ui.answered_choice_label[0] ? ui.answered_choice_label : "Принято",
+                                "check", BOX_COLORS_MUTED, NULL);
+        } else {
+            add_chat_bubble_row(q->title, false, true, "Ответить", "next",
+                                BOX_COLORS_ACCENT, on_chat_question_bubble_clicked);
         }
-    } else {
-        add_chat_row("Собери отчёт по продажам и проверь слоты на пятницу.", true);
-        add_chat_row("Готово! Сводка собрана, в пятницу свободен слот в 15:00.", false);
     }
 
     const bool audio_playing = nearic_audio_player_is_playing();
-    const bool show_voice = audio_playing || ui.effective_mode == NEARIC_DEMO_MODE_SPEAK;
-    const bool show_work = !show_voice && ui.effective_mode == NEARIC_DEMO_MODE_WORK;
+    const bool show_voice = is_active && (audio_playing || ui.effective_mode == NEARIC_DEMO_MODE_SPEAK);
+    const char *work_caption = NULL;
+    if (sess == 2 && (ui.effective_mode == NEARIC_DEMO_MODE_BUSY || ui.effective_mode == NEARIC_DEMO_MODE_OFFLINE)) {
+        work_caption = "Собираю отчёт";
+    } else if (is_active && !show_voice && ui.effective_mode == NEARIC_DEMO_MODE_WORK) {
+        work_caption = (ui.state.active && ui.state.work_text[0] != '\0') ? ui.state.work_text : "Проверяю сборку";
+    }
+
+    if (work_caption != NULL) {
+        lv_obj_t *cw = plain_box(ui.chat_list, SCREEN_W - 24, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_ver(cw, 2, 0);
+        lv_obj_set_style_pad_hor(cw, 10, 0);
+        lv_obj_set_flex_flow(cw, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(cw, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_gap(cw, 8, 0);
+        lv_obj_remove_flag(cw, LV_OBJ_FLAG_CLICKABLE);
+        box_activity_dots(cw, true, BOX_COLORS_ACCENT);
+        box_text(cw, work_caption, &box_font_label, BOX_COLORS_MUTED);
+    }
+
     if (show_voice) {
-        lv_obj_set_height(ui.chat_list, 140);
+        lv_obj_set_height(ui.chat_list, 142);
         set_visible(ui.chat_footer, true);
         ui.chat_voice_bar = box_voice_bar(ui.chat_footer);
         ui.chat_voice_created = true;
-        lv_obj_set_width(ui.chat_voice_bar.row, 288);
+        lv_obj_set_width(ui.chat_voice_bar.row, 296);
         lv_obj_center(ui.chat_voice_bar.row);
         lv_obj_add_event_cb(ui.chat_voice_bar.stop, on_stop_voice, LV_EVENT_CLICKED, NULL);
         if (!audio_playing) {
             box_voice_bar_set_playing(&ui.chat_voice_bar, true);
         }
-    } else if (show_work) {
-        lv_obj_set_height(ui.chat_list, 148);
-        set_visible(ui.chat_footer, true);
-        const char *caption = ui.state.work_text[0] ? ui.state.work_text : "Собираю отчёт";
-        lv_obj_t *act = box_activity(ui.chat_footer, caption, &box_font_label, true);
-        lv_obj_align(act, LV_ALIGN_LEFT_MID, 14, 0);
     } else {
-        lv_obj_set_height(ui.chat_list, 184);
+        lv_obj_set_height(ui.chat_list, SCREEN_H - 44);
         set_visible(ui.chat_footer, false);
     }
+
+    // Floating corner question orb at bottom-right (right: 8px, bottom: 9px -> x=268, y=187)
+    const bool has_open_q = show_q_bubble && !(sess == 0 && is_primary_question_answered());
+    if (has_open_q && !show_voice) {
+        const int32_t badge_n = (sess == 0 && qcount > 0) ? 1 : 1;
+        lv_obj_t *orb = box_orb_ex(ui.chat_corner_wrap, "question", BOX_LARGE, badge_n, true, &box_font_badge);
+        lv_obj_set_pos(orb, 268, 187);
+        lv_obj_add_event_cb(orb, on_chat_corner_orb_clicked, LV_EVENT_CLICKED, NULL);
+    }
+
+    lv_obj_update_layout(ui.chat_list);
     lv_obj_scroll_to_y(ui.chat_list, LV_COORD_MAX, LV_ANIM_OFF);
+}
+
+static void rebuild_audio(void)
+{
+    const int sess = ui.current_session_idx;
+    const bool is_active = (sess == ui.active_session_idx);
+    lv_label_set_text(ui.audio_title_label, SESSION_META[sess].title);
+    lv_obj_clean(ui.audio_body);
+
+    box_icon(ui.audio_body, "wave", BOX_REGULAR, BOX_COLORS_ACCENT);
+    if (is_active) {
+        box_text(ui.audio_body, "Активная сессия", &box_font_heading, BOX_COLORS_TEXT);
+    }
+    lv_obj_t *desc = box_text(ui.audio_body,
+                              is_active ? "Агент озвучивает новые сообщения из этой сессии."
+                                        : "Агент будет озвучивать новые сообщения из этой сессии.",
+                              &box_font_body, BOX_COLORS_MUTED);
+    lv_obj_set_width(desc, 296);
+    lv_obj_set_style_text_align(desc, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(desc, LV_LABEL_LONG_MODE_WRAP);
+
+    set_visible(ui.audio_activate_btn, !is_active);
+    lv_obj_set_height(ui.audio_body, is_active ? 188 : 138);
+}
+
+static void rebuild_inbox(void)
+{
+    const int sess = ui.current_session_idx;
+    lv_label_set_text(ui.inbox_title_label, SESSION_META[sess].title);
+    lv_obj_clean(ui.inbox_list);
+    add_question_row(ui.inbox_list, 2, false, true);
+    add_question_row(ui.inbox_list, 1, false, true);
 }
 
 static void rebuild_request(bool show_receipt, const char *receipt_text)
 {
-    const nearic_demo_question_t *q = active_question();
+    const nearic_demo_question_t *q = current_question();
+    const int sess = ui.current_session_idx;
 
     set_visible(ui.request_body, !show_receipt);
     set_visible(ui.request_receipt, show_receipt);
+    set_visible(ui.request_later_btn, !show_receipt);
+
     if (show_receipt) {
-        lv_label_set_text(ui.receipt_label, receipt_text != NULL ? receipt_text : "Ответ отправлен");
+        lv_label_set_text(ui.request_title_bar_label, SESSION_META[sess].title);
+        lv_label_set_text(ui.receipt_heading, receipt_text != NULL ? receipt_text : "Ответ отправлен");
         return;
     }
 
-    lv_label_set_text(ui.request_title, q->title);
-    lv_label_set_text(ui.request_detail, q->detail);
-    set_visible(ui.request_detail, q->detail[0] != '\0');
+    lv_label_set_text(ui.request_title_bar_label, SESSION_META[sess].agent);
+    lv_label_set_text(ui.request_prompt_title, q->title);
+    lv_label_set_text(ui.request_prompt_detail, q->detail);
+    set_visible(ui.request_prompt_detail, q->detail[0] != '\0');
+    lv_obj_scroll_to_y(lv_obj_get_parent(ui.request_prompt_title), 0, LV_ANIM_OFF);
 
     lv_obj_clean(ui.request_actions_wrap);
     box_decisions_t dec = box_decisions(ui.request_actions_wrap, &box_font_control,
@@ -625,18 +1174,27 @@ static void rebuild_request(bool show_receipt, const char *receipt_text)
     lv_obj_add_event_cb(dec.primary, on_decision_clicked, LV_EVENT_CLICKED, (void *)1);
 }
 
+static void set_all_clock_labels(const char *text)
+{
+    if (ui.home_clock_label != NULL) lv_label_set_text(ui.home_clock_label, text);
+    if (ui.sessions_clock_label != NULL) lv_label_set_text(ui.sessions_clock_label, text);
+    if (ui.questions_clock_label != NULL) lv_label_set_text(ui.questions_clock_label, text);
+}
+
 static void update_clock(void)
 {
     time_t now = time(NULL);
-    struct tm local = {0};
+    struct tm local = { 0 };
     if (now > 1700000000 && localtime_r(&now, &local) != NULL) {
         if (local.tm_min != ui.last_minute) {
             ui.last_minute = local.tm_min;
-            lv_label_set_text_fmt(ui.clock_label, "%02d:%02d", local.tm_hour, local.tm_min);
+            char buf[8];
+            snprintf(buf, sizeof(buf), "%02d:%02d", local.tm_hour, local.tm_min);
+            set_all_clock_labels(buf);
         }
     } else if (ui.last_minute != -2) {
         ui.last_minute = -2;
-        lv_label_set_text(ui.clock_label, "Nearic");
+        set_all_clock_labels("--:--");
     }
 }
 
@@ -644,27 +1202,30 @@ static void apply_screen_command(nearic_demo_screen_t screen)
 {
     switch (screen) {
     case NEARIC_DEMO_SCREEN_HOME:
+        close_settings_sheet(true);
         show_overlay(OVERLAY_NONE);
         go_to_tile(0, true);
         break;
     case NEARIC_DEMO_SCREEN_SESSIONS:
+        close_settings_sheet(true);
         show_overlay(OVERLAY_NONE);
         go_to_tile(1, true);
         break;
     case NEARIC_DEMO_SCREEN_QUESTIONS:
+        close_settings_sheet(true);
         show_overlay(OVERLAY_NONE);
         go_to_tile(2, true);
         break;
     case NEARIC_DEMO_SCREEN_CHAT:
-        rebuild_chat();
-        show_overlay(OVERLAY_CHAT);
+        close_settings_sheet(true);
+        open_chat_for_session(ui.active_session_idx);
         break;
     case NEARIC_DEMO_SCREEN_REQUEST:
-        rebuild_request(false, NULL);
-        show_overlay(OVERLAY_REQUEST);
+        close_settings_sheet(true);
+        open_question_slot(0, OVERLAY_NONE);
         break;
     case NEARIC_DEMO_SCREEN_SETTINGS:
-        on_open_settings(NULL);
+        open_settings_sheet(true);
         break;
     case NEARIC_DEMO_SCREEN_UNCHANGED:
     default:
@@ -679,12 +1240,11 @@ static void ui_tick(lv_timer_t *timer)
         return;
     }
 
-    if (ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
+    if (!ui.settings_open && ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
         nearic_hero_player_tick();
     }
     update_clock();
 
-    // Sync demo state from network runtime (static scratch avoids 2 KB LVGL stack usage)
     nearic_demo_runtime_get_state(&scratch_state);
     const bool active_changed = scratch_state.active != ui.state.active;
     const bool rev_changed = scratch_state.active && scratch_state.revision != ui.rendered_revision;
@@ -695,10 +1255,11 @@ static void ui_tick(lv_timer_t *timer)
             ui.local_cycle_active = false;
             if (scratch_state.has_question && strcmp(ui.answered_question_id, scratch_state.question.id) != 0) {
                 ui.answered_question_id[0] = '\0';
+                ui.answered_choice_label[0] = '\0';
             }
         }
         ui.effective_mode = compute_effective_mode();
-        refresh_connection_badge();
+        refresh_connection_badges();
         update_hero_pose_and_motion(ui.effective_mode, nearic_audio_player_is_playing());
         rebuild_home_dynamic();
         rebuild_page_dots();
@@ -714,7 +1275,6 @@ static void ui_tick(lv_timer_t *timer)
         }
     }
 
-    // Track real-time audio playback state & amplitude bars
     const bool playing = nearic_audio_player_is_playing();
     if (playing != ui.last_audio_playing) {
         ui.last_audio_playing = playing;
@@ -735,13 +1295,322 @@ static void ui_tick(lv_timer_t *timer)
         }
     }
 
-    // Keep Settings volume bar synced if changed remotely from cabinet
-    if (ui.overlay == OVERLAY_SETTINGS && nearic_audio_volume_available()) {
+    if (ui.settings_open && nearic_audio_volume_available()) {
         const int vol = nearic_audio_volume_level();
-        if (lv_bar_get_value(ui.settings_volume.bar) != vol) {
-            box_volume_set(&ui.settings_volume, vol, 5, false);
+        if (vol != ui.last_volume_shown) {
+            apply_volume_display(vol, true);
         }
     }
+}
+
+static void build_page_headline(lv_obj_t *tile, const char *title,
+                                lv_obj_t **out_clock, lv_obj_t **out_status)
+{
+    lv_obj_t *hl = plain_box(tile, SCREEN_W, 36);
+    lv_obj_set_pos(hl, 0, 0);
+
+    lv_obj_t *t = box_text(hl, title, &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_pos(t, 12, 7);
+
+    lv_obj_t *clk = box_text(hl, "--:--", &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_width(clk, 72);
+    lv_obj_set_style_text_align(clk, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(clk, 124, 7);
+    *out_clock = clk;
+
+    lv_obj_t *st = plain_box(hl, 108, 32);
+    lv_obj_set_pos(st, SCREEN_W - 12 - 108, 0);
+    *out_status = st;
+
+    lv_obj_t *div = make_hairline(hl, SCREEN_W - 24);
+    lv_obj_set_pos(div, 12, 35);
+}
+
+static void build_settings_tile(void)
+{
+    lv_obj_set_style_bg_color(ui.tile_settings, lv_color_hex(BOX_COLORS_CANVAS), 0);
+    lv_obj_set_style_bg_opa(ui.tile_settings, LV_OPA_COVER, 0);
+
+    // Centered title (h=35)
+    lv_obj_t *title_box = plain_box(ui.tile_settings, SCREEN_W, 35);
+    lv_obj_set_pos(title_box, 0, 0);
+    lv_obj_t *title = box_text(title_box, "Настройки", &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_center(title);
+
+    // Expandable tiles container (x=12, y=40, w=296, gap=8)
+    lv_obj_t *tiles = plain_box(ui.tile_settings, SCREEN_W - 24, LV_SIZE_CONTENT);
+    lv_obj_set_pos(tiles, 12, 40);
+    lv_obj_set_flex_flow(tiles, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_gap(tiles, 8, 0);
+
+    // Tile 1: Volume (collapsed h=48, expanded h=98, radius=19, bg=#202224)
+    ui.vol_tile = plain_box(tiles, SCREEN_W - 24, 48);
+    lv_obj_set_style_radius(ui.vol_tile, BOX_RADIUS_PANEL, 0);
+    lv_obj_set_style_bg_color(ui.vol_tile, lv_color_hex(BOX_COLORS_SURFACE), 0);
+    lv_obj_set_style_bg_opa(ui.vol_tile, LV_OPA_COVER, 0);
+
+    lv_obj_t *vol_toggle = lv_button_create(ui.vol_tile);
+    lv_obj_remove_style_all(vol_toggle);
+    lv_obj_set_size(vol_toggle, SCREEN_W - 24, 48);
+    lv_obj_set_pos(vol_toggle, 0, 0);
+    lv_obj_set_style_pad_hor(vol_toggle, 15, 0);
+    lv_obj_set_flex_flow(vol_toggle, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(vol_toggle, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(vol_toggle, 9, 0);
+    lv_obj_set_style_opa(vol_toggle, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_remove_flag(vol_toggle, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(vol_toggle, on_vol_tile_toggle, LV_EVENT_CLICKED, NULL);
+    box_icon(vol_toggle, "volume", BOX_REGULAR, WATCH_ORANGE);
+    box_text(vol_toggle, "Громкость", &box_font_heading, BOX_COLORS_TEXT);
+    ui.vol_val_label = box_text(vol_toggle, "60%", &box_font_heading, BOX_COLORS_ACCENT);
+    lv_obj_set_flex_grow(ui.vol_val_label, 1);
+    lv_obj_set_style_text_align(ui.vol_val_label, LV_TEXT_ALIGN_RIGHT, 0);
+
+    ui.vol_controls = plain_box(ui.vol_tile, SCREEN_W - 24, 50);
+    lv_obj_set_pos(ui.vol_controls, 0, 46);
+    lv_obj_set_style_pad_hor(ui.vol_controls, 14, 0);
+    lv_obj_set_flex_flow(ui.vol_controls, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(ui.vol_controls, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(ui.vol_controls, 8, 0);
+    ui.vol_down = box_icon_button(ui.vol_controls, "minus", BOX_SECONDARY);
+    ui.vol_bar = box_progress(ui.vol_controls, 100, 60);
+    lv_obj_set_flex_grow(ui.vol_bar, 1);
+    ui.vol_up = box_icon_button(ui.vol_controls, "plus", BOX_SECONDARY);
+    lv_obj_add_event_cb(ui.vol_down, on_vol_step_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(ui.vol_up, on_vol_step_clicked, LV_EVENT_CLICKED, (void *)1);
+    set_visible(ui.vol_controls, false);
+
+    // Tile 2: Wi-Fi (collapsed h=48, expanded h=98, radius=19, bg=#202224)
+    ui.wifi_tile = plain_box(tiles, SCREEN_W - 24, 48);
+    lv_obj_set_style_radius(ui.wifi_tile, BOX_RADIUS_PANEL, 0);
+    lv_obj_set_style_bg_color(ui.wifi_tile, lv_color_hex(BOX_COLORS_SURFACE), 0);
+    lv_obj_set_style_bg_opa(ui.wifi_tile, LV_OPA_COVER, 0);
+
+    lv_obj_t *wifi_toggle = lv_button_create(ui.wifi_tile);
+    lv_obj_remove_style_all(wifi_toggle);
+    lv_obj_set_size(wifi_toggle, SCREEN_W - 24, 48);
+    lv_obj_set_pos(wifi_toggle, 0, 0);
+    lv_obj_set_style_pad_hor(wifi_toggle, 15, 0);
+    lv_obj_set_flex_flow(wifi_toggle, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(wifi_toggle, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(wifi_toggle, 9, 0);
+    lv_obj_set_style_opa(wifi_toggle, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_remove_flag(wifi_toggle, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(wifi_toggle, on_wifi_tile_toggle, LV_EVENT_CLICKED, NULL);
+    box_icon(wifi_toggle, "wifi", BOX_REGULAR, WATCH_CYAN);
+    box_text(wifi_toggle, "Wi-Fi", &box_font_heading, BOX_COLORS_TEXT);
+    ui.wifi_val_label = box_text(wifi_toggle, "Подключён", &box_font_heading, WATCH_CYAN);
+    lv_obj_set_flex_grow(ui.wifi_val_label, 1);
+    lv_obj_set_style_text_align(ui.wifi_val_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(ui.wifi_val_label, LV_LABEL_LONG_MODE_DOTS);
+
+    ui.wifi_actions = plain_box(ui.wifi_tile, SCREEN_W - 24, 52);
+    lv_obj_set_pos(ui.wifi_actions, 0, 46);
+    lv_obj_t *change_btn = lv_button_create(ui.wifi_actions);
+    lv_obj_remove_style_all(change_btn);
+    lv_obj_set_size(change_btn, SCREEN_W - 24 - 18, 44);
+    lv_obj_set_pos(change_btn, 9, 1);
+    lv_obj_set_style_radius(change_btn, 23, 0);
+    lv_obj_set_style_bg_color(change_btn, lv_color_hex(BOX_COLORS_ACTION), 0);
+    lv_obj_set_style_bg_opa(change_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_opa(change_btn, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_set_flex_flow(change_btn, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(change_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(change_btn, 7, 0);
+    lv_obj_remove_flag(change_btn, LV_OBJ_FLAG_SCROLLABLE);
+    box_text(change_btn, "Сменить сеть", &box_font_heading, BOX_COLORS_TEXT);
+    box_icon(change_btn, "next", BOX_SMALL, BOX_COLORS_TEXT);
+    lv_obj_add_event_cb(change_btn, on_wifi_change_clicked, LV_EVENT_CLICKED, NULL);
+    set_visible(ui.wifi_actions, false);
+
+    // Bottom dismiss handle (h=44, centered 44x4 #b4b6ba pill at y_ofs=+11)
+    lv_obj_t *dismiss = lv_button_create(ui.tile_settings);
+    lv_obj_remove_style_all(dismiss);
+    lv_obj_set_size(dismiss, SCREEN_W, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(dismiss, 0, SCREEN_H - BOX_SIZE_TOUCH);
+    lv_obj_remove_flag(dismiss, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(dismiss, on_dismiss_settings, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *handle = plain_box(dismiss, 44, 4);
+    lv_obj_set_style_radius(handle, 2, 0);
+    lv_obj_set_style_bg_color(handle, lv_color_hex(BOX_COLORS_MUTED), 0);
+    lv_obj_set_style_bg_opa(handle, LV_OPA_COVER, 0);
+    lv_obj_align(handle, LV_ALIGN_CENTER, 0, 11);
+    lv_obj_remove_flag(handle, LV_OBJ_FLAG_CLICKABLE);
+}
+
+static void build_overlays(lv_obj_t *parent)
+{
+    // --- Chat overlay ---
+    ui.chat_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
+    lv_obj_set_style_bg_color(ui.chat_overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
+    lv_obj_set_style_bg_opa(ui.chat_overlay, LV_OPA_COVER, 0);
+
+    lv_obj_t *chat_bar = plain_box(ui.chat_overlay, SCREEN_W, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(chat_bar, 0, 0);
+    lv_obj_set_style_pad_hor(chat_bar, 4, 0);
+    lv_obj_set_flex_flow(chat_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(chat_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(chat_bar, 3, 0);
+    make_icon_hit(chat_bar, "back", BOX_LARGE, BOX_COLORS_TEXT, on_close_overlay);
+    ui.chat_title_label = box_text(chat_bar, SESSION_META[0].title, &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_flex_grow(ui.chat_title_label, 1);
+    lv_obj_set_style_text_align(ui.chat_title_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ui.chat_title_label, LV_LABEL_LONG_MODE_DOTS);
+    ui.chat_wave_btn = make_icon_hit(chat_bar, "wave", BOX_REGULAR, BOX_COLORS_ACCENT, on_open_audio_info);
+
+    ui.chat_list = plain_box(ui.chat_overlay, SCREEN_W, SCREEN_H - BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.chat_list, 0, BOX_SIZE_TOUCH);
+    lv_obj_add_flag(ui.chat_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(ui.chat_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(ui.chat_list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_pad_hor(ui.chat_list, 12, 0);
+    lv_obj_set_style_pad_top(ui.chat_list, 4, 0);
+    lv_obj_set_style_pad_bottom(ui.chat_list, 6, 0);
+    lv_obj_set_flex_flow(ui.chat_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_gap(ui.chat_list, 7, 0);
+
+    ui.chat_footer = plain_box(ui.chat_overlay, SCREEN_W - 24, 46);
+    lv_obj_set_pos(ui.chat_footer, 12, SCREEN_H - 5 - 46);
+    set_visible(ui.chat_footer, false);
+
+    ui.chat_corner_wrap = plain_box(ui.chat_overlay, SCREEN_W, SCREEN_H);
+    lv_obj_set_pos(ui.chat_corner_wrap, 0, 0);
+    lv_obj_remove_flag(ui.chat_corner_wrap, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(ui.chat_corner_wrap, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    set_visible(ui.chat_overlay, false);
+
+    // --- Audio info overlay ---
+    ui.audio_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
+    lv_obj_set_style_bg_color(ui.audio_overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
+    lv_obj_set_style_bg_opa(ui.audio_overlay, LV_OPA_COVER, 0);
+
+    lv_obj_t *audio_bar = plain_box(ui.audio_overlay, SCREEN_W, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(audio_bar, 0, 0);
+    lv_obj_set_style_pad_left(audio_bar, 3, 0);
+    lv_obj_set_style_pad_right(audio_bar, 12, 0);
+    lv_obj_set_flex_flow(audio_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(audio_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(audio_bar, 5, 0);
+    make_icon_hit(audio_bar, "back", BOX_LARGE, BOX_COLORS_TEXT, on_close_overlay);
+    ui.audio_title_label = box_text(audio_bar, SESSION_META[0].title, &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_flex_grow(ui.audio_title_label, 1);
+    lv_label_set_long_mode(ui.audio_title_label, LV_LABEL_LONG_MODE_DOTS);
+
+    ui.audio_body = plain_box(ui.audio_overlay, SCREEN_W - 24, 188);
+    lv_obj_set_pos(ui.audio_body, 12, BOX_SIZE_TOUCH);
+    lv_obj_set_flex_flow(ui.audio_body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(ui.audio_body, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(ui.audio_body, 8, 0);
+
+    ui.audio_activate_btn = box_button(ui.audio_overlay, "Сделать активной", &box_font_control, BOX_PRIMARY);
+    lv_obj_set_size(ui.audio_activate_btn, SCREEN_W - 24, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.audio_activate_btn, 12, SCREEN_H - 8 - BOX_SIZE_TOUCH);
+    lv_obj_add_event_cb(ui.audio_activate_btn, on_make_session_active, LV_EVENT_CLICKED, NULL);
+    set_visible(ui.audio_activate_btn, false);
+    set_visible(ui.audio_overlay, false);
+
+    // --- Inbox overlay (multiple questions in one session) ---
+    ui.inbox_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
+    lv_obj_set_style_bg_color(ui.inbox_overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
+    lv_obj_set_style_bg_opa(ui.inbox_overlay, LV_OPA_COVER, 0);
+
+    lv_obj_t *inbox_bar = plain_box(ui.inbox_overlay, SCREEN_W, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(inbox_bar, 0, 0);
+    lv_obj_set_style_pad_left(inbox_bar, 3, 0);
+    lv_obj_set_style_pad_right(inbox_bar, 12, 0);
+    lv_obj_set_flex_flow(inbox_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(inbox_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(inbox_bar, 5, 0);
+    make_icon_hit(inbox_bar, "back", BOX_LARGE, BOX_COLORS_TEXT, on_close_overlay);
+    ui.inbox_title_label = box_text(inbox_bar, SESSION_META[1].title, &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_flex_grow(ui.inbox_title_label, 1);
+    lv_label_set_long_mode(ui.inbox_title_label, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_t *inbox_div = make_hairline(ui.inbox_overlay, SCREEN_W - 24);
+    lv_obj_set_pos(inbox_div, 12, BOX_SIZE_TOUCH);
+
+    ui.inbox_list = plain_box(ui.inbox_overlay, SCREEN_W, SCREEN_H - BOX_SIZE_TOUCH - 1);
+    lv_obj_set_pos(ui.inbox_list, 0, BOX_SIZE_TOUCH + 1);
+    lv_obj_add_flag(ui.inbox_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(ui.inbox_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(ui.inbox_list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_flex_flow(ui.inbox_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_gap(ui.inbox_list, 0, 0);
+    set_visible(ui.inbox_overlay, false);
+
+    // --- Request & Receipt overlay ---
+    ui.request_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
+    lv_obj_set_style_bg_color(ui.request_overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
+    lv_obj_set_style_bg_opa(ui.request_overlay, LV_OPA_COVER, 0);
+
+    lv_obj_t *req_bar = plain_box(ui.request_overlay, SCREEN_W, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(req_bar, 0, 0);
+    lv_obj_set_style_pad_left(req_bar, 3, 0);
+    lv_obj_set_style_pad_right(req_bar, 12, 0);
+    lv_obj_set_flex_flow(req_bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(req_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(req_bar, 5, 0);
+    make_icon_hit(req_bar, "back", BOX_LARGE, BOX_COLORS_TEXT, on_close_overlay);
+    ui.request_title_bar_label = box_text(req_bar, "Codex", &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_flex_grow(ui.request_title_bar_label, 1);
+    lv_label_set_long_mode(ui.request_title_bar_label, LV_LABEL_LONG_MODE_DOTS);
+
+    ui.request_later_btn = lv_button_create(req_bar);
+    lv_obj_remove_style_all(ui.request_later_btn);
+    lv_obj_set_size(ui.request_later_btn, 62, BOX_SIZE_TOUCH);
+    lv_obj_set_style_opa(ui.request_later_btn, LV_OPA_70, LV_STATE_PRESSED);
+    lv_obj_remove_flag(ui.request_later_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(ui.request_later_btn, on_close_overlay, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *later_lbl = box_text(ui.request_later_btn, "Позже", &box_font_label, BOX_COLORS_ACCENT);
+    lv_obj_center(later_lbl);
+
+    // Request body: clean prompt directly on canvas (NO grey card) + bottom decisions
+    ui.request_body = plain_box(ui.request_overlay, SCREEN_W, SCREEN_H - BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.request_body, 0, BOX_SIZE_TOUCH);
+
+    lv_obj_t *prompt_scroll = plain_box(ui.request_body, SCREEN_W - 24, 134);
+    lv_obj_set_pos(prompt_scroll, 12, 2);
+    lv_obj_add_flag(prompt_scroll, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(prompt_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(prompt_scroll, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_pad_top(prompt_scroll, 2, 0);
+    lv_obj_set_style_pad_bottom(prompt_scroll, 8, 0);
+    lv_obj_set_flex_flow(prompt_scroll, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_gap(prompt_scroll, 9, 0);
+
+    ui.request_prompt_title = box_title(prompt_scroll, "", &box_font_title, BOX_COLORS_TEXT);
+    lv_obj_set_width(ui.request_prompt_title, SCREEN_W - 24);
+    lv_obj_set_style_text_line_space(ui.request_prompt_title, -2, 0);
+    lv_label_set_long_mode(ui.request_prompt_title, LV_LABEL_LONG_MODE_WRAP);
+
+    ui.request_prompt_detail = box_text(prompt_scroll, "", &box_font_body, BOX_COLORS_MUTED);
+    lv_obj_set_width(ui.request_prompt_detail, SCREEN_W - 24);
+    lv_label_set_long_mode(ui.request_prompt_detail, LV_LABEL_LONG_MODE_WRAP);
+
+    ui.request_actions_wrap = plain_box(ui.request_body, SCREEN_W - 24, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.request_actions_wrap, 12, SCREEN_H - BOX_SIZE_TOUCH - 8 - BOX_SIZE_TOUCH);
+
+    // Receipt view: centered check + heading + muted caption + bottom full-width primary button
+    ui.request_receipt = plain_box(ui.request_overlay, SCREEN_W, SCREEN_H - BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.request_receipt, 0, BOX_SIZE_TOUCH);
+
+    lv_obj_t *rc_stack = plain_box(ui.request_receipt, SCREEN_W - 24, 136);
+    lv_obj_set_pos(rc_stack, 12, 0);
+    lv_obj_set_flex_flow(rc_stack, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(rc_stack, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(rc_stack, 6, 0);
+    box_icon(rc_stack, "check", BOX_REGULAR, BOX_COLORS_ACCENT);
+    ui.receipt_heading = box_text(rc_stack, "Готово", &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_width(ui.receipt_heading, SCREEN_W - 24);
+    lv_obj_set_style_text_align(ui.receipt_heading, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ui.receipt_heading, LV_LABEL_LONG_MODE_WRAP);
+    box_text(rc_stack, "Ответ отправлен", &box_font_body, BOX_COLORS_MUTED);
+
+    lv_obj_t *home_btn = box_button(ui.request_receipt, "На главный экран", &box_font_control, BOX_PRIMARY);
+    lv_obj_set_size(home_btn, SCREEN_W - 24, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(home_btn, 12, SCREEN_H - BOX_SIZE_TOUCH - 8 - BOX_SIZE_TOUCH);
+    lv_obj_add_event_cb(home_btn, on_go_home, LV_EVENT_CLICKED, NULL);
+    set_visible(ui.request_receipt, false);
+    set_visible(ui.request_overlay, false);
 }
 
 void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_demo_wifi_cb_t on_wifi_change)
@@ -750,17 +1619,35 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     ui.root = home_panel;
     ui.on_wifi_change = on_wifi_change;
     ui.last_minute = -1;
+    ui.last_volume_shown = -1;
     if (version != NULL) {
         strncpy(ui.firmware_version, version, sizeof(ui.firmware_version) - 1);
     }
 
-    // Horizontal 3-page swipe pager: Home <-> Sessions <-> Questions
-    ui.pager = lv_tileview_create(home_panel);
+    // Outer vertical tileview: row 0 = Settings (pulls down from top!), row 1 = Main screen
+    ui.vert_tv = lv_tileview_create(home_panel);
+    lv_obj_set_size(ui.vert_tv, SCREEN_W, SCREEN_H);
+    lv_obj_set_style_bg_opa(ui.vert_tv, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(ui.vert_tv, 0, 0);
+    lv_obj_set_scrollbar_mode(ui.vert_tv, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(ui.vert_tv, on_vert_changed, LV_EVENT_VALUE_CHANGED, NULL);
+
+    ui.tile_settings = lv_tileview_add_tile(ui.vert_tv, 0, 0, LV_DIR_BOTTOM);
+    ui.tile_main = lv_tileview_add_tile(ui.vert_tv, 0, 1, LV_DIR_TOP);
+    lv_obj_remove_flag(ui.tile_settings, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(ui.tile_main, LV_OBJ_FLAG_SCROLLABLE);
+    lv_tileview_set_tile_by_index(ui.vert_tv, 0, 1, LV_ANIM_OFF);
+
+    build_settings_tile();
+
+    // Inner horizontal 3-page swipe pager inside tile_main: Home <-> Sessions <-> Questions
+    ui.pager = lv_tileview_create(ui.tile_main);
     lv_obj_set_size(ui.pager, SCREEN_W, SCREEN_H);
     lv_obj_set_style_bg_opa(ui.pager, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(ui.pager, 0, 0);
     lv_obj_set_scrollbar_mode(ui.pager, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_event_cb(ui.pager, on_pager_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(ui.pager, on_pager_scroll, LV_EVENT_SCROLL, NULL);
 
     ui.tile_home = lv_tileview_add_tile(ui.pager, 0, 0, LV_DIR_RIGHT);
     ui.tile_sessions = lv_tileview_add_tile(ui.pager, 1, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
@@ -769,131 +1656,79 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     lv_obj_remove_flag(ui.tile_sessions, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(ui.tile_questions, LV_OBJ_FLAG_SCROLLABLE);
 
-    // --- Tile 0: Home ---
-    lv_obj_t *clock_btn = plain_box(ui.tile_home, 74, 34);
-    lv_obj_set_pos(clock_btn, 10, 2);
+    // --- Tile 0: Home (exact AgentHomeFlow layout) ---
+    lv_obj_t *sess_btn = plain_box(ui.tile_home, 105, 36);
+    lv_obj_set_pos(sess_btn, 12, 0);
+    lv_obj_add_flag(sess_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(sess_btn, on_go_sessions, LV_EVENT_CLICKED, NULL);
+    ui.home_session_label = box_text(sess_btn, "3 сессии", &box_font_label, BOX_COLORS_MUTED);
+    lv_obj_set_pos(ui.home_session_label, 0, 9);
+
+    lv_obj_t *clock_btn = plain_box(ui.tile_home, 72, 34);
+    lv_obj_set_pos(clock_btn, 124, 0);
     lv_obj_add_flag(clock_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(clock_btn, on_clock_clicked, LV_EVENT_CLICKED, NULL);
-    ui.clock_label = box_text(clock_btn, "Nearic", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_align(ui.clock_label, LV_ALIGN_LEFT_MID, 2, 0);
+    ui.home_clock_label = box_text(clock_btn, "--:--", &box_font_heading, BOX_COLORS_TEXT);
+    lv_obj_set_width(ui.home_clock_label, 72);
+    lv_obj_set_style_text_align(ui.home_clock_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(ui.home_clock_label, 0, 7);
 
-    lv_obj_t *gear_btn = box_icon_button_sized(ui.tile_home, "settings", BOX_SMALL, BOX_QUIET);
-    lv_obj_set_pos(gear_btn, 6, 38);
-    lv_obj_add_event_cb(gear_btn, on_open_settings, LV_EVENT_CLICKED, NULL);
+    ui.home_status_wrap = plain_box(ui.tile_home, 108, 32);
+    lv_obj_set_pos(ui.home_status_wrap, SCREEN_W - 12 - 108, 0);
 
-    ui.status_wrap = plain_box(ui.tile_home, 110, 26);
-    lv_obj_align(ui.status_wrap, LV_ALIGN_TOP_RIGHT, -12, 6);
-
-    ui.hero_img = lv_image_create(ui.tile_home);
-    lv_obj_align(ui.hero_img, LV_ALIGN_TOP_MID, 0, HERO_BASE_Y);
+    // Center hero slot (y=32..187, h=155): tap opens Sessions, swipe chains to pager/vert_tv
+    lv_obj_t *hero_btn = plain_box(ui.tile_home, 184, 155);
+    lv_obj_set_pos(hero_btn, (SCREEN_W - 184) / 2, 32);
+    lv_obj_add_flag(hero_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(hero_btn, on_go_sessions, LV_EVENT_CLICKED, NULL);
+    ui.hero_img = lv_image_create(hero_btn);
+    lv_obj_center(ui.hero_img);
+    lv_obj_remove_flag(ui.hero_img, LV_OBJ_FLAG_CLICKABLE);
     nearic_hero_player_init(ui.hero_img);
 
-    ui.orb_wrap = plain_box(ui.tile_home, 48, 104);
-    lv_obj_set_pos(ui.orb_wrap, 264, 52);
-    lv_obj_set_flex_flow(ui.orb_wrap, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(ui.orb_wrap, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(ui.orb_wrap, 8, 0);
+    // Right-edge orb layer (full-screen non-clickable so pulse rings & badges never clip)
+    ui.orb_wrap = plain_box(ui.tile_home, SCREEN_W, SCREEN_H);
+    lv_obj_set_pos(ui.orb_wrap, 0, 0);
+    lv_obj_remove_flag(ui.orb_wrap, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(ui.orb_wrap, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
 
-    ui.slot_wrap = plain_box(ui.tile_home, 296, 46);
-    lv_obj_set_pos(ui.slot_wrap, 12, 174);
+    // Bottom status bar (bottom: 5px, height: 46px -> y=189)
+    ui.slot_wrap = plain_box(ui.tile_home, SCREEN_W - 24, 46);
+    lv_obj_set_pos(ui.slot_wrap, 12, SCREEN_H - 5 - 46);
 
     // --- Tile 1: Sessions ---
-    lv_obj_t *s_title = box_text(ui.tile_sessions, "Сессии", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_pos(s_title, 14, 12);
-    ui.sessions_list = plain_box(ui.tile_sessions, 296, 174);
-    lv_obj_set_pos(ui.sessions_list, 12, 42);
+    build_page_headline(ui.tile_sessions, "Сессии", &ui.sessions_clock_label, &ui.sessions_status_wrap);
+    ui.sessions_list = plain_box(ui.tile_sessions, SCREEN_W, SCREEN_H - 36 - BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.sessions_list, 0, 36);
     lv_obj_add_flag(ui.sessions_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(ui.sessions_list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(ui.sessions_list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_pad_top(ui.sessions_list, 4, 0);
     lv_obj_set_flex_flow(ui.sessions_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(ui.sessions_list, 8, 0);
+    lv_obj_set_style_pad_gap(ui.sessions_list, 0, 0);
 
     // --- Tile 2: Questions ---
-    lv_obj_t *q_title = box_text(ui.tile_questions, "Вопросы", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_pos(q_title, 14, 12);
-    ui.questions_badge_wrap = plain_box(ui.tile_questions, 36, 24);
-    lv_obj_set_pos(ui.questions_badge_wrap, 96, 10);
-    ui.questions_list = plain_box(ui.tile_questions, 296, 174);
-    lv_obj_set_pos(ui.questions_list, 12, 42);
+    build_page_headline(ui.tile_questions, "Вопросы", &ui.questions_clock_label, &ui.questions_status_wrap);
+    ui.questions_list = plain_box(ui.tile_questions, SCREEN_W, SCREEN_H - 36 - BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.questions_list, 0, 36);
     lv_obj_add_flag(ui.questions_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(ui.questions_list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(ui.questions_list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_pad_top(ui.questions_list, 4, 0);
     lv_obj_set_flex_flow(ui.questions_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(ui.questions_list, 8, 0);
+    lv_obj_set_style_pad_gap(ui.questions_list, 0, 0);
 
-    // Persistent bottom page dots
-    ui.page_dots_wrap = plain_box(home_panel, 90, 22);
-    lv_obj_align(ui.page_dots_wrap, LV_ALIGN_BOTTOM_MID, 0, -1);
+    // Bottom page dots (hidden on Home, visible on Sessions & Questions)
+    ui.page_dots_wrap = plain_box(ui.tile_main, SCREEN_W, BOX_SIZE_TOUCH);
+    lv_obj_set_pos(ui.page_dots_wrap, 0, SCREEN_H - BOX_SIZE_TOUCH);
+    lv_obj_remove_flag(ui.page_dots_wrap, LV_OBJ_FLAG_CLICKABLE);
+    set_visible(ui.page_dots_wrap, false);
 
-    // --- Overlay: Chat ---
-    ui.chat_overlay = make_overlay_shell(home_panel, "Переписка", on_close_overlay);
-    ui.chat_corner_wrap = plain_box(ui.chat_overlay, 48, 48);
-    lv_obj_align(ui.chat_corner_wrap, LV_ALIGN_TOP_RIGHT, -6, 2);
-    ui.chat_list = plain_box(ui.chat_overlay, 296, 184);
-    lv_obj_set_pos(ui.chat_list, 12, 50);
-    lv_obj_add_flag(ui.chat_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(ui.chat_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(ui.chat_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_flex_flow(ui.chat_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(ui.chat_list, 8, 0);
-    ui.chat_footer = plain_box(ui.chat_overlay, 320, 46);
-    lv_obj_set_pos(ui.chat_footer, 0, 192);
-    set_visible(ui.chat_footer, false);
-
-    // --- Overlay: Request & Receipt ---
-    ui.request_overlay = make_overlay_shell(home_panel, "Вопрос", on_close_overlay);
-    ui.request_body = plain_box(ui.request_overlay, SCREEN_W, 190);
-    lv_obj_set_pos(ui.request_body, 0, 48);
-
-    lv_obj_t *qcard = box_card(ui.request_body);
-    lv_obj_set_pos(qcard, 12, 4);
-    lv_obj_set_size(qcard, 296, 118);
-    lv_obj_set_style_pad_all(qcard, 14, 0);
-    lv_obj_set_flex_flow(qcard, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(qcard, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_gap(qcard, 6, 0);
-    ui.request_title = box_text(qcard, "", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_width(ui.request_title, 268);
-    lv_label_set_long_mode(ui.request_title, LV_LABEL_LONG_MODE_WRAP);
-    ui.request_detail = box_text(qcard, "", &box_font_body, BOX_COLORS_MUTED);
-    lv_obj_set_width(ui.request_detail, 268);
-    lv_label_set_long_mode(ui.request_detail, LV_LABEL_LONG_MODE_WRAP);
-
-    ui.request_actions_wrap = plain_box(ui.request_body, 296, 52);
-    lv_obj_set_pos(ui.request_actions_wrap, 12, 132);
-
-    ui.request_receipt = plain_box(ui.request_overlay, SCREEN_W, 190);
-    lv_obj_set_pos(ui.request_receipt, 0, 48);
-    lv_obj_set_flex_flow(ui.request_receipt, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(ui.request_receipt, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(ui.request_receipt, 12, 0);
-    box_icon(ui.request_receipt, "check", BOX_LARGE, BOX_COLORS_ACCENT);
-    ui.receipt_label = box_text(ui.request_receipt, "Готово", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_width(ui.receipt_label, 280);
-    lv_obj_set_style_text_align(ui.receipt_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(ui.receipt_label, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_t *done_btn = box_button(ui.request_receipt, "Готово", &box_font_control, BOX_TINTED);
-    lv_obj_set_width(done_btn, 148);
-    lv_obj_add_event_cb(done_btn, on_close_overlay, LV_EVENT_CLICKED, NULL);
-    set_visible(ui.request_receipt, false);
-
-    // --- Overlay: Settings ---
-    ui.settings_overlay = make_overlay_shell(home_panel, "Настройки", on_close_overlay);
-    box_volume_create(&ui.settings_volume, ui.settings_overlay, &box_font_control, on_volume_adjust, NULL);
-    lv_obj_set_pos(ui.settings_volume.card, 12, 54);
-    lv_obj_set_width(ui.settings_volume.card, 296);
-
-    if (on_wifi_change != NULL) {
-        lv_obj_t *wifi_btn = box_button(ui.settings_overlay, "Сменить сеть Wi-Fi", &box_font_control, BOX_SECONDARY);
-        lv_obj_set_pos(wifi_btn, 12, 162);
-        lv_obj_set_width(wifi_btn, 296);
-        lv_obj_add_event_cb(wifi_btn, on_wifi_clicked, LV_EVENT_CLICKED, NULL);
-    }
-    ui.settings_meta = box_text(ui.settings_overlay, "", &box_font_label, BOX_COLORS_MUTED);
-    lv_obj_align(ui.settings_meta, LV_ALIGN_BOTTOM_MID, 0, -6);
+    // Overlays live inside tile_main (so swiping down from header pulls Settings over any screen)
+    build_overlays(ui.tile_main);
 
     ui.effective_mode = NEARIC_DEMO_MODE_IDLE;
-    refresh_connection_badge();
+    refresh_connection_badges();
     update_hero_pose_and_motion(ui.effective_mode, false);
     rebuild_home_dynamic();
     rebuild_page_dots();
@@ -913,17 +1748,19 @@ void nearic_demo_ui_set_connection(nearic_registration_phase_t phase, bool servi
     const bool online = service_reachable && next != NEARIC_DEMO_MODE_OFFLINE;
     if (mode_changed || online != ui.last_rendered_online) {
         ui.effective_mode = next;
-        refresh_connection_badge();
+        refresh_connection_badges();
         if (mode_changed) {
             update_hero_pose_and_motion(ui.effective_mode, nearic_audio_player_is_playing());
             rebuild_home_dynamic();
             rebuild_page_dots();
             rebuild_sessions();
+            rebuild_questions();
         }
     }
 }
 
 void nearic_demo_ui_hide_overlays(void)
 {
+    close_settings_sheet(false);
     show_overlay(OVERLAY_NONE);
 }
