@@ -20,6 +20,8 @@ typedef struct {
     const char *renew_registration_code;
     const nearic_volume_change_t *volume_change;
     const nearic_demo_answer_t *demo_answer;
+    uint32_t demo_revision;
+    uint32_t demo_wait_ms;
     bool (*can_update)(void *context);
     void *context;
 } nearic_service_sync_input_t;

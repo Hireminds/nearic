@@ -22,6 +22,8 @@
 enum {
     SERVICE_POLL_MS = 2000,
     SERVICE_DEMO_POLL_MS = 350,
+    SERVICE_DEMO_FAST_POLL_MS = 50,
+    SERVICE_DEMO_LONG_POLL_MS = 3500,
     SERVICE_RETRY_LIMIT_MS = 30000,
     SERVICE_STACK_BYTES = 16384,
 };
@@ -171,11 +173,15 @@ static void poll_service(void *context)
     bool time_verified = false;
     bool grant_rejected = false;
     bool volume_negotiated = false;
+    bool registered_once = false;
+    uint32_t last_demo_revision = 0;
     unsigned delay_ms = SERVICE_POLL_MS;
 
     while (true) {
         service_link_t current = read_link();
         if (!current.online || grant_rejected) {
+            registered_once = false;
+            last_demo_revision = 0;
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
@@ -203,6 +209,7 @@ static void poll_service(void *context)
 
         const int64_t started = esp_timer_get_time();
         nearic_registration_t registration = {0};
+        bool demo_changed = false;
         latest_link = read_link();
         if (error == ESP_OK && latest_link.online && latest_link.generation == current.generation) {
             nearic_join_step(&observer, NEARIC_JOIN_CODE);
@@ -211,6 +218,8 @@ static void poll_service(void *context)
             const bool sending_volume = volume_negotiated && nearic_audio_volume_prepare(&volume_change);
             nearic_demo_answer_t demo_answer = {0};
             const bool sending_demo_answer = nearic_demo_runtime_prepare_answer(&demo_answer);
+            const bool allow_long_poll = registered_once && !sending_volume && !sending_demo_answer &&
+                result == NULL && current.renewal[0] == '\0';
             update_context_t update = { .generation = current.generation, .ota = &ota };
             nearic_service_sync_input_t input = {
                 .capabilities = capabilities,
@@ -219,6 +228,8 @@ static void poll_service(void *context)
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
                 .volume_change = sending_volume ? &volume_change : NULL,
                 .demo_answer = sending_demo_answer ? &demo_answer : NULL,
+                .demo_revision = last_demo_revision,
+                .demo_wait_ms = allow_long_poll ? SERVICE_DEMO_LONG_POLL_MS : 0,
                 .can_update = can_update,
                 .context = &update,
             };
@@ -242,6 +253,9 @@ static void poll_service(void *context)
                     if (sending_demo_answer) {
                         nearic_demo_runtime_ack_answer(demo_answer.question_id);
                     }
+                    const uint32_t next_demo_rev = output.demo_state.active ? output.demo_state.revision : 0;
+                    demo_changed = next_demo_rev != last_demo_revision;
+                    last_demo_revision = next_demo_rev;
                     nearic_demo_runtime_receive(&output.demo_state, &endpoint);
                     nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
                 }
@@ -277,7 +291,14 @@ static void poll_service(void *context)
         explicit_bzero(&registration, sizeof(registration));
 
         if (error == ESP_OK) {
-            delay_ms = is_registered ? SERVICE_DEMO_POLL_MS : SERVICE_POLL_MS;
+            registered_once = is_registered;
+            if (is_registered) {
+                const int64_t elapsed_ms = (esp_timer_get_time() - started) / 1000;
+                delay_ms = (demo_changed || elapsed_ms >= 250)
+                    ? SERVICE_DEMO_FAST_POLL_MS : SERVICE_DEMO_POLL_MS;
+            } else {
+                delay_ms = SERVICE_POLL_MS;
+            }
         } else if (delay_ms < SERVICE_RETRY_LIMIT_MS) {
             delay_ms *= 2;
             if (delay_ms > SERVICE_RETRY_LIMIT_MS) {
