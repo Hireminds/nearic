@@ -639,6 +639,9 @@ static void on_decision_clicked(lv_event_t *event)
 static void on_pager_changed(lv_event_t *event)
 {
     (void)event;
+    if (ui.root == NULL || lv_obj_has_flag(ui.root, LV_OBJ_FLAG_HIDDEN) || ui.pager == NULL) {
+        return;
+    }
     lv_obj_t *active = lv_tileview_get_tile_active(ui.pager);
     int next_page = 0;
     if (active == ui.tile_sessions) next_page = 1;
@@ -654,12 +657,18 @@ static void on_pager_changed(lv_event_t *event)
 static void on_pager_scroll(lv_event_t *event)
 {
     (void)event;
+    if (ui.root == NULL || lv_obj_has_flag(ui.root, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
     update_page_dots_position();
 }
 
 static void on_vert_changed(lv_event_t *event)
 {
     (void)event;
+    if (ui.root == NULL || lv_obj_has_flag(ui.root, LV_OBJ_FLAG_HIDDEN) || ui.vert_tv == NULL) {
+        return;
+    }
     lv_obj_t *active = lv_tileview_get_tile_active(ui.vert_tv);
     const bool now_open = (active == ui.tile_settings);
     if (now_open && !ui.settings_open) {
@@ -1749,18 +1758,23 @@ void nearic_demo_ui_set_connection(nearic_registration_phase_t phase, bool servi
     if (mode_changed || online != ui.last_rendered_online) {
         ui.effective_mode = next;
         refresh_connection_badges();
-        if (mode_changed) {
-            update_hero_pose_and_motion(ui.effective_mode, nearic_audio_player_is_playing());
-            rebuild_home_dynamic();
-            rebuild_page_dots();
-            rebuild_sessions();
-            rebuild_questions();
+        update_hero_pose_and_motion(ui.effective_mode, nearic_audio_player_is_playing());
+        rebuild_home_dynamic();
+        rebuild_page_dots();
+        rebuild_sessions();
+        rebuild_questions();
+        if (ui.overlay == OVERLAY_CHAT) {
+            rebuild_chat();
         }
     }
 }
 
 void nearic_demo_ui_hide_overlays(void)
 {
-    close_settings_sheet(false);
-    show_overlay(OVERLAY_NONE);
+    if (ui.settings_open && ui.vert_tv != NULL) {
+        close_settings_sheet(false);
+    }
+    if (ui.overlay != OVERLAY_NONE) {
+        show_overlay(OVERLAY_NONE);
+    }
 }

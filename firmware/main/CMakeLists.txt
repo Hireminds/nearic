@@ -4,7 +4,7 @@ idf_component_register(
          "device_https.c" "device_bootstrap.c" "service_sync.c" "update.c" "update_journal.c" "update_download.c"
          "clock_sync.c" "roughtime_packet.c" "registration.c" "json_object.c" "service_runtime.c" "service_status.c"
          "usb_preparation.c" "station_usb_tx.c" "station_measurement.c" "audio_volume.c" "volume_state.c" "volume_wire.c"
-         "audio_player.c" "demo_wire.c" "demo_runtime.c" "demo_ui.c" "hero_clips.c" "hero_player.c"
+         "audio_player.c" "demo_wire.c" "demo_runtime.c" "demo_ui.c" "hero_clips.c" "hero_player.c" "lvgl_mem.c"
          "box_ui/box_ui.c" "box_ui/volume.c"
          "box_ui/box_font_badge.c" "box_ui/box_font_body.c" "box_ui/box_font_control.c"
          "box_ui/box_font_heading.c" "box_ui/box_font_label.c" "box_ui/box_font_title.c"
@@ -16,6 +16,10 @@ idf_component_register(
                   json lwip mbedtls nvs_flash
     EMBED_FILES "setup/index.html" "setup/setup.css" "setup/setup.js"
 )
+
+if(CONFIG_LV_USE_CUSTOM_MALLOC)
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--undefined=lv_mem_init")
+endif()
 
 if(NEARIC_PILOT_PROFILE)
     configure_file("${NEARIC_PILOT_PROFILE}" "${CMAKE_CURRENT_BINARY_DIR}/nearic_pilot_profile.h" COPYONLY)
