@@ -11,7 +11,7 @@
 #include "box_ui/volume.h"
 #include "demo_runtime.h"
 #include "esp_timer.h"
-#include "hero_poses.h"
+#include "hero_player.h"
 
 LV_FONT_DECLARE(box_font_badge)
 LV_FONT_DECLARE(box_font_body)
@@ -200,79 +200,9 @@ static uint8_t compute_question_count(nearic_demo_mode_t mode)
     return 0;
 }
 
-static void hero_y_anim_cb(void *var, int32_t value)
-{
-    lv_obj_set_y((lv_obj_t *)var, value);
-}
-
 static void update_hero_pose_and_motion(nearic_demo_mode_t mode, bool audio_playing)
 {
-    nearic_hero_pose_t pose = NEARIC_HERO_SLEEP;
-    int32_t amp = 3;
-    uint32_t period = 2400;
-
-    if (audio_playing) {
-        pose = NEARIC_HERO_SPEAK;
-        amp = 4;
-        period = 900;
-    } else {
-        switch (mode) {
-        case NEARIC_DEMO_MODE_LISTEN:
-            pose = NEARIC_HERO_LISTEN;
-            amp = 3;
-            period = 1400;
-            break;
-        case NEARIC_DEMO_MODE_WORK:
-            pose = NEARIC_HERO_WORK;
-            amp = 2;
-            period = 1100;
-            break;
-        case NEARIC_DEMO_MODE_SPEAK:
-            pose = NEARIC_HERO_SPEAK;
-            amp = 4;
-            period = 900;
-            break;
-        case NEARIC_DEMO_MODE_ASK:
-        case NEARIC_DEMO_MODE_BUSY:
-            pose = NEARIC_HERO_ASK;
-            amp = 5;
-            period = 1200;
-            break;
-        case NEARIC_DEMO_MODE_ALERT:
-            pose = NEARIC_HERO_ALERT;
-            amp = 5;
-            period = 650;
-            break;
-        case NEARIC_DEMO_MODE_OFFLINE:
-            pose = NEARIC_HERO_OFFLINE;
-            amp = 0;
-            period = 0;
-            break;
-        case NEARIC_DEMO_MODE_IDLE:
-        default:
-            pose = NEARIC_HERO_SLEEP;
-            amp = 3;
-            period = 2600;
-            break;
-        }
-    }
-
-    lv_image_set_src(ui.hero_img, nearic_hero_pose_image(pose));
-    lv_anim_delete(ui.hero_img, hero_y_anim_cb);
-    if (amp > 0 && period > 0) {
-        lv_anim_t a;
-        lv_anim_init(&a);
-        lv_anim_set_var(&a, ui.hero_img);
-        lv_anim_set_exec_cb(&a, hero_y_anim_cb);
-        lv_anim_set_values(&a, HERO_BASE_Y - amp, HERO_BASE_Y + amp);
-        lv_anim_set_duration(&a, period / 2);
-        lv_anim_set_reverse_duration(&a, period / 2);
-        lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
-        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-        lv_anim_start(&a);
-    } else {
-        lv_obj_set_y(ui.hero_img, HERO_BASE_Y);
-    }
+    nearic_hero_player_set_state(mode, audio_playing);
 }
 
 static void refresh_connection_badge(void)
@@ -748,6 +678,9 @@ static void ui_tick(lv_timer_t *timer)
         return;
     }
 
+    if (ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
+        nearic_hero_player_tick();
+    }
     update_clock();
 
     // Sync demo state from network runtime
@@ -852,8 +785,8 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     lv_obj_align(ui.status_wrap, LV_ALIGN_TOP_RIGHT, -12, 6);
 
     ui.hero_img = lv_image_create(ui.tile_home);
-    lv_image_set_src(ui.hero_img, nearic_hero_pose_image(NEARIC_HERO_SLEEP));
     lv_obj_align(ui.hero_img, LV_ALIGN_TOP_MID, 0, HERO_BASE_Y);
+    nearic_hero_player_init(ui.hero_img);
 
     ui.orb_wrap = plain_box(ui.tile_home, 48, 104);
     lv_obj_set_pos(ui.orb_wrap, 264, 52);
@@ -968,7 +901,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     rebuild_questions();
     rebuild_request(false, NULL);
 
-    lv_timer_create(ui_tick, 80, NULL);
+    lv_timer_create(ui_tick, 35, NULL);
 }
 
 void nearic_demo_ui_set_connection(nearic_registration_phase_t phase, bool service_reachable)
