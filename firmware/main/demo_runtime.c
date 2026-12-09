@@ -20,7 +20,6 @@ static nearic_demo_state_t current_state;
 static nearic_demo_answer_t pending_answer;
 static uint32_t last_seen_revision;
 static uint32_t last_played_audio_revision;
-static uint32_t last_audio_state_revision;
 static char last_played_audio_path[sizeof(((nearic_demo_state_t *)0)->audio_path)];
 
 void nearic_demo_runtime_init(void)
@@ -66,7 +65,6 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
     char audio_path[sizeof(state->audio_path)] = {0};
     uint32_t audio_rev = 0;
     uint32_t prev_audio_rev = 0;
-    uint32_t prev_audio_state_rev = 0;
     char prev_audio_path[sizeof(state->audio_path)] = {0};
 
     xSemaphoreTake(demo_lock, portMAX_DELAY);
@@ -81,13 +79,11 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
         // Publish state with has_audio=true immediately so UI navigates if needed, while
         // demo_ui keeps the voice wave hidden until audio_worker begins actual playback.
         prev_audio_rev = last_played_audio_revision;
-        prev_audio_state_rev = last_audio_state_revision;
         memcpy(prev_audio_path, last_played_audio_path, sizeof(prev_audio_path));
         should_fetch_audio = true;
         audio_rev = state->audio_revision;
         memcpy(audio_path, state->audio_path, sizeof(audio_path));
         last_played_audio_revision = audio_rev;
-        last_audio_state_revision = state->revision;
         memcpy(last_played_audio_path, audio_path, sizeof(last_played_audio_path));
         last_seen_revision = state->revision;
         current_state = *state;
@@ -97,10 +93,7 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
             should_stop_audio = true;
         }
         nearic_demo_state_t published = *state;
-        published.has_audio = state->active &&
-            state->audio_revision != 0 &&
-            state->audio_revision == last_played_audio_revision &&
-            state->revision == last_audio_state_revision;
+        published.has_audio = state->active && state->audio_path[0] != '\0';
         current_state = published;
         if (state->active) {
             last_seen_revision = state->revision;
@@ -121,7 +114,6 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
         } else {
             last_seen_revision = 0;
             last_played_audio_revision = 0;
-            last_audio_state_revision = 0;
             last_played_audio_path[0] = '\0';
         }
     }
@@ -143,7 +135,6 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
             if (!stream.started && http_status != 404) {
                 xSemaphoreTake(demo_lock, portMAX_DELAY);
                 last_played_audio_revision = prev_audio_rev;
-                last_audio_state_revision = prev_audio_state_rev;
                 memcpy(last_played_audio_path, prev_audio_path, sizeof(last_played_audio_path));
                 xSemaphoreGive(demo_lock);
             }
