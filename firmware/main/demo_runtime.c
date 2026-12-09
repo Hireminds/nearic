@@ -20,6 +20,8 @@ static nearic_demo_state_t current_state;
 static nearic_demo_answer_t pending_answer;
 static uint32_t last_seen_revision;
 static uint32_t last_played_audio_revision;
+static uint32_t last_audio_state_revision;
+static char last_played_audio_path[sizeof(((nearic_demo_state_t *)0)->audio_path)];
 
 void nearic_demo_runtime_init(void)
 {
@@ -43,32 +45,50 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
 
     xSemaphoreTake(demo_lock, portMAX_DELAY);
     const bool rev_changed = state->active && state->revision != last_seen_revision;
-    if (!state->active && current_state.active) {
-        should_stop_audio = true;
-    }
-    current_state = *state;
-    if (state->active) {
-        last_seen_revision = state->revision;
-        if (state->audio_revision > last_played_audio_revision && state->audio_path[0] != '\0') {
-            should_fetch_audio = true;
-            audio_rev = state->audio_revision;
-            memcpy(audio_path, state->audio_path, sizeof(audio_path));
-        } else if (rev_changed) {
-            if (state->mode == NEARIC_DEMO_MODE_IDLE || state->mode == NEARIC_DEMO_MODE_OFFLINE) {
-                should_stop_audio = true;
-            } else if (state->mode == NEARIC_DEMO_MODE_LISTEN) {
-                play_chime = true;
-                chime = NEARIC_CHIME_LISTEN;
-            } else if (state->mode == NEARIC_DEMO_MODE_ASK) {
-                play_chime = true;
-                chime = NEARIC_CHIME_ASK;
-            } else if (state->mode == NEARIC_DEMO_MODE_ALERT) {
-                play_chime = true;
-                chime = NEARIC_CHIME_ALERT;
-            }
-        }
+    const bool has_new_audio = state->active &&
+        state->audio_revision != 0 &&
+        state->audio_path[0] != '\0' &&
+        (state->audio_revision != last_played_audio_revision ||
+         strcmp(state->audio_path, last_played_audio_path) != 0);
+
+    if (has_new_audio && endpoint != NULL) {
+        // Hold off publishing SPEAK state until PCM is downloaded so the voice wave
+        // never appears ahead of actual speech output.
+        should_fetch_audio = true;
+        audio_rev = state->audio_revision;
+        memcpy(audio_path, state->audio_path, sizeof(audio_path));
     } else {
-        last_seen_revision = 0;
+        if (!state->active && current_state.active) {
+            should_stop_audio = true;
+        }
+        nearic_demo_state_t published = *state;
+        published.has_audio = state->active &&
+            state->audio_revision != 0 &&
+            state->audio_revision == last_played_audio_revision &&
+            state->revision == last_audio_state_revision;
+        current_state = published;
+        if (state->active) {
+            last_seen_revision = state->revision;
+            if (rev_changed) {
+                if (state->mode == NEARIC_DEMO_MODE_LISTEN) {
+                    play_chime = true;
+                    chime = NEARIC_CHIME_LISTEN;
+                } else if (state->mode == NEARIC_DEMO_MODE_ASK) {
+                    play_chime = true;
+                    chime = NEARIC_CHIME_ASK;
+                } else if (state->mode == NEARIC_DEMO_MODE_ALERT) {
+                    play_chime = true;
+                    chime = NEARIC_CHIME_ALERT;
+                } else if (state->mode != NEARIC_DEMO_MODE_SPEAK) {
+                    should_stop_audio = true;
+                }
+            }
+        } else {
+            last_seen_revision = 0;
+            last_played_audio_revision = 0;
+            last_audio_state_revision = 0;
+            last_played_audio_path[0] = '\0';
+        }
     }
     xSemaphoreGive(demo_lock);
 
@@ -80,12 +100,26 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
         if (err == ESP_OK && pcm != NULL && pcm_len >= 2) {
             xSemaphoreTake(demo_lock, portMAX_DELAY);
             last_played_audio_revision = audio_rev;
+            last_audio_state_revision = state->revision;
+            memcpy(last_played_audio_path, audio_path, sizeof(last_played_audio_path));
+            last_seen_revision = state->revision;
+            current_state = *state;
+            current_state.has_audio = true;
             xSemaphoreGive(demo_lock);
             ESP_LOGI(tag, "Playing demo PCM audio (%u bytes, rev=%" PRIu32 ")", (unsigned)pcm_len, audio_rev);
             nearic_audio_player_play_pcm(pcm, pcm_len);
         } else {
             ESP_LOGW(tag, "Demo audio fetch failed: %s (http=%d)", esp_err_to_name(err), http_status);
             free(pcm);
+            if (http_status == 404) {
+                xSemaphoreTake(demo_lock, portMAX_DELAY);
+                last_played_audio_revision = audio_rev;
+                memcpy(last_played_audio_path, audio_path, sizeof(last_played_audio_path));
+                last_seen_revision = state->revision;
+                current_state = *state;
+                current_state.has_audio = false;
+                xSemaphoreGive(demo_lock);
+            }
         }
     } else if (should_stop_audio) {
         nearic_audio_player_stop();

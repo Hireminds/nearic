@@ -182,6 +182,9 @@ static struct {
     nearic_demo_mode_t effective_mode;
     bool local_cycle_active;
     nearic_demo_mode_t local_cycle_mode;
+    bool stopped_speak_active;
+    uint32_t stopped_speak_revision;
+    bool pending_voice_stop_ui;
     uint8_t clock_tap_count;
     int64_t clock_tap_window_us;
     char answered_question_id[65];
@@ -261,6 +264,78 @@ static lv_obj_t *make_row_divider(lv_obj_t *parent)
     return wrap;
 }
 
+// Live 6-bar voice-session wave icon matching agent-home.css (@keyframes agent-voice-wave, 960 ms).
+static const uint8_t WAVE_BASE_H[6] = {3, 10, 17, 12, 9, 3};
+static const uint16_t WAVE_KF_T[6] = {0, 211, 442, 653, 806, 960};
+static const uint8_t WAVE_KF_PCT[6][6] = {
+    {100, 40,  90, 46, 26, 100},
+    {100, 60,  45, 64, 46, 100},
+    {100, 26,  72, 30, 40, 100},
+    {100, 48, 100, 56, 22, 100},
+    {100, 32,  48, 64, 48, 100},
+    {100, 40,  90, 46, 26, 100},
+};
+
+static void live_wave_apply_phase(lv_obj_t *wrap, uint32_t phase_ms)
+{
+    if (wrap == NULL) return;
+    const uint32_t t = phase_ms % 960U;
+    int seg = 0;
+    while (seg < 4 && t >= WAVE_KF_T[seg + 1]) {
+        ++seg;
+    }
+    const uint32_t dt = (uint32_t)(WAVE_KF_T[seg + 1] - WAVE_KF_T[seg]);
+    const uint32_t num = dt > 0 ? ((t - WAVE_KF_T[seg]) * 256U) / dt : 0U;
+    // Smoothstep ease-in-out approximation in [0..256]: 3x^2 - 2x^3
+    const uint32_t s = (num * num * (768U - 2U * num)) >> 16;
+
+    const uint32_t count = lv_obj_get_child_count(wrap);
+    for (uint32_t i = 0; i < count && i < 6; ++i) {
+        lv_obj_t *bar = lv_obj_get_child(wrap, (int32_t)i);
+        if (bar == NULL) continue;
+        const int32_t p0 = WAVE_KF_PCT[seg][i];
+        const int32_t p1 = WAVE_KF_PCT[seg + 1][i];
+        const int32_t pct = p0 + (((p1 - p0) * (int32_t)s) >> 8);
+        int32_t h = (18 * pct + 50) / 100;
+        if (h > WAVE_BASE_H[i]) h = WAVE_BASE_H[i];
+        if (h < 2) h = 2;
+        lv_obj_set_height(bar, h);
+    }
+}
+
+static void live_wave_anim_cb(void *var, int32_t value)
+{
+    live_wave_apply_phase((lv_obj_t *)var, (uint32_t)value);
+}
+
+static lv_obj_t *make_live_wave(lv_obj_t *parent, uint32_t color, bool animate)
+{
+    lv_obj_t *wrap = plain_box(parent, 18, 18);
+    lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(wrap, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(wrap, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(wrap, 1, 0);
+    for (int i = 0; i < 6; ++i) {
+        lv_obj_t *bar = plain_box(wrap, 2, WAVE_BASE_H[i]);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(color), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    }
+    if (animate) {
+        live_wave_apply_phase(wrap, 0);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, wrap);
+        lv_anim_set_values(&a, 0, 960);
+        lv_anim_set_duration(&a, 960);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_exec_cb(&a, live_wave_anim_cb);
+        lv_anim_start(&a);
+    }
+    return wrap;
+}
+
 static const nearic_demo_question_t *question_for_slot(int slot)
 {
     if (slot == 0) {
@@ -283,6 +358,14 @@ static const nearic_demo_question_t *current_question(void)
 static nearic_demo_mode_t compute_effective_mode(void)
 {
     if (ui.state.active) {
+        if (ui.state.mode == NEARIC_DEMO_MODE_SPEAK) {
+            if (ui.stopped_speak_active && ui.stopped_speak_revision == ui.state.revision) {
+                return NEARIC_DEMO_MODE_IDLE;
+            }
+            if (ui.state.has_audio && !nearic_audio_player_is_playing()) {
+                return NEARIC_DEMO_MODE_IDLE;
+            }
+        }
         return ui.state.mode;
     }
     if (ui.local_cycle_active) {
@@ -572,15 +655,15 @@ static void on_stop_voice(lv_event_t *event)
 {
     (void)event;
     nearic_audio_player_stop();
+    if (ui.state.active) {
+        ui.stopped_speak_active = true;
+        ui.stopped_speak_revision = ui.state.revision;
+    }
     if (ui.local_cycle_active && ui.local_cycle_mode == NEARIC_DEMO_MODE_SPEAK) {
         ui.local_cycle_mode = NEARIC_DEMO_MODE_IDLE;
-        ui.effective_mode = compute_effective_mode();
-        update_hero_pose_and_motion(ui.effective_mode, false);
     }
-    rebuild_home_dynamic();
-    if (ui.overlay == OVERLAY_CHAT) {
-        rebuild_chat();
-    }
+    // Defer container rebuild to the next ui_tick so we never destroy bar.stop inside its own click callback.
+    ui.pending_voice_stop_ui = true;
 }
 
 static void on_clock_clicked(lv_event_t *event)
@@ -792,9 +875,14 @@ static void rebuild_home_dynamic(void)
         ui.home_voice_created = true;
         lv_obj_set_width(ui.home_voice_bar.row, 296);
         lv_obj_center(ui.home_voice_bar.row);
+        lv_obj_set_ext_click_area(ui.home_voice_bar.stop, 8);
         lv_obj_add_event_cb(ui.home_voice_bar.open, on_open_active_chat, LV_EVENT_CLICKED, NULL);
         lv_obj_add_event_cb(ui.home_voice_bar.stop, on_stop_voice, LV_EVENT_CLICKED, NULL);
-        if (!audio_playing) {
+        if (audio_playing) {
+            uint8_t levels[BOX_VOICE_BARS];
+            nearic_audio_player_get_levels(levels);
+            box_voice_bar_set_levels(&ui.home_voice_bar, levels);
+        } else {
             box_voice_bar_set_playing(&ui.home_voice_bar, true);
         }
     } else if (mode == NEARIC_DEMO_MODE_BUSY) {
@@ -859,7 +947,7 @@ static void add_session_row(int session_idx, const char *status_text, uint8_t un
     lv_obj_set_style_pad_gap(title_row, 6, 0);
     lv_obj_remove_flag(title_row, LV_OBJ_FLAG_CLICKABLE);
     if (is_active) {
-        box_icon(title_row, "wave", BOX_REGULAR, online ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED);
+        make_live_wave(title_row, online ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED, online);
     }
     lv_obj_t *title_lbl = box_text(title_row, SESSION_META[session_idx].title, &box_font_heading, BOX_COLORS_TEXT);
     lv_obj_set_flex_grow(title_lbl, 1);
@@ -1032,8 +1120,9 @@ static void rebuild_chat(void)
 
     lv_label_set_text(ui.chat_title_label, SESSION_META[sess].title);
     lv_obj_clean(ui.chat_wave_btn);
-    lv_obj_t *wave_ic = box_icon(ui.chat_wave_btn, "wave", BOX_REGULAR,
-                                 (is_active && online) ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED);
+    lv_obj_t *wave_ic = make_live_wave(ui.chat_wave_btn,
+                                       (is_active && online) ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED,
+                                       is_active && online);
     if (wave_ic != NULL) lv_obj_center(wave_ic);
 
     const uint8_t qcount = compute_question_count(ui.effective_mode);
@@ -1099,8 +1188,13 @@ static void rebuild_chat(void)
         ui.chat_voice_created = true;
         lv_obj_set_width(ui.chat_voice_bar.row, 296);
         lv_obj_center(ui.chat_voice_bar.row);
+        lv_obj_set_ext_click_area(ui.chat_voice_bar.stop, 8);
         lv_obj_add_event_cb(ui.chat_voice_bar.stop, on_stop_voice, LV_EVENT_CLICKED, NULL);
-        if (!audio_playing) {
+        if (audio_playing) {
+            uint8_t levels[BOX_VOICE_BARS];
+            nearic_audio_player_get_levels(levels);
+            box_voice_bar_set_levels(&ui.chat_voice_bar, levels);
+        } else {
             box_voice_bar_set_playing(&ui.chat_voice_bar, true);
         }
     } else {
@@ -1260,6 +1354,8 @@ static void ui_tick(lv_timer_t *timer)
     if (active_changed || rev_changed) {
         ui.state = scratch_state;
         ui.rendered_revision = scratch_state.active ? scratch_state.revision : 0;
+        ui.stopped_speak_active = false;
+        ui.pending_voice_stop_ui = false;
         if (scratch_state.active) {
             ui.local_cycle_active = false;
             if (scratch_state.has_question && strcmp(ui.answered_question_id, scratch_state.question.id) != 0) {
@@ -1285,10 +1381,13 @@ static void ui_tick(lv_timer_t *timer)
     }
 
     const bool playing = nearic_audio_player_is_playing();
-    if (playing != ui.last_audio_playing) {
+    if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui) {
+        ui.pending_voice_stop_ui = false;
         ui.last_audio_playing = playing;
+        ui.effective_mode = compute_effective_mode();
         update_hero_pose_and_motion(ui.effective_mode, playing);
         rebuild_home_dynamic();
+        rebuild_sessions();
         if (ui.overlay == OVERLAY_CHAT) {
             rebuild_chat();
         }
