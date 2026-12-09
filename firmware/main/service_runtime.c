@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "audio_volume.h"
+#include "demo_runtime.h"
 #include "device_access.h"
 #include "device_bootstrap.h"
 #include "esp_app_desc.h"
@@ -20,6 +21,7 @@
 
 enum {
     SERVICE_POLL_MS = 2000,
+    SERVICE_DEMO_POLL_MS = 500,
     SERVICE_RETRY_LIMIT_MS = 30000,
     SERVICE_STACK_BYTES = 12288,
 };
@@ -207,6 +209,8 @@ static void poll_service(void *context)
             cJSON *result = nearic_service_status_result(&status, esp_app_get_description()->version);
             nearic_volume_change_t volume_change;
             const bool sending_volume = volume_negotiated && nearic_audio_volume_prepare(&volume_change);
+            nearic_demo_answer_t demo_answer = {0};
+            const bool sending_demo_answer = nearic_demo_runtime_prepare_answer(&demo_answer);
             update_context_t update = { .generation = current.generation, .ota = &ota };
             nearic_service_sync_input_t input = {
                 .capabilities = capabilities,
@@ -214,6 +218,7 @@ static void poll_service(void *context)
                 .operation_result = result,
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
                 .volume_change = sending_volume ? &volume_change : NULL,
+                .demo_answer = sending_demo_answer ? &demo_answer : NULL,
                 .can_update = can_update,
                 .context = &update,
             };
@@ -233,6 +238,10 @@ static void poll_service(void *context)
                     if (volume_negotiated) {
                         nearic_audio_volume_receive(&output.volume);
                     }
+                    if (sending_demo_answer) {
+                        nearic_demo_runtime_ack_answer(demo_answer.question_id);
+                    }
+                    nearic_demo_runtime_receive(&output.demo_state, &endpoint);
                     nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
                 }
             }
@@ -266,7 +275,8 @@ static void poll_service(void *context)
         explicit_bzero(&registration, sizeof(registration));
 
         if (error == ESP_OK) {
-            delay_ms = SERVICE_POLL_MS;
+            delay_ms = registration.phase >= NEARIC_REGISTRATION_REGISTERED
+                ? SERVICE_DEMO_POLL_MS : SERVICE_POLL_MS;
         } else if (delay_ms < SERVICE_RETRY_LIMIT_MS) {
             delay_ms *= 2;
             if (delay_ms > SERVICE_RETRY_LIMIT_MS) {
@@ -376,6 +386,13 @@ void nearic_service_runtime_renew_code(void)
     portEXIT_CRITICAL(&service_lock);
     explicit_bzero(&current, sizeof(current));
     if (requested) {
+        xTaskNotifyGive(worker);
+    }
+}
+
+void nearic_service_runtime_wake(void)
+{
+    if (worker != NULL) {
         xTaskNotifyGive(worker);
     }
 }

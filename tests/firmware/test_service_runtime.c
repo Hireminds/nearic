@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "audio_volume.h"
+#include "demo_runtime.h"
 #include "device_access.h"
 #include "device_bootstrap.h"
 #include "esp_app_desc.h"
@@ -110,6 +111,23 @@ void nearic_audio_volume_receive(const nearic_volume_snapshot_t *snapshot)
 {
     assert((sync_calls == 3 || sync_calls == 5) && snapshot->value == 45 && snapshot->revision == 1);
     ++volume_snapshots;
+}
+
+bool nearic_demo_runtime_prepare_answer(nearic_demo_answer_t *out)
+{
+    (void)out;
+    return false;
+}
+
+void nearic_demo_runtime_ack_answer(const char *question_id)
+{
+    (void)question_id;
+}
+
+void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_update_endpoint_t *endpoint)
+{
+    (void)state;
+    (void)endpoint;
 }
 
 static void expect_result(const cJSON *result, const char *operation, const char *binding, unsigned uptime_ms)

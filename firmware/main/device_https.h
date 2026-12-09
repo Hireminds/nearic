@@ -30,3 +30,7 @@ esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const
 esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoint_t *endpoint,
                                                      const char *path, const char *body, const char *reason,
                                                      int *http_status, cJSON **reply);
+
+// Download a bounded binary payload from HTTP 200 into a heap/PSRAM buffer owned by the caller.
+esp_err_t nearic_https_get_binary(const nearic_update_endpoint_t *endpoint, const char *path,
+                                  size_t max_bytes, uint8_t **out_data, size_t *out_len, int *http_status);

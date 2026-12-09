@@ -207,3 +207,8 @@ void nearic_audio_volume_receive(const nearic_volume_snapshot_t *snapshot)
     }
     xSemaphoreGive(lock);
 }
+
+void *nearic_audio_volume_speaker_handle(void)
+{
+    return speaker;
+}

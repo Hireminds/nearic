@@ -4,7 +4,12 @@ idf_component_register(
          "device_https.c" "device_bootstrap.c" "service_sync.c" "update.c" "update_journal.c" "update_download.c"
          "clock_sync.c" "roughtime_packet.c" "registration.c" "json_object.c" "service_runtime.c" "service_status.c"
          "usb_preparation.c" "station_usb_tx.c" "station_measurement.c" "audio_volume.c" "volume_state.c" "volume_wire.c"
+         "audio_player.c" "demo_wire.c" "demo_runtime.c" "demo_ui.c" "hero_poses.c"
+         "box_ui/box_ui.c" "box_ui/volume.c"
+         "box_ui/box_font_badge.c" "box_ui/box_font_body.c" "box_ui/box_font_control.c"
+         "box_ui/box_font_heading.c" "box_ui/box_font_label.c" "box_ui/box_font_title.c"
          "fonts/nearic_setup_regular.c" "fonts/nearic_setup_bold.c"
+    INCLUDE_DIRS "." "box_ui"
     PRIV_REQUIRES app_update bootloader_support esp_app_format esp_driver_gpio esp_driver_usb_serial_jtag
                   esp_event esp_hw_support
                   esp_http_client esp_http_server esp_netif esp_timer esp_wifi esphome__libsodium
