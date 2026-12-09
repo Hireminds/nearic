@@ -156,51 +156,157 @@ static esp_err_t read_json(esp_http_client_handle_t http, cJSON **snapshot)
     return error;
 }
 
+static struct {
+    esp_http_client_handle_t handle;
+    char host[128];
+    uint16_t port;
+    const char *ca_pem;
+    char token[128];
+} keepalive;
+
+static void reset_keepalive(void)
+{
+    if (keepalive.handle != NULL) {
+        esp_http_client_cleanup(keepalive.handle);
+    }
+    explicit_bzero(&keepalive, sizeof(keepalive));
+}
+
+static esp_err_t acquire_keepalive(const nearic_update_endpoint_t *endpoint, const char *path,
+                                   esp_http_client_method_t method, int timeout_ms,
+                                   esp_http_client_handle_t *out, bool *reused)
+{
+    *out = NULL;
+    *reused = false;
+    if (!nearic_https_valid_endpoint(endpoint) || !nearic_https_valid_path(path)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const size_t host_len = strlen(endpoint->host);
+    const size_t tok_len = strlen(endpoint->access_token);
+    if (host_len >= sizeof(keepalive.host) || tok_len >= sizeof(keepalive.token)) {
+        return nearic_https_request(endpoint, path, method, out);
+    }
+    if (keepalive.handle != NULL &&
+        keepalive.port == endpoint->port &&
+        keepalive.ca_pem == endpoint->ca_pem &&
+        strcmp(keepalive.host, endpoint->host) == 0 &&
+        strcmp(keepalive.token, endpoint->access_token) == 0) {
+        esp_err_t err = esp_http_client_set_url(keepalive.handle, path);
+        if (err == ESP_OK) {
+            err = esp_http_client_set_method(keepalive.handle, method);
+        }
+        if (err == ESP_OK) {
+            err = esp_http_client_set_timeout_ms(keepalive.handle, timeout_ms);
+        }
+        if (err == ESP_OK) {
+            *out = keepalive.handle;
+            *reused = true;
+            return ESP_OK;
+        }
+        reset_keepalive();
+    }
+
+    reset_keepalive();
+    const esp_http_client_config_t config = {
+        .host = endpoint->host,
+        .port = endpoint->port,
+        .path = path,
+        .transport_type = HTTP_TRANSPORT_OVER_SSL,
+        .cert_pem = endpoint->ca_pem,
+        .method = method,
+        .disable_auto_redirect = true,
+        .timeout_ms = timeout_ms,
+        .keep_alive_enable = true,
+        .buffer_size = 4096,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = set_access_token(client, endpoint->access_token);
+    if (err != ESP_OK) {
+        esp_http_client_cleanup(client);
+        return err;
+    }
+    keepalive.handle = client;
+    keepalive.port = endpoint->port;
+    keepalive.ca_pem = endpoint->ca_pem;
+    memcpy(keepalive.host, endpoint->host, host_len + 1);
+    memcpy(keepalive.token, endpoint->access_token, tok_len + 1);
+    *out = client;
+    *reused = false;
+    return ESP_OK;
+}
+
 esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoint_t *endpoint,
                                                      const char *path, const char *body, const char *reason,
                                                      int *http_status, cJSON **reply)
 {
     *http_status = 0;
     *reply = NULL;
-    esp_http_client_handle_t http;
-    esp_err_t error = nearic_https_request(endpoint, path, HTTP_METHOD_POST, &http);
-    if (error != ESP_OK) {
-        return error;
-    }
-    error = esp_http_client_set_header(http, "Content-Type", "application/json");
-    if (error == ESP_OK && reason != NULL) {
-        // A failed optional header must leave the base rollback report sendable.
-        esp_http_client_set_header(http, "Nearic-OTA-Rollback-Reason", reason);
-    }
+    const bool use_keepalive = endpoint != NULL && endpoint->access_token != NULL;
+    const int timeout_ms = (endpoint != NULL && endpoint->timeout_ms > 10000) ? endpoint->timeout_ms : 10000;
     const int length = strlen(body);
-    if (error == ESP_OK) {
-        error = esp_http_client_open(http, length);
-    }
-    for (int sent = 0; error == ESP_OK && sent < length;) {
-        const int count = esp_http_client_write(http, body + sent, length - sent);
-        if (count <= 0) {
-            error = ESP_ERR_HTTP_WRITE_DATA;
-        } else {
-            sent += count;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        *http_status = 0;
+        *reply = NULL;
+        esp_http_client_handle_t http = NULL;
+        bool reused = false;
+        esp_err_t error = use_keepalive
+            ? acquire_keepalive(endpoint, path, HTTP_METHOD_POST, timeout_ms, &http, &reused)
+            : nearic_https_request(endpoint, path, HTTP_METHOD_POST, &http);
+        if (error != ESP_OK) {
+            return error;
         }
-    }
-    if (error == ESP_OK) {
-        const int64_t declared = esp_http_client_fetch_headers(http);
-        if (declared < 0) {
-            error = declared == -ESP_ERR_HTTP_EAGAIN ? ESP_ERR_TIMEOUT : ESP_ERR_HTTP_FETCH_HEADER;
-        } else {
-            *http_status = esp_http_client_get_status_code(http);
-            if (*http_status != 200 && *http_status != 201) {
-                error = ESP_ERR_INVALID_RESPONSE;
-            } else if (declared > RESPONSE_LIMIT) {
-                error = ESP_ERR_INVALID_SIZE;
+        error = esp_http_client_set_header(http, "Content-Type", "application/json");
+        if (error == ESP_OK) {
+            if (reason != NULL) {
+                // A failed optional header must leave the base rollback report sendable.
+                esp_http_client_set_header(http, "Nearic-OTA-Rollback-Reason", reason);
             } else {
-                error = read_json(http, reply);
+                esp_http_client_delete_header(http, "Nearic-OTA-Rollback-Reason");
             }
         }
+        if (error == ESP_OK) {
+            error = esp_http_client_open(http, length);
+        }
+        for (int sent = 0; error == ESP_OK && sent < length;) {
+            const int count = esp_http_client_write(http, body + sent, length - sent);
+            if (count <= 0) {
+                error = ESP_ERR_HTTP_WRITE_DATA;
+            } else {
+                sent += count;
+            }
+        }
+        if (error == ESP_OK) {
+            const int64_t declared = esp_http_client_fetch_headers(http);
+            if (declared < 0) {
+                error = declared == -ESP_ERR_HTTP_EAGAIN ? ESP_ERR_TIMEOUT : ESP_ERR_HTTP_FETCH_HEADER;
+            } else {
+                *http_status = esp_http_client_get_status_code(http);
+                if (*http_status != 200 && *http_status != 201) {
+                    error = ESP_ERR_INVALID_RESPONSE;
+                } else if (declared > RESPONSE_LIMIT) {
+                    error = ESP_ERR_INVALID_SIZE;
+                } else {
+                    error = read_json(http, reply);
+                }
+            }
+        }
+        if (!use_keepalive || http != keepalive.handle) {
+            esp_http_client_cleanup(http);
+            return error;
+        }
+        if (error == ESP_OK) {
+            return ESP_OK;
+        }
+        reset_keepalive();
+        if (!reused || *http_status != 0) {
+            return error;
+        }
     }
-    esp_http_client_cleanup(http);
-    return error;
+    return ESP_FAIL;
 }
 
 esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const char *path,
@@ -216,6 +322,92 @@ static uint8_t *alloc_binary_buffer(size_t size)
         buf = malloc(size);
     }
     return buf;
+}
+
+esp_err_t nearic_https_stream_binary(const nearic_update_endpoint_t *endpoint, const char *path,
+                                     size_t max_bytes, nearic_https_chunk_cb_t on_chunk, void *context,
+                                     int *http_status)
+{
+    if (on_chunk == NULL || http_status == NULL || max_bytes == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *http_status = 0;
+    const int timeout_ms = (endpoint != NULL && endpoint->timeout_ms > 5000) ? endpoint->timeout_ms : 5000;
+    static uint8_t stream_buf[2048];
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        *http_status = 0;
+        esp_http_client_handle_t http = NULL;
+        bool reused = false;
+        esp_err_t error = acquire_keepalive(endpoint, path, HTTP_METHOD_GET, timeout_ms, &http, &reused);
+        if (error != ESP_OK) {
+            return error;
+        }
+        esp_http_client_delete_header(http, "Content-Type");
+        esp_http_client_delete_header(http, "Nearic-OTA-Rollback-Reason");
+
+        error = esp_http_client_open(http, 0);
+        int64_t declared = -1;
+        if (error == ESP_OK) {
+            declared = esp_http_client_fetch_headers(http);
+            if (declared < 0) {
+                error = declared == -ESP_ERR_HTTP_EAGAIN ? ESP_ERR_TIMEOUT : ESP_ERR_HTTP_FETCH_HEADER;
+            } else {
+                *http_status = esp_http_client_get_status_code(http);
+                if (*http_status != 200) {
+                    error = ESP_ERR_INVALID_RESPONSE;
+                } else if ((uint64_t)declared > max_bytes) {
+                    error = ESP_ERR_INVALID_SIZE;
+                }
+            }
+        }
+        if (error != ESP_OK) {
+            const bool owning = http != keepalive.handle;
+            if (owning) {
+                esp_http_client_cleanup(http);
+                return error;
+            }
+            reset_keepalive();
+            if (reused && *http_status == 0) {
+                continue;
+            }
+            return error;
+        }
+
+        size_t total = 0;
+        while (true) {
+            int count = esp_http_client_read(http, (char *)stream_buf, sizeof(stream_buf));
+            if (count > 0) {
+                if (total + (size_t)count > max_bytes) {
+                    error = ESP_ERR_INVALID_SIZE;
+                    break;
+                }
+                total += (size_t)count;
+                error = on_chunk(stream_buf, (size_t)count, context);
+                if (error != ESP_OK) {
+                    break;
+                }
+            } else if (count == 0) {
+                if (!esp_http_client_is_complete_data_received(http)) {
+                    error = ESP_ERR_INVALID_RESPONSE;
+                }
+                break;
+            } else {
+                error = count == -ESP_ERR_HTTP_EAGAIN ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_RESPONSE;
+                break;
+            }
+        }
+        if (error == ESP_OK && total == 0) {
+            error = ESP_ERR_INVALID_RESPONSE;
+        }
+        if (http != keepalive.handle) {
+            esp_http_client_cleanup(http);
+        } else if (error != ESP_OK) {
+            reset_keepalive();
+        }
+        return error;
+    }
+    return ESP_FAIL;
 }
 
 esp_err_t nearic_https_get_binary(const nearic_update_endpoint_t *endpoint, const char *path,

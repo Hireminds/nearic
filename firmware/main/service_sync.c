@@ -60,7 +60,10 @@ static char *make_request(const nearic_service_sync_input_t *input, const rollba
         (input->volume_change == NULL ||
          add_json(json, "volumeChange", nearic_volume_encode_change(input->volume_change))) &&
         (input->demo_answer == NULL || !input->demo_answer->pending ||
-         add_json(json, "demoAnswer", nearic_demo_encode_answer(input->demo_answer)))) {
+         add_json(json, "demoAnswer", nearic_demo_encode_answer(input->demo_answer))) &&
+        (input->demo_wait_ms == 0 ||
+         (cJSON_AddNumberToObject(json, "demoRevision", input->demo_revision) &&
+          cJSON_AddNumberToObject(json, "demoWaitMs", input->demo_wait_ms)))) {
         body = cJSON_PrintUnformatted(json);
     }
     cJSON_Delete(json);
