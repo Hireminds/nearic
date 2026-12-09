@@ -612,6 +612,31 @@ bool nearic_network_associated(void)
     return network_events != NULL && (xEventGroupGetBits(network_events) & WIFI_ASSOCIATED) != 0;
 }
 
+bool nearic_network_current_ssid(char *ssid, size_t capacity)
+{
+    if (ssid == NULL || capacity == 0) {
+        return false;
+    }
+    ssid[0] = '\0';
+    if (!nearic_network_associated()) {
+        return false;
+    }
+    wifi_ap_record_t ap = { 0 };
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return false;
+    }
+    size_t len = strnlen((const char *)ap.ssid, sizeof(ap.ssid));
+    if (len == 0) {
+        return false;
+    }
+    if (len >= capacity) {
+        len = capacity - 1;
+    }
+    memcpy(ssid, ap.ssid, len);
+    ssid[len] = '\0';
+    return true;
+}
+
 bool nearic_network_poll_address(void)
 {
     static int64_t next_retry;
