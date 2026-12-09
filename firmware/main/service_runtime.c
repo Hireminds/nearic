@@ -320,7 +320,7 @@ esp_err_t nearic_service_runtime_start(const nearic_pilot_profile_t *profile)
         return ESP_ERR_INVALID_ARG;
     }
     return xTaskCreate(poll_service, "nearic_service", SERVICE_STACK_BYTES, (void *)profile,
-                       tskIDLE_PRIORITY + 1, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+                       tskIDLE_PRIORITY + 3, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 static bool change_link(bool online)

@@ -17,7 +17,8 @@
 #define CHUNK_SAMPLES 320 /* 20 ms at 16 kHz */
 #define AUDIO_TASK_STACK 6144
 #define STREAM_RING_BYTES (256 * 1024) /* ~8 seconds of 16 kHz 16-bit mono PCM in PSRAM */
-#define STREAM_PREBUFFER_BYTES 11200   /* 350 ms jitter cushion before DAC open */
+#define STREAM_PREBUFFER_BYTES 22400   /* 700 ms jitter cushion before DAC open */
+#define WARMUP_SILENCE_CHUNKS 2        /* 40 ms silence to settle ES8311/NS4150 amp cleanly */
 #define TAIL_SILENCE_CHUNKS 3          /* 60 ms silence tail so DMA never clips last syllable */
 
 static const char tag[] = "nearic_audio";
@@ -197,8 +198,14 @@ static void play_stream(esp_codec_dev_handle_t speaker, uint32_t token)
 
     static int16_t mono[CHUNK_SAMPLES];
     static int16_t stereo[CHUNK_SAMPLES * 2];
+    // Prime I2S DMA + speaker amp with 40 ms clean silence before the first syllable.
+    memset(stereo, 0, sizeof(stereo));
+    for (int w = 0; w < WARMUP_SILENCE_CHUNKS && !atomic_load(&stop_requested); ++w) {
+        esp_codec_dev_write(speaker, stereo, (int)sizeof(stereo));
+    }
+
     const size_t max_trim_samples = SAMPLE_RATE_HZ * 350 / 1000;
-    const size_t lead_in_samples = SAMPLE_RATE_HZ * 5 / 1000;
+    const size_t lead_in_samples = SAMPLE_RATE_HZ * 20 / 1000;
     size_t trimmed_samples = 0;
     bool speech_started = false;
     bool visual_started = false;
@@ -340,7 +347,7 @@ esp_err_t nearic_audio_player_init(void)
         ESP_LOGW(tag, "Could not allocate PSRAM stream ring buffer");
     }
     if (xTaskCreate(audio_worker, "nearic_audio", AUDIO_TASK_STACK, NULL,
-                    tskIDLE_PRIORITY + 2, &audio_task) != pdPASS) {
+                    tskIDLE_PRIORITY + 6, &audio_task) != pdPASS) {
         free(stream_ring);
         stream_ring = NULL;
         vSemaphoreDelete(queue_lock);
