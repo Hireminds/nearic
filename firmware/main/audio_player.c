@@ -15,7 +15,7 @@
 
 #define SAMPLE_RATE_HZ 16000
 #define CHUNK_SAMPLES 320 /* 20 ms at 16 kHz */
-#define AUDIO_TASK_STACK 4096
+#define AUDIO_TASK_STACK 6144
 
 static const char tag[] = "nearic_audio";
 static SemaphoreHandle_t queue_lock;
@@ -81,7 +81,7 @@ static void play_buffer(esp_codec_dev_handle_t speaker, const int16_t *samples, 
     }
     esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
 
-    int16_t stereo[CHUNK_SAMPLES * 2];
+    static int16_t stereo[CHUNK_SAMPLES * 2];
     size_t offset = 0;
     while (offset < sample_count && !atomic_load(&stop_requested)) {
         size_t chunk = sample_count - offset;

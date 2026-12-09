@@ -18,6 +18,7 @@ static const char tag[] = "nearic_hero";
 static lv_obj_t *target_img;
 static uint8_t *indices_buf;
 static uint16_t *frame_rgb565;
+static tinfl_decompressor *decomp;
 static lv_image_dsc_t frame_dsc;
 static bool initialized;
 
@@ -43,18 +44,26 @@ static void render_current_frame(void)
 static bool load_clip(nearic_hero_clip_id_t clip_id)
 {
     const nearic_hero_clip_t *spec = nearic_hero_clip_get(clip_id);
-    if (spec == NULL || spec->frame_count == 0 || spec->frame_count > MAX_CLIP_FRAMES) {
+    if (spec == NULL || spec->frame_count == 0 || spec->frame_count > MAX_CLIP_FRAMES || decomp == NULL) {
         return false;
     }
     const size_t max_bytes = (size_t)MAX_CLIP_FRAMES * NEARIC_HERO_PIXELS;
     if (spec->raw_size > max_bytes) {
         return false;
     }
-    const size_t decoded = tinfl_decompress_mem_to_mem(
-        indices_buf, max_bytes, spec->deflate_data, spec->deflate_size, 0);
-    if (decoded == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED || decoded < spec->raw_size) {
-        ESP_LOGW(tag, "Failed to decompress hero clip %d (decoded=%u, expected=%u)",
-                 (int)clip_id, (unsigned)decoded, (unsigned)spec->raw_size);
+    // Use the heap-allocated decompressor (~11 KB) instead of tinfl_decompress_mem_to_mem,
+    // which places tinfl_decompressor on the caller's stack and overflows app_main/LVGL stacks.
+    tinfl_init(decomp);
+    size_t in_bytes = spec->deflate_size;
+    size_t out_bytes = max_bytes;
+    const tinfl_status status = tinfl_decompress(
+        decomp,
+        spec->deflate_data, &in_bytes,
+        indices_buf, indices_buf, &out_bytes,
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (status != TINFL_STATUS_DONE || out_bytes < spec->raw_size) {
+        ESP_LOGW(tag, "Failed to decompress hero clip %d (status=%d, out=%u, expected=%u)",
+                 (int)clip_id, (int)status, (unsigned)out_bytes, (unsigned)spec->raw_size);
         return false;
     }
     active_clip = clip_id;
@@ -77,12 +86,16 @@ bool nearic_hero_player_init(lv_obj_t *img)
                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         frame_rgb565 = heap_caps_malloc((size_t)NEARIC_HERO_PIXELS * sizeof(uint16_t),
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (indices_buf == NULL || frame_rgb565 == NULL) {
+        decomp = heap_caps_malloc(sizeof(tinfl_decompressor),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (indices_buf == NULL || frame_rgb565 == NULL || decomp == NULL) {
             ESP_LOGE(tag, "PSRAM allocation failed for hero player");
             free(indices_buf);
             free(frame_rgb565);
+            free(decomp);
             indices_buf = NULL;
             frame_rgb565 = NULL;
+            decomp = NULL;
             return false;
         }
         frame_dsc = (lv_image_dsc_t){

@@ -23,7 +23,7 @@ enum {
     SERVICE_POLL_MS = 2000,
     SERVICE_DEMO_POLL_MS = 500,
     SERVICE_RETRY_LIMIT_MS = 30000,
-    SERVICE_STACK_BYTES = 12288,
+    SERVICE_STACK_BYTES = 16384,
 };
 
 typedef struct {
@@ -222,7 +222,8 @@ static void poll_service(void *context)
                 .can_update = can_update,
                 .context = &update,
             };
-            nearic_service_sync_output_t output = {0};
+            static nearic_service_sync_output_t output;
+            memset(&output, 0, sizeof(output));
             error = status.pending && result == NULL ? ESP_ERR_NO_MEM
                 : nearic_service_sync(&ota, &endpoint, &input, &output);
             http_status = output.http_status;
