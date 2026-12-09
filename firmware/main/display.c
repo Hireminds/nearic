@@ -552,7 +552,17 @@ static void hide_registration(void)
 esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t action,
                               void (*renew_code)(void))
 {
-    if (bsp_display_start() == NULL) {
+    bsp_display_cfg_t display_cfg = {
+        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
+        .buffer_size = BSP_LCD_H_RES * 50,
+        .double_buffer = 0,
+        .flags = {
+            .buff_dma = true,
+            .buff_spiram = false,
+        },
+    };
+    display_cfg.lvgl_port_cfg.task_stack = 10240;
+    if (bsp_display_start_with_config(&display_cfg) == NULL) {
         return ESP_FAIL;
     }
     if (!bsp_display_lock(1000)) {
