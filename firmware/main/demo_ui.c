@@ -26,6 +26,12 @@ enum {
     WATCH_ORANGE = 0xff9230,
     WATCH_CYAN = 0x3cd3fe,
     SESSION_COUNT = 3,
+    SETTINGS_ANIM_MS = 330,
+    SETTINGS_ANIM_MIN_MS = 110,
+    SETTINGS_TOP_EDGE_PX = 40,
+    SETTINGS_DRAG_LOCK_PX = 7,
+    SETTINGS_DRAG_CANCEL_PX = 15,
+    SETTINGS_COMMIT_PX = 40,
 };
 
 typedef enum {
@@ -42,6 +48,14 @@ typedef enum {
     SETTINGS_TILE_VOLUME,
     SETTINGS_TILE_WIFI,
 } settings_tile_t;
+
+typedef enum {
+    SHEET_DRAG_NONE = 0,
+    SHEET_DRAG_ARMED_OPEN,
+    SHEET_DRAG_ARMED_CLOSE,
+    SHEET_DRAG_ACTIVE,
+    SHEET_DRAG_IGNORED,
+} sheet_drag_state_t;
 
 typedef struct {
     const char *agent;
@@ -90,10 +104,9 @@ static nearic_demo_state_t scratch_state;
 static struct {
     lv_obj_t *root;
 
-    // 2-level tileview: vertical (Settings <-> Main), horizontal inside Main (Home <-> Sessions <-> Questions)
-    lv_obj_t *vert_tv;
-    lv_obj_t *tile_settings;
-    lv_obj_t *tile_main;
+    // Fixed main layer (Home/Sessions/Questions pager + overlays) + top-down Settings overlay sheet
+    lv_obj_t *main_layer;
+    lv_obj_t *settings_sheet;
     lv_obj_t *pager;
     lv_obj_t *tile_home;
     lv_obj_t *tile_sessions;
@@ -118,8 +131,14 @@ static struct {
     lv_obj_t *questions_status_wrap;
     lv_obj_t *questions_list;
 
-    // Settings sheet (top tile 0,0)
+    // Settings sheet (slides down over main_layer)
     settings_tile_t expanded_tile;
+    sheet_drag_state_t sheet_drag;
+    int32_t drag_start_x;
+    int32_t drag_start_y;
+    int32_t drag_base_y;
+    bool drag_opened_from_closed;
+    lv_timer_t *gesture_timer;
     lv_obj_t *vol_tile;
     lv_obj_t *vol_val_label;
     lv_obj_t *vol_controls;
@@ -501,18 +520,85 @@ static void go_to_tile(int col, bool animate)
     rebuild_page_dots();
 }
 
+static void settings_sheet_anim_cb(void *var, int32_t value)
+{
+    lv_obj_set_y((lv_obj_t *)var, value);
+}
+
+static void settings_sheet_close_done_cb(lv_anim_t *anim)
+{
+    (void)anim;
+    if (ui.settings_sheet == NULL) return;
+    if (!ui.settings_open && ui.sheet_drag != SHEET_DRAG_ACTIVE) {
+        lv_obj_set_y(ui.settings_sheet, -SCREEN_H);
+        set_visible(ui.settings_sheet, false);
+        set_settings_expanded(SETTINGS_TILE_NONE);
+    }
+}
+
+static uint32_t settings_anim_duration(int32_t dist_px)
+{
+    if (dist_px < 0) dist_px = -dist_px;
+    uint32_t ms = (uint32_t)((dist_px * SETTINGS_ANIM_MS) / SCREEN_H);
+    if (ms < SETTINGS_ANIM_MIN_MS) ms = SETTINGS_ANIM_MIN_MS;
+    if (ms > SETTINGS_ANIM_MS) ms = SETTINGS_ANIM_MS;
+    return ms;
+}
+
 static void open_settings_sheet(bool animate)
 {
+    if (ui.settings_sheet == NULL) return;
     refresh_settings_values();
     ui.settings_open = true;
-    lv_tileview_set_tile_by_index(ui.vert_tv, 0, 0, animate ? LV_ANIM_ON : LV_ANIM_OFF);
+    const bool was_hidden = lv_obj_has_flag(ui.settings_sheet, LV_OBJ_FLAG_HIDDEN);
+    set_visible(ui.settings_sheet, true);
+    lv_obj_move_foreground(ui.settings_sheet);
+    lv_anim_delete(ui.settings_sheet, settings_sheet_anim_cb);
+
+    const int32_t from_y = was_hidden ? -SCREEN_H : lv_obj_get_y(ui.settings_sheet);
+    if (!animate || from_y == 0) {
+        lv_obj_set_y(ui.settings_sheet, 0);
+        return;
+    }
+    lv_obj_set_y(ui.settings_sheet, from_y);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ui.settings_sheet);
+    lv_anim_set_values(&a, from_y, 0);
+    lv_anim_set_duration(&a, settings_anim_duration(0 - from_y));
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, settings_sheet_anim_cb);
+    lv_anim_start(&a);
 }
 
 static void close_settings_sheet(bool animate)
 {
+    if (ui.settings_sheet == NULL) return;
     ui.settings_open = false;
-    set_settings_expanded(SETTINGS_TILE_NONE);
-    lv_tileview_set_tile_by_index(ui.vert_tv, 0, 1, animate ? LV_ANIM_ON : LV_ANIM_OFF);
+    lv_anim_delete(ui.settings_sheet, settings_sheet_anim_cb);
+
+    if (!animate || lv_obj_has_flag(ui.settings_sheet, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_set_y(ui.settings_sheet, -SCREEN_H);
+        set_visible(ui.settings_sheet, false);
+        set_settings_expanded(SETTINGS_TILE_NONE);
+        return;
+    }
+    const int32_t from_y = lv_obj_get_y(ui.settings_sheet);
+    if (from_y <= -SCREEN_H) {
+        lv_obj_set_y(ui.settings_sheet, -SCREEN_H);
+        set_visible(ui.settings_sheet, false);
+        set_settings_expanded(SETTINGS_TILE_NONE);
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ui.settings_sheet);
+    lv_anim_set_values(&a, from_y, -SCREEN_H);
+    lv_anim_set_duration(&a, settings_anim_duration(-SCREEN_H - from_y));
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, settings_sheet_anim_cb);
+    lv_anim_set_completed_cb(&a, settings_sheet_close_done_cb);
+    lv_anim_start(&a);
 }
 
 static void on_go_sessions(lv_event_t *event)
@@ -746,21 +832,107 @@ static void on_pager_scroll(lv_event_t *event)
     update_page_dots_position();
 }
 
-static void on_vert_changed(lv_event_t *event)
+static lv_indev_t *find_pointer_indev(void)
 {
-    (void)event;
-    if (ui.root == NULL || lv_obj_has_flag(ui.root, LV_OBJ_FLAG_HIDDEN) || ui.vert_tv == NULL) {
+    lv_indev_t *indev = lv_indev_get_next(NULL);
+    while (indev != NULL) {
+        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+            return indev;
+        }
+        indev = lv_indev_get_next(indev);
+    }
+    return NULL;
+}
+
+static void settings_gesture_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    if (ui.root == NULL || ui.settings_sheet == NULL || lv_obj_has_flag(ui.root, LV_OBJ_FLAG_HIDDEN)) {
+        ui.sheet_drag = SHEET_DRAG_NONE;
         return;
     }
-    lv_obj_t *active = lv_tileview_get_tile_active(ui.vert_tv);
-    const bool now_open = (active == ui.tile_settings);
-    if (now_open && !ui.settings_open) {
-        ui.settings_open = true;
-        refresh_settings_values();
-    } else if (!now_open && ui.settings_open) {
-        ui.settings_open = false;
-        set_settings_expanded(SETTINGS_TILE_NONE);
+
+    lv_indev_t *indev = find_pointer_indev();
+    if (indev == NULL) {
+        return;
     }
+
+    const lv_indev_state_t state = lv_indev_get_state(indev);
+    lv_point_t pt = { 0, 0 };
+    lv_indev_get_point(indev, &pt);
+
+    if (state == LV_INDEV_STATE_PRESSED) {
+        if (ui.sheet_drag == SHEET_DRAG_NONE) {
+            ui.drag_start_x = pt.x;
+            ui.drag_start_y = pt.y;
+            if (!ui.settings_open && pt.y <= SETTINGS_TOP_EDGE_PX) {
+                ui.sheet_drag = SHEET_DRAG_ARMED_OPEN;
+            } else if (ui.settings_open) {
+                ui.sheet_drag = SHEET_DRAG_ARMED_CLOSE;
+            } else {
+                ui.sheet_drag = SHEET_DRAG_IGNORED;
+            }
+            return;
+        }
+
+        if (ui.sheet_drag == SHEET_DRAG_IGNORED) {
+            return;
+        }
+
+        const int32_t dx = pt.x - ui.drag_start_x;
+        const int32_t dy = pt.y - ui.drag_start_y;
+        const int32_t adx = LV_ABS(dx);
+        const int32_t ady = LV_ABS(dy);
+
+        if (ui.sheet_drag == SHEET_DRAG_ARMED_OPEN || ui.sheet_drag == SHEET_DRAG_ARMED_CLOSE) {
+            if (LV_MAX(adx, ady) < SETTINGS_DRAG_LOCK_PX) {
+                return;
+            }
+            const bool opening = (ui.sheet_drag == SHEET_DRAG_ARMED_OPEN);
+            const bool right_dir = opening ? (dy > 0) : (dy < 0);
+            if (right_dir && ady * 100 > adx * 115) {
+                ui.sheet_drag = SHEET_DRAG_ACTIVE;
+                ui.drag_opened_from_closed = opening;
+                lv_anim_delete(ui.settings_sheet, settings_sheet_anim_cb);
+                const bool was_hidden = lv_obj_has_flag(ui.settings_sheet, LV_OBJ_FLAG_HIDDEN);
+                if (opening) {
+                    refresh_settings_values();
+                    set_visible(ui.settings_sheet, true);
+                    lv_obj_move_foreground(ui.settings_sheet);
+                }
+                ui.drag_base_y = was_hidden ? -SCREEN_H : lv_obj_get_y(ui.settings_sheet);
+                lv_indev_reset(indev, NULL);
+                lv_indev_wait_release(indev);
+            } else if (LV_MAX(adx, ady) > SETTINGS_DRAG_CANCEL_PX || adx * 100 > ady * 115) {
+                ui.sheet_drag = SHEET_DRAG_IGNORED;
+                return;
+            } else {
+                return;
+            }
+        }
+
+        if (ui.sheet_drag == SHEET_DRAG_ACTIVE) {
+            const int32_t y = LV_CLAMP(-SCREEN_H, ui.drag_base_y + dy, 0);
+            lv_obj_set_y(ui.settings_sheet, y);
+        }
+        return;
+    }
+
+    if (ui.sheet_drag == SHEET_DRAG_ACTIVE) {
+        const int32_t dy = pt.y - ui.drag_start_y;
+        const bool should_open = ui.drag_opened_from_closed
+            ? (dy > SETTINGS_COMMIT_PX)
+            : !(-dy > SETTINGS_COMMIT_PX);
+        ui.sheet_drag = SHEET_DRAG_NONE;
+        if (should_open) {
+            open_settings_sheet(true);
+        } else {
+            close_settings_sheet(true);
+        }
+        return;
+    }
+
+    ui.sheet_drag = SHEET_DRAG_NONE;
 }
 
 static void on_dismiss_settings(lv_event_t *event)
@@ -1343,7 +1515,9 @@ static void ui_tick(lv_timer_t *timer)
         return;
     }
 
-    if (!ui.settings_open && ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
+    const bool settings_fully_covering = ui.settings_open && ui.sheet_drag != SHEET_DRAG_ACTIVE &&
+                                         ui.settings_sheet != NULL && lv_obj_get_y(ui.settings_sheet) == 0;
+    if (!settings_fully_covering && ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
         nearic_hero_player_tick();
     }
     update_clock();
@@ -1434,19 +1608,21 @@ static void build_page_headline(lv_obj_t *tile, const char *title,
     lv_obj_set_pos(div, 12, 35);
 }
 
-static void build_settings_tile(void)
+static void build_settings_sheet(void)
 {
-    lv_obj_set_style_bg_color(ui.tile_settings, lv_color_hex(BOX_COLORS_CANVAS), 0);
-    lv_obj_set_style_bg_opa(ui.tile_settings, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(ui.settings_sheet, lv_color_hex(BOX_COLORS_CANVAS), 0);
+    lv_obj_set_style_bg_opa(ui.settings_sheet, LV_OPA_COVER, 0);
+    lv_obj_set_pos(ui.settings_sheet, 0, -SCREEN_H);
+    set_visible(ui.settings_sheet, false);
 
     // Centered title (h=35)
-    lv_obj_t *title_box = plain_box(ui.tile_settings, SCREEN_W, 35);
+    lv_obj_t *title_box = plain_box(ui.settings_sheet, SCREEN_W, 35);
     lv_obj_set_pos(title_box, 0, 0);
     lv_obj_t *title = box_text(title_box, "Настройки", &box_font_heading, BOX_COLORS_TEXT);
     lv_obj_center(title);
 
     // Expandable tiles container (x=12, y=40, w=296, gap=8)
-    lv_obj_t *tiles = plain_box(ui.tile_settings, SCREEN_W - 24, LV_SIZE_CONTENT);
+    lv_obj_t *tiles = plain_box(ui.settings_sheet, SCREEN_W - 24, LV_SIZE_CONTENT);
     lv_obj_set_pos(tiles, 12, 40);
     lv_obj_set_flex_flow(tiles, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_gap(tiles, 8, 0);
@@ -1532,7 +1708,7 @@ static void build_settings_tile(void)
     set_visible(ui.wifi_actions, false);
 
     // Bottom dismiss handle (h=44, centered 44x4 #b4b6ba pill at y_ofs=+11)
-    lv_obj_t *dismiss = lv_button_create(ui.tile_settings);
+    lv_obj_t *dismiss = lv_button_create(ui.settings_sheet);
     lv_obj_remove_style_all(dismiss);
     lv_obj_set_size(dismiss, SCREEN_W, BOX_SIZE_TOUCH);
     lv_obj_set_pos(dismiss, 0, SCREEN_H - BOX_SIZE_TOUCH);
@@ -1732,24 +1908,12 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
         strncpy(ui.firmware_version, version, sizeof(ui.firmware_version) - 1);
     }
 
-    // Outer vertical tileview: row 0 = Settings (pulls down from top!), row 1 = Main screen
-    ui.vert_tv = lv_tileview_create(home_panel);
-    lv_obj_set_size(ui.vert_tv, SCREEN_W, SCREEN_H);
-    lv_obj_set_style_bg_opa(ui.vert_tv, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(ui.vert_tv, 0, 0);
-    lv_obj_set_scrollbar_mode(ui.vert_tv, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_event_cb(ui.vert_tv, on_vert_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    // Fixed main underlay container (stays stationary while Settings sheet slides down over it)
+    ui.main_layer = plain_box(home_panel, SCREEN_W, SCREEN_H);
+    lv_obj_set_pos(ui.main_layer, 0, 0);
 
-    ui.tile_settings = lv_tileview_add_tile(ui.vert_tv, 0, 0, LV_DIR_BOTTOM);
-    ui.tile_main = lv_tileview_add_tile(ui.vert_tv, 0, 1, LV_DIR_TOP);
-    lv_obj_remove_flag(ui.tile_settings, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(ui.tile_main, LV_OBJ_FLAG_SCROLLABLE);
-    lv_tileview_set_tile_by_index(ui.vert_tv, 0, 1, LV_ANIM_OFF);
-
-    build_settings_tile();
-
-    // Inner horizontal 3-page swipe pager inside tile_main: Home <-> Sessions <-> Questions
-    ui.pager = lv_tileview_create(ui.tile_main);
+    // Horizontal 3-page swipe pager inside main_layer: Home <-> Sessions <-> Questions
+    ui.pager = lv_tileview_create(ui.main_layer);
     lv_obj_set_size(ui.pager, SCREEN_W, SCREEN_H);
     lv_obj_set_style_bg_opa(ui.pager, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(ui.pager, 0, 0);
@@ -1784,7 +1948,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     ui.home_status_wrap = plain_box(ui.tile_home, 108, 32);
     lv_obj_set_pos(ui.home_status_wrap, SCREEN_W - 12 - 108, 0);
 
-    // Center hero slot (y=32..187, h=155): tap opens Sessions, swipe chains to pager/vert_tv
+    // Center hero slot (y=32..187, h=155): tap opens Sessions, swipe chains to pager
     lv_obj_t *hero_btn = plain_box(ui.tile_home, 184, 155);
     lv_obj_set_pos(hero_btn, (SCREEN_W - 184) / 2, 32);
     lv_obj_add_flag(hero_btn, LV_OBJ_FLAG_CLICKABLE);
@@ -1827,13 +1991,17 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     lv_obj_set_style_pad_gap(ui.questions_list, 0, 0);
 
     // Bottom page dots (hidden on Home, visible on Sessions & Questions)
-    ui.page_dots_wrap = plain_box(ui.tile_main, SCREEN_W, BOX_SIZE_TOUCH);
+    ui.page_dots_wrap = plain_box(ui.main_layer, SCREEN_W, BOX_SIZE_TOUCH);
     lv_obj_set_pos(ui.page_dots_wrap, 0, SCREEN_H - BOX_SIZE_TOUCH);
     lv_obj_remove_flag(ui.page_dots_wrap, LV_OBJ_FLAG_CLICKABLE);
     set_visible(ui.page_dots_wrap, false);
 
-    // Overlays live inside tile_main (so swiping down from header pulls Settings over any screen)
-    build_overlays(ui.tile_main);
+    // Screen overlays live inside main_layer so Settings sheet always slides down over any screen
+    build_overlays(ui.main_layer);
+
+    // Top-down Settings overlay sheet (highest z-order sibling above main_layer)
+    ui.settings_sheet = plain_box(home_panel, SCREEN_W, SCREEN_H);
+    build_settings_sheet();
 
     ui.effective_mode = NEARIC_DEMO_MODE_IDLE;
     refresh_connection_badges();
@@ -1844,6 +2012,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     rebuild_questions();
     rebuild_request(false, NULL);
 
+    ui.gesture_timer = lv_timer_create(settings_gesture_tick, 16, NULL);
     lv_timer_create(ui_tick, 35, NULL);
 }
 
@@ -1870,7 +2039,9 @@ void nearic_demo_ui_set_connection(nearic_registration_phase_t phase, bool servi
 
 void nearic_demo_ui_hide_overlays(void)
 {
-    if (ui.settings_open && ui.vert_tv != NULL) {
+    ui.sheet_drag = SHEET_DRAG_NONE;
+    if (ui.settings_sheet != NULL &&
+        (ui.settings_open || !lv_obj_has_flag(ui.settings_sheet, LV_OBJ_FLAG_HIDDEN))) {
         close_settings_sheet(false);
     }
     if (ui.overlay != OVERLAY_NONE) {
