@@ -29,9 +29,12 @@ enum {
     SETTINGS_ANIM_MS = 330,
     SETTINGS_ANIM_MIN_MS = 110,
     SETTINGS_TOP_EDGE_PX = 40,
+    SETTINGS_HOME_OPEN_ZONE_Y = 185,
     SETTINGS_DRAG_LOCK_PX = 7,
-    SETTINGS_DRAG_CANCEL_PX = 15,
+    SETTINGS_HOR_CANCEL_PX = 12,
+    SETTINGS_TAP_SLOP_PX = 16,
     SETTINGS_COMMIT_PX = 40,
+    SETTINGS_INDEV_SCROLL_LIMIT = 16,
 };
 
 typedef enum {
@@ -137,7 +140,9 @@ static struct {
     int32_t drag_start_x;
     int32_t drag_start_y;
     int32_t drag_base_y;
+    int32_t press_max_move;
     bool drag_opened_from_closed;
+    lv_indev_t *bound_indev;
     lv_timer_t *gesture_timer;
     lv_obj_t *vol_tile;
     lv_obj_t *vol_val_label;
@@ -608,6 +613,14 @@ static void on_go_sessions(lv_event_t *event)
     go_to_tile(1, true);
 }
 
+static void on_hero_clicked(lv_event_t *event)
+{
+    if (ui.press_max_move > SETTINGS_TAP_SLOP_PX) {
+        return;
+    }
+    on_go_sessions(event);
+}
+
 static void on_go_questions(lv_event_t *event)
 {
     (void)event;
@@ -844,6 +857,97 @@ static lv_indev_t *find_pointer_indev(void)
     return NULL;
 }
 
+static int32_t settings_open_zone_y(void)
+{
+    if (ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
+        return SETTINGS_HOME_OPEN_ZONE_Y;
+    }
+    return (ui.overlay != OVERLAY_NONE) ? BOX_SIZE_TOUCH : SETTINGS_TOP_EDGE_PX;
+}
+
+static void arm_settings_drag_at(const lv_point_t *pt)
+{
+    ui.drag_start_x = pt->x;
+    ui.drag_start_y = pt->y;
+    ui.press_max_move = 0;
+    if (!ui.settings_open && pt->y <= settings_open_zone_y()) {
+        ui.sheet_drag = SHEET_DRAG_ARMED_OPEN;
+    } else if (ui.settings_open) {
+        ui.sheet_drag = SHEET_DRAG_ARMED_CLOSE;
+    } else {
+        ui.sheet_drag = SHEET_DRAG_IGNORED;
+    }
+}
+
+static void on_indev_event(lv_event_t *event)
+{
+    if (ui.root == NULL || ui.settings_sheet == NULL || lv_obj_has_flag(ui.root, LV_OBJ_FLAG_HIDDEN)) {
+        ui.sheet_drag = SHEET_DRAG_NONE;
+        return;
+    }
+    lv_indev_t *indev = (lv_indev_t *)lv_event_get_target(event);
+    if (indev == NULL) {
+        return;
+    }
+    lv_point_t pt = { 0, 0 };
+    lv_indev_get_point(indev, &pt);
+
+    const lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESSED) {
+        if (ui.sheet_drag == SHEET_DRAG_NONE) {
+            arm_settings_drag_at(&pt);
+        }
+        return;
+    }
+
+    if (code == LV_EVENT_RELEASED) {
+        const int32_t dx = pt.x - ui.drag_start_x;
+        const int32_t dy = pt.y - ui.drag_start_y;
+        const int32_t adx = LV_ABS(dx);
+        const int32_t ady = LV_ABS(dy);
+        const int32_t move = LV_MAX(adx, ady);
+        if (move > ui.press_max_move) {
+            ui.press_max_move = move;
+        }
+        if (ui.sheet_drag == SHEET_DRAG_ARMED_OPEN &&
+            dy > SETTINGS_COMMIT_PX && ady * 100 >= adx * 85) {
+            ui.sheet_drag = SHEET_DRAG_NONE;
+            lv_indev_reset(indev, NULL);
+            if (ui.pager != NULL) {
+                lv_tileview_set_tile_by_index(ui.pager, (uint32_t)ui.active_page, 0, LV_ANIM_OFF);
+            }
+            open_settings_sheet(true);
+            return;
+        }
+        if (ui.sheet_drag == SHEET_DRAG_ARMED_CLOSE &&
+            -dy > SETTINGS_COMMIT_PX && ady * 100 >= adx * 85) {
+            ui.sheet_drag = SHEET_DRAG_NONE;
+            lv_indev_reset(indev, NULL);
+            close_settings_sheet(true);
+            return;
+        }
+        if (lv_indev_get_scroll_obj(indev) == NULL && ui.press_max_move > SETTINGS_TAP_SLOP_PX) {
+            ui.sheet_drag = SHEET_DRAG_NONE;
+            lv_indev_reset(indev, NULL);
+            return;
+        }
+        if (ui.sheet_drag != SHEET_DRAG_ACTIVE) {
+            ui.sheet_drag = SHEET_DRAG_NONE;
+        }
+    }
+}
+
+static void bind_pointer_indev(lv_indev_t *indev)
+{
+    if (indev == NULL || ui.bound_indev == indev) {
+        return;
+    }
+    ui.bound_indev = indev;
+    lv_indev_set_scroll_limit(indev, SETTINGS_INDEV_SCROLL_LIMIT);
+    lv_indev_add_event_cb(indev, on_indev_event, LV_EVENT_PRESSED, NULL);
+    lv_indev_add_event_cb(indev, on_indev_event, LV_EVENT_RELEASED, NULL);
+}
+
 static void settings_gesture_tick(lv_timer_t *timer)
 {
     (void)timer;
@@ -856,6 +960,7 @@ static void settings_gesture_tick(lv_timer_t *timer)
     if (indev == NULL) {
         return;
     }
+    bind_pointer_indev(indev);
 
     const lv_indev_state_t state = lv_indev_get_state(indev);
     lv_point_t pt = { 0, 0 };
@@ -863,19 +968,7 @@ static void settings_gesture_tick(lv_timer_t *timer)
 
     if (state == LV_INDEV_STATE_PRESSED) {
         if (ui.sheet_drag == SHEET_DRAG_NONE) {
-            ui.drag_start_x = pt.x;
-            ui.drag_start_y = pt.y;
-            if (!ui.settings_open && pt.y <= SETTINGS_TOP_EDGE_PX) {
-                ui.sheet_drag = SHEET_DRAG_ARMED_OPEN;
-            } else if (ui.settings_open) {
-                ui.sheet_drag = SHEET_DRAG_ARMED_CLOSE;
-            } else {
-                ui.sheet_drag = SHEET_DRAG_IGNORED;
-            }
-            return;
-        }
-
-        if (ui.sheet_drag == SHEET_DRAG_IGNORED) {
+            arm_settings_drag_at(&pt);
             return;
         }
 
@@ -883,14 +976,22 @@ static void settings_gesture_tick(lv_timer_t *timer)
         const int32_t dy = pt.y - ui.drag_start_y;
         const int32_t adx = LV_ABS(dx);
         const int32_t ady = LV_ABS(dy);
+        const int32_t move = LV_MAX(adx, ady);
+        if (move > ui.press_max_move) {
+            ui.press_max_move = move;
+        }
+
+        if (ui.sheet_drag == SHEET_DRAG_IGNORED) {
+            return;
+        }
 
         if (ui.sheet_drag == SHEET_DRAG_ARMED_OPEN || ui.sheet_drag == SHEET_DRAG_ARMED_CLOSE) {
-            if (LV_MAX(adx, ady) < SETTINGS_DRAG_LOCK_PX) {
+            if (move < SETTINGS_DRAG_LOCK_PX) {
                 return;
             }
             const bool opening = (ui.sheet_drag == SHEET_DRAG_ARMED_OPEN);
             const bool right_dir = opening ? (dy > 0) : (dy < 0);
-            if (right_dir && ady * 100 > adx * 115) {
+            if (right_dir && ady >= SETTINGS_DRAG_LOCK_PX && ady * 100 >= adx * 85) {
                 ui.sheet_drag = SHEET_DRAG_ACTIVE;
                 ui.drag_opened_from_closed = opening;
                 lv_anim_delete(ui.settings_sheet, settings_sheet_anim_cb);
@@ -903,7 +1004,11 @@ static void settings_gesture_tick(lv_timer_t *timer)
                 ui.drag_base_y = was_hidden ? -SCREEN_H : lv_obj_get_y(ui.settings_sheet);
                 lv_indev_reset(indev, NULL);
                 lv_indev_wait_release(indev);
-            } else if (LV_MAX(adx, ady) > SETTINGS_DRAG_CANCEL_PX || adx * 100 > ady * 115) {
+                if (ui.pager != NULL) {
+                    lv_tileview_set_tile_by_index(ui.pager, (uint32_t)ui.active_page, 0, LV_ANIM_OFF);
+                }
+            } else if ((adx >= SETTINGS_HOR_CANCEL_PX && adx * 100 > ady * 130) ||
+                       (!right_dir && ady >= SETTINGS_HOR_CANCEL_PX)) {
                 ui.sheet_drag = SHEET_DRAG_IGNORED;
                 return;
             } else {
@@ -1952,7 +2057,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     lv_obj_t *hero_btn = plain_box(ui.tile_home, 184, 155);
     lv_obj_set_pos(hero_btn, (SCREEN_W - 184) / 2, 32);
     lv_obj_add_flag(hero_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(hero_btn, on_go_sessions, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(hero_btn, on_hero_clicked, LV_EVENT_CLICKED, NULL);
     ui.hero_img = lv_image_create(hero_btn);
     lv_obj_center(ui.hero_img);
     lv_obj_remove_flag(ui.hero_img, LV_OBJ_FLAG_CLICKABLE);
@@ -2012,6 +2117,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     rebuild_questions();
     rebuild_request(false, NULL);
 
+    bind_pointer_indev(find_pointer_indev());
     ui.gesture_timer = lv_timer_create(settings_gesture_tick, 16, NULL);
     lv_timer_create(ui_tick, 35, NULL);
 }
