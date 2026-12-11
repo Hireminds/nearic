@@ -768,7 +768,7 @@ static void on_stop_voice(lv_event_t *event)
 {
     (void)event;
     if (!ui.state.active && nearic_voice_core_available()) {
-        (void)nearic_voice_stream_client_tap_to_talk();
+        (void)nearic_voice_stream_client_cancel_turn();
     }
     nearic_audio_player_stop();
     if (ui.state.active) {
@@ -1701,6 +1701,9 @@ static void ui_tick(lv_timer_t *timer)
     const bool voice_changed = has_voice &&
         (live_vst != ui.last_voice_presence || live_wss != ui.last_voice_wss);
     if (has_voice) {
+        if (live_vst != NEARIC_PRESENCE_SLEEP && live_vst != NEARIC_PRESENCE_OFFLINE) {
+            ui.local_cycle_active = false;
+        }
         ui.last_voice_presence = live_vst;
         ui.last_voice_wss = live_wss;
     }

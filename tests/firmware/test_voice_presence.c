@@ -116,6 +116,29 @@ int main(void)
     nearic_presence_on_tap(&sm, NULL, 0, 31500, &started, &ended, &stopped);
     assert(ended && sm.state == NEARIC_PRESENCE_WORK);
 
+    /* 11. Non-final voice_progress playback (final=false) returns SPEAK -> WORK instead of closing the turn! */
+    assert(nearic_presence_set_activation_mode(&sm, NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP));
+    assert(nearic_presence_on_playback_audio_start_ex(&sm, 21, false, &stop_wait));
+    assert(sm.state == NEARIC_PRESENCE_SPEAK && !sm.turn.playback_is_final);
+    assert(nearic_presence_on_playback_finished(&sm, 21, 900, 32500));
+    assert(sm.state == NEARIC_PRESENCE_WORK && sm.ota_locked);
+    assert(sm.turn.outcome == NEARIC_TURN_OUTCOME_IN_PROGRESS);
+
+    /* 12. Mid-work wake word enters LISTEN with BARGE_IN trigger; VoiceBar cancel_turn returns cleanly to SLEEP! */
+    assert(nearic_presence_on_midwork_wake(&sm, "55555555-5555-4555-8555-555555555555", 500));
+    assert(sm.state == NEARIC_PRESENCE_LISTEN && sm.turn.trigger_source == NEARIC_VOICE_TRIGGER_BARGE_IN);
+    assert(nearic_presence_cancel_turn(&sm));
+    assert(sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
+
+    /* 13. LISTEN safety watchdog (45 s) recovers stuck turn into SLEEP and unlocks OTA! */
+    assert(nearic_presence_on_wake_word(&sm, "66666666-6666-4666-8666-666666666666", 500));
+    nearic_presence_tick(&sm, 40000, &act);
+    assert(!act.watchdog_timed_out && sm.state == NEARIC_PRESENCE_LISTEN);
+    nearic_presence_tick(&sm, 40000 + NEARIC_VOICE_LISTEN_WATCHDOG_MS, &act);
+    assert(act.watchdog_timed_out && act.entered_sleep && sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
+
+    /* Start one more turn and verify WSS disconnect transitions to OFFLINE and aborts turn. */
+    assert(nearic_presence_on_wake_word(&sm, "77777777-7777-4777-8777-777777777777", 500));
     nearic_presence_set_wss_connected(&sm, false);
     assert(sm.state == NEARIC_PRESENCE_OFFLINE && !sm.ota_locked);
     assert(sm.turn.outcome == NEARIC_TURN_OUTCOME_OFFLINE_ABORTED);

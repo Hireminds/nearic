@@ -88,6 +88,11 @@ jobs:
             firmware/main/wake_word_store.c "$cjson_dir/cJSON.c" \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-presence-test"
           "$RUNNER_TEMP/nearic-voice-presence-test"
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_wake_spotter.c firmware/main/wake_spotter.c \
+            firmware/main/wake_word_store.c \
+            "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-wake-spotter-test"
+          "$RUNNER_TEMP/nearic-wake-spotter-test"
 
       - name: Build for ESP32-S3
         shell: bash

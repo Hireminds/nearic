@@ -78,8 +78,9 @@ int main(void)
     /* 1. Verify embedded default model file on disk matches nearic-service nearic@1.0.0 SHA-256! */
     FILE *fp = fopen("firmware/main/models/wake_nearic_default.tflite", "rb");
     assert(fp != NULL);
-    static uint8_t builtin_nearic[61440];
+    static uint8_t builtin_nearic[60536];
     assert(fread(builtin_nearic, 1, sizeof(builtin_nearic), fp) == sizeof(builtin_nearic));
+    assert(fgetc(fp) == EOF);
     fclose(fp);
 
     nearic_voice_hal_flash_stub_t flash;
@@ -102,10 +103,10 @@ int main(void)
     assert(strcmp(active.word_id, "nearic") == 0);
     assert(strcmp(active.display_name, "Nearic | Ниарик") == 0);
     assert(active.slot_index == 0);
-    assert(active.weights_size == 61440);
+    assert(active.weights_size == 60536);
     char sha_hex[65];
     nearic_wake_word_encode_sha256_hex(active.sha256, sha_hex);
-    assert(strcmp(sha_hex, "7777c882ccb85f09a807373c280b0745d7ce7168204b89e0ee71142fc2c09e99") == 0);
+    assert(strcmp(sha_hex, "dd68900d5601217f82bdac22dbdfbb5d473355b6e81d57e0f1daa5abff30f3c0") == 0);
 
     /* 2. Immediate hot-swap in sleep to "Тамагент" (tamagent) -> writes to Slot A (slot_index = 1). */
     static uint8_t tamagent_pkg[61440];

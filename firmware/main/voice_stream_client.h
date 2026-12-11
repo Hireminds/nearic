@@ -8,7 +8,7 @@
 #include "voice_presence.h"
 #include "wake_word_store.h"
 
-/* Initialize local wake-word store, TFLite Micro spotter, 500 ms PSRAM pre-roll, ESP-AFE duplex, and WSS worker. */
+/* Initialize local wake-word store, TFLite Micro spotter, 500 ms PSRAM pre-roll, ESP-AFE duplex, and WSS workers. */
 esp_err_t nearic_voice_stream_client_init(void);
 
 /* Update authenticated Nearic Service endpoint & registration readiness from service_runtime.c. */
@@ -28,3 +28,6 @@ bool nearic_voice_stream_client_get_ui_state(nearic_presence_state_t *out_state,
 
 /* Trigger Tap-to-Talk start / EOU / playback stop from the 3D hero screen. */
 bool nearic_voice_stream_client_tap_to_talk(void);
+
+/* Explicitly cancel any active LISTEN / WORK / SPEAK / FOLLOW_UP voice turn (VoiceBar stop button). */
+bool nearic_voice_stream_client_cancel_turn(void);

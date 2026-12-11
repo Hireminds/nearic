@@ -78,6 +78,8 @@ typedef struct {
     bool has_activation_mode;
     uint16_t gain_permille;
     uint16_t hold_ms;
+    bool is_final_playback;
+    bool has_final_playback;
     char clip_id[24];
     char reason[48];
     nearic_voice_desired_wake_t desired_wake;

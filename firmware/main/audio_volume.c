@@ -3,7 +3,9 @@
 #include <string.h>
 
 #include "bsp/esp-bsp.h"
+#include "driver/i2s_std.h"
 #include "esp_codec_dev.h"
+#include "esp_codec_dev_defaults.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
@@ -15,6 +17,10 @@ enum {
     RECORD_VERSION = 1,
     HAS_LOCAL_EDIT = 1,
     HAS_SENT_CHANGE = 2,
+    DUPLEX_RATE_HZ = 16000,
+    /* 3 x 160 frames @ 16 kHz = 30 ms total DMA buffer -> guarantees < 80 ms Barge-in speaker silence! */
+    DUPLEX_DMA_DESC_NUM = 3,
+    DUPLEX_DMA_FRAME_NUM = 160,
 };
 
 typedef struct {
@@ -35,7 +41,11 @@ static const char name_space[] = "volume";
 static const char record_key[] = "state";
 static const char hex[] = "0123456789abcdef";
 static SemaphoreHandle_t lock;
+static i2s_chan_handle_t duplex_tx_chan;
+static i2s_chan_handle_t duplex_rx_chan;
+static const audio_codec_data_if_t *duplex_i2s_data_if;
 static esp_codec_dev_handle_t speaker;
+static esp_codec_dev_handle_t microphone;
 static nearic_volume_state_t state = {.value = NEARIC_VOLUME_DEFAULT};
 
 static esp_err_t read_volume(void)
@@ -99,11 +109,166 @@ static bool save_volume(const nearic_volume_state_t *next)
         ESP_LOGW(tag, "Could not store volume state: %s", esp_err_to_name(error));
         return false;
     }
-    if (state.value != next->value && esp_codec_dev_set_out_vol(speaker, next->value) != ESP_CODEC_DEV_OK) {
+    if (state.value != next->value && speaker != NULL &&
+        esp_codec_dev_set_out_vol(speaker, next->value) != ESP_CODEC_DEV_OK) {
         ESP_LOGW(tag, "Could not set speaker volume");
     }
     state = *next;
     return true;
+}
+
+static esp_err_t init_low_latency_duplex_codecs(void)
+{
+    esp_err_t err = bsp_i2c_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+    i2c_master_bus_handle_t i2c_bus = bsp_i2c_get_handle();
+    if (i2c_bus == NULL) {
+        return ESP_FAIL;
+    }
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = DUPLEX_DMA_DESC_NUM;
+    chan_cfg.dma_frame_num = DUPLEX_DMA_FRAME_NUM;
+    chan_cfg.auto_clear = true;
+    err = i2s_new_channel(&chan_cfg, &duplex_tx_chan, &duplex_rx_chan);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(DUPLEX_RATE_HZ),
+        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = BSP_I2S_MCLK,
+            .bclk = BSP_I2S_SCLK,
+            .ws = BSP_I2S_LCLK,
+            .dout = BSP_I2S_DOUT,
+            .din = BSP_I2S_DSIN,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        },
+    };
+    if (i2s_channel_init_std_mode(duplex_tx_chan, &std_cfg) != ESP_OK ||
+        i2s_channel_enable(duplex_tx_chan) != ESP_OK ||
+        i2s_channel_init_std_mode(duplex_rx_chan, &std_cfg) != ESP_OK ||
+        i2s_channel_enable(duplex_rx_chan) != ESP_OK) {
+        return ESP_FAIL;
+    }
+
+    audio_codec_i2s_cfg_t i2s_cfg = {
+        .port = CONFIG_BSP_I2S_NUM,
+        .rx_handle = duplex_rx_chan,
+        .tx_handle = duplex_tx_chan,
+    };
+    duplex_i2s_data_if = audio_codec_new_i2s_data(&i2s_cfg);
+    if (duplex_i2s_data_if == NULL) {
+        return ESP_FAIL;
+    }
+
+    /* 1. Create & open ES7210 FIRST in 4-channel TDM (MIC1, MIC2, MIC3 hardware DAC loopback, MIC4) @ 16 kHz! */
+    audio_codec_i2c_cfg_t in_i2c_cfg = {
+        .port = BSP_I2C_NUM,
+        .addr = ES7210_CODEC_DEFAULT_ADDR,
+        .bus_handle = i2c_bus,
+    };
+    const audio_codec_ctrl_if_t *in_ctrl_if = audio_codec_new_i2c_ctrl(&in_i2c_cfg);
+    if (in_ctrl_if != NULL) {
+        es7210_codec_cfg_t es7210_cfg = {
+            .ctrl_if = in_ctrl_if,
+            .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
+        };
+        const audio_codec_if_t *in_codec_if = es7210_codec_new(&es7210_cfg);
+        if (in_codec_if != NULL) {
+            esp_codec_dev_cfg_t in_dev_cfg = {
+                .dev_type = ESP_CODEC_DEV_TYPE_IN,
+                .codec_if = in_codec_if,
+                .data_if = duplex_i2s_data_if,
+            };
+            microphone = esp_codec_dev_new(&in_dev_cfg);
+            if (microphone != NULL) {
+                esp_codec_dev_sample_info_t in_fs = {
+                    .bits_per_sample = 16,
+                    .channel = 4,
+                    .sample_rate = DUPLEX_RATE_HZ,
+                };
+                if (esp_codec_dev_open(microphone, &in_fs) == ESP_CODEC_DEV_OK) {
+                    (void)esp_codec_dev_set_in_channel_gain(
+                        microphone,
+                        ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1),
+                        30.0f);
+                    /* Keep MIC3 hardware analog loopback from ES8311 DAC at 0 dB so AEC reference never clips! */
+                    (void)esp_codec_dev_set_in_channel_gain(
+                        microphone,
+                        ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3),
+                        0.0f);
+                } else {
+                    ESP_LOGW(tag, "Could not open ES7210 in 4-channel TDM mode");
+                    esp_codec_dev_delete(microphone);
+                    microphone = NULL;
+                }
+            }
+        }
+    }
+
+    /* 2. Create & open ES8311 SECOND @ 16 kHz 1ch 16-bit (esp_codec_dev auto-aligns TX slot width to 64*fs BCLK)
+     * and keep it permanently open so I2S0 clocks never glitch during full-duplex voice turns! */
+    const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
+    audio_codec_i2c_cfg_t out_i2c_cfg = {
+        .port = BSP_I2C_NUM,
+        .addr = ES8311_CODEC_DEFAULT_ADDR,
+        .bus_handle = i2c_bus,
+    };
+    const audio_codec_ctrl_if_t *out_ctrl_if = audio_codec_new_i2c_ctrl(&out_i2c_cfg);
+    if (out_ctrl_if == NULL || gpio_if == NULL) {
+        return ESP_FAIL;
+    }
+    esp_codec_dev_hw_gain_t hw_gain = {
+        .pa_voltage = 5.0f,
+        .codec_dac_voltage = 3.3f,
+    };
+    es8311_codec_cfg_t es8311_cfg = {
+        .ctrl_if = out_ctrl_if,
+        .gpio_if = gpio_if,
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
+        .pa_pin = BSP_POWER_AMP_IO,
+        .pa_reverted = false,
+        .master_mode = false,
+        .use_mclk = true,
+        .digital_mic = false,
+        .invert_mclk = false,
+        .invert_sclk = false,
+        .hw_gain = hw_gain,
+    };
+    const audio_codec_if_t *out_codec_if = es8311_codec_new(&es8311_cfg);
+    if (out_codec_if == NULL) {
+        return ESP_FAIL;
+    }
+    esp_codec_dev_cfg_t out_dev_cfg = {
+        .dev_type = ESP_CODEC_DEV_TYPE_OUT,
+        .codec_if = out_codec_if,
+        .data_if = duplex_i2s_data_if,
+    };
+    speaker = esp_codec_dev_new(&out_dev_cfg);
+    if (speaker == NULL) {
+        return ESP_FAIL;
+    }
+    esp_codec_dev_sample_info_t out_fs = {
+        .bits_per_sample = 16,
+        .channel = 1,
+        .sample_rate = DUPLEX_RATE_HZ,
+    };
+    if (esp_codec_dev_open(speaker, &out_fs) != ESP_CODEC_DEV_OK ||
+        esp_codec_dev_set_out_vol(speaker, state.value) != ESP_CODEC_DEV_OK) {
+        esp_codec_dev_delete(speaker);
+        speaker = NULL;
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 esp_err_t nearic_audio_volume_init(void)
@@ -122,12 +287,7 @@ esp_err_t nearic_audio_volume_init(void)
     if (mutex == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    speaker = bsp_audio_codec_speaker_init();
-    if (speaker == NULL || esp_codec_dev_set_out_vol(speaker, state.value) != ESP_CODEC_DEV_OK) {
-        if (speaker != NULL) {
-            esp_codec_dev_delete(speaker);
-            speaker = NULL;
-        }
+    if (init_low_latency_duplex_codecs() != ESP_OK) {
         vSemaphoreDelete(mutex);
         return ESP_FAIL;
     }
@@ -211,4 +371,9 @@ void nearic_audio_volume_receive(const nearic_volume_snapshot_t *snapshot)
 void *nearic_audio_volume_speaker_handle(void)
 {
     return speaker;
+}
+
+void *nearic_audio_volume_microphone_handle(void)
+{
+    return microphone;
 }

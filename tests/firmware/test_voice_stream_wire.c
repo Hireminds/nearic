@@ -119,5 +119,16 @@ int main(void)
         "{\"type\":\"voice.turn.document_work\",\"turnId\":\"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\"}", &ev));
     assert(ev.kind == NEARIC_VOICE_SERVER_TURN_DOCUMENT_WORK);
 
+    assert(nearic_voice_wire_parse_server_event(
+        "{\"type\":\"voice.playback.start\",\"playbackStreamId\":70001,\"final\":false}", &ev));
+    assert(ev.kind == NEARIC_VOICE_SERVER_PLAYBACK_START);
+    assert(ev.playback_stream_id == 70001U);
+    assert(ev.has_final_playback && !ev.is_final_playback);
+
+    assert(nearic_voice_wire_parse_server_event(
+        "{\"type\":\"voice.playback.end\",\"playbackStreamId\":70001,\"audioDurationMs\":920,\"final\":true}", &ev));
+    assert(ev.kind == NEARIC_VOICE_SERVER_PLAYBACK_END);
+    assert(ev.has_final_playback && ev.is_final_playback);
+
     return 0;
 }

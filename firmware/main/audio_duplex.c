@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "bsp/esp-bsp.h"
+#include "audio_volume.h"
 #include "esp_afe_config.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
@@ -14,9 +14,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#define DUPLEX_SAMPLE_RATE_HZ 16000
 #define DUPLEX_OUT_FRAME_SAMPLES 320 /* Exact 20 ms frame for spotter, pre-roll & WSS */
-#define REF_RING_SAMPLES 8192        /* 512 ms synchronous playback reference ring */
+#define REF_RING_SAMPLES 8192        /* 512 ms fallback playback reference ring */
 #define FEED_STACK_BYTES 8192
 #define FETCH_STACK_BYTES 8192
 
@@ -102,37 +101,44 @@ static void duplex_feed_task(void *arg)
     (void)arg;
     const int chunk_samples = afe_iface->get_feed_chunksize(afe_data);
     const size_t n = chunk_samples > 0 ? (size_t)chunk_samples : 512U;
-    int16_t *rx_stereo = heap_caps_calloc(n * 2U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int16_t *ref_mono = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int16_t *mmr_interleaved = heap_caps_calloc(n * 3U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (rx_stereo == NULL || ref_mono == NULL || mmr_interleaved == NULL) {
-        ESP_LOGE(tag, "Failed to allocate AFE feed buffers");
-        free(rx_stereo);
-        free(ref_mono);
-        free(mmr_interleaved);
+    /* 4-channel TDM buffer from ES7210: [MIC1, MIC2, MIC3_HardwareAnalogRef, MIC4] ("MMRN"). */
+    int16_t *rx_4ch = heap_caps_calloc(n * 4U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int16_t *sw_ref = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (rx_4ch == NULL || sw_ref == NULL) {
+        ESP_LOGE(tag, "Failed to allocate AFE 4ch feed buffers");
+        free(rx_4ch);
+        free(sw_ref);
         vTaskDelete(NULL);
         return;
     }
 
     while (atomic_load(&duplex_running)) {
-        const int read_bytes = (int)(n * 2U * sizeof(int16_t));
-        if (esp_codec_dev_read(mic_dev, rx_stereo, read_bytes) != ESP_CODEC_DEV_OK) {
+        const int read_bytes = (int)(n * 4U * sizeof(int16_t));
+        if (esp_codec_dev_read(mic_dev, rx_4ch, read_bytes) != ESP_CODEC_DEV_OK) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        pop_playback_ref(ref_mono, n);
-        /* Interleave "MMR" = [Mic1, Mic2, SpeakerRef] for ESP-AFE AEC + 2-mic MASE/SE. */
+        /* Drain software playback reference ring so it stays aligned, and only substitute into slot 2
+         * if MIC3 hardware analog loopback is completely disconnected (all zeros while speaker is active). */
+        pop_playback_ref(sw_ref, n);
+        bool hw_ref_present = false;
         for (size_t i = 0; i < n; ++i) {
-            mmr_interleaved[i * 3U + 0U] = rx_stereo[i * 2U + 0U];
-            mmr_interleaved[i * 3U + 1U] = rx_stereo[i * 2U + 1U];
-            mmr_interleaved[i * 3U + 2U] = ref_mono[i];
+            const int16_t hw = rx_4ch[i * 4U + 2U];
+            if (hw > 12 || hw < -12) {
+                hw_ref_present = true;
+                break;
+            }
         }
-        afe_iface->feed(afe_data, mmr_interleaved);
+        if (!hw_ref_present) {
+            for (size_t i = 0; i < n; ++i) {
+                rx_4ch[i * 4U + 2U] = sw_ref[i];
+            }
+        }
+        afe_iface->feed(afe_data, rx_4ch);
     }
 
-    free(rx_stereo);
-    free(ref_mono);
-    free(mmr_interleaved);
+    free(rx_4ch);
+    free(sw_ref);
     vTaskDelete(NULL);
 }
 
@@ -176,34 +182,21 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
         return ESP_OK;
     }
 
-    mic_dev = bsp_audio_codec_microphone_init();
+    mic_dev = (esp_codec_dev_handle_t)nearic_audio_volume_microphone_handle();
     if (mic_dev == NULL) {
-        ESP_LOGW(tag, "ES7210 microphone codec init failed");
+        ESP_LOGW(tag, "ES7210 4-channel microphone handle unavailable");
         return ESP_FAIL;
     }
-
-    esp_codec_dev_sample_info_t fs = {
-        .bits_per_sample = 16,
-        .channel = 2,
-        .sample_rate = DUPLEX_SAMPLE_RATE_HZ,
-    };
-    if (esp_codec_dev_open(mic_dev, &fs) != ESP_CODEC_DEV_OK) {
-        ESP_LOGW(tag, "Could not open ES7210 at 16 kHz stereo");
-        return ESP_FAIL;
-    }
-    (void)esp_codec_dev_set_in_gain(mic_dev, 30.0f);
 
     /*
-     * Configure ESP-AFE in "MMR" (2 microphones + 1 playback reference) on Core 1:
-     * - AEC enabled (cancels ES8311 speaker output during simultaneous speech)
+     * Configure ESP-AFE in "MMRN" (MIC1, MIC2, MIC3 hardware analog ES8311 DAC feedback, MIC4 unused) on Core 1:
+     * - Zero-drift hardware AEC reference from ES7210 MIC3
      * - 2-mic SE/MASE enabled (far-field 1.5-2 m speech focus)
-     * - Moderate WebRTC NS (AFE_NS_MODE_WEBRTC) deliberately chosen instead of aggressive
-     *   deep neural noise gating so soft English consonants ("mcp", "git", "branch") are preserved
-     * - WebRTC VAD (VAD_MODE_2) + PSRAM buffer allocation (~1.5 MiB budget)
+     * - Moderate WebRTC NS (AFE_NS_MODE_WEBRTC) preserving unvoiced English consonants ("mcp", "git", "branch")
+     * - WebRTC VAD (VAD_MODE_2) + PSRAM buffer allocation
      */
-    afe_config_t *cfg = afe_config_init("MMR", NULL, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
+    afe_config_t *cfg = afe_config_init("MMRN", NULL, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
     if (cfg == NULL) {
-        esp_codec_dev_close(mic_dev);
         return ESP_ERR_NO_MEM;
     }
     cfg->aec_init = true;
@@ -226,8 +219,7 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
     afe_config_free(cfg);
 
     if (afe_iface == NULL || afe_data == NULL) {
-        ESP_LOGW(tag, "ESP-AFE initialization failed");
-        esp_codec_dev_close(mic_dev);
+        ESP_LOGW(tag, "ESP-AFE MMRN initialization failed");
         return ESP_FAIL;
     }
 
@@ -242,11 +234,10 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
         atomic_store(&duplex_running, false);
         afe_iface->destroy(afe_data);
         afe_data = NULL;
-        esp_codec_dev_close(mic_dev);
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(tag, "Full-duplex 16 kHz ES7210+ES8311 ESP-AFE active on Core 1");
+    ESP_LOGI(tag, "Full-duplex 16 kHz ES7210(MMRN)+ES8311 ESP-AFE active on Core 1");
     return ESP_OK;
 }
 

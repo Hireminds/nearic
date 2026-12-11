@@ -241,11 +241,11 @@ static void populate_builtin_fallback(nearic_wake_word_store_t *store)
         fallback.weights_size = (uint32_t)store->hal.builtin_nearic_size;
         compute_sha256(store->hal.builtin_nearic_weights, store->hal.builtin_nearic_size, fallback.sha256);
     } else {
-        /* Deterministic SHA-256 of nearic@1.0.0 default package. */
+        /* Deterministic SHA-256 of nearic@1.0.0 default TFLite Micro package. */
         (void)nearic_wake_word_decode_sha256_hex(
-            "7777c882ccb85f09a807373c280b0745d7ce7168204b89e0ee71142fc2c09e99",
+            "dd68900d5601217f82bdac22dbdfbb5d473355b6e81d57e0f1daa5abff30f3c0",
             fallback.sha256);
-        fallback.weights_size = 61440U;
+        fallback.weights_size = 60536U;
     }
     store->active = fallback;
 }
@@ -298,20 +298,20 @@ static bool verify_slot_sha256(const nearic_wake_word_store_t *store,
     return rc == 0 && memcmp(actual, expected_sha, NEARIC_WAKE_SHA256_BYTES) == 0;
 }
 
-static esp_err_t persist_active_meta(nearic_wake_word_store_t *store)
+static esp_err_t persist_model_meta(nearic_wake_word_store_t *store, const nearic_wake_word_model_t *model)
 {
     if (store->hal.meta_save == NULL) {
         return ESP_OK;
     }
     wake_nvs_record_t rec = {0};
     rec.magic = WAKE_RECORD_MAGIC;
-    memcpy(rec.word_id, store->active.word_id, sizeof(rec.word_id));
-    memcpy(rec.display_name, store->active.display_name, sizeof(rec.display_name));
-    memcpy(rec.version, store->active.version, sizeof(rec.version));
-    memcpy(rec.sha256, store->active.sha256, sizeof(rec.sha256));
-    rec.weights_size = store->active.weights_size;
-    rec.slot_index = store->active.slot_index;
-    rec.threshold_scaled = store->active.threshold_scaled;
+    memcpy(rec.word_id, model->word_id, sizeof(rec.word_id));
+    memcpy(rec.display_name, model->display_name, sizeof(rec.display_name));
+    memcpy(rec.version, model->version, sizeof(rec.version));
+    memcpy(rec.sha256, model->sha256, sizeof(rec.sha256));
+    rec.weights_size = model->weights_size;
+    rec.slot_index = model->slot_index;
+    rec.threshold_scaled = model->threshold_scaled;
     return store->hal.meta_save(&rec, sizeof(rec), store->hal.ctx);
 }
 
@@ -486,12 +486,12 @@ esp_err_t nearic_wake_word_store_stage_and_apply(nearic_wake_word_store_t *store
     }
 
     next.staged_pending = false;
-    store->active = next;
-    memset(&store->staged, 0, sizeof(store->staged));
-    esp_err_t save_err = persist_active_meta(store);
+    esp_err_t save_err = persist_model_meta(store, &next);
     if (save_err != ESP_OK) {
         return save_err;
     }
+    store->active = next;
+    memset(&store->staged, 0, sizeof(store->staged));
     if (out_activated_now != NULL) {
         *out_activated_now = true;
     }
@@ -509,10 +509,13 @@ bool nearic_wake_word_store_commit_staged(nearic_wake_word_store_t *store)
         store->active.staged_pending = false;
         return false;
     }
-    store->active = store->staged;
-    store->active.staged_pending = false;
+    nearic_wake_word_model_t next = store->staged;
+    next.staged_pending = false;
+    if (persist_model_meta(store, &next) != ESP_OK) {
+        return false;
+    }
+    store->active = next;
     memset(&store->staged, 0, sizeof(store->staged));
-    (void)persist_active_meta(store);
     return true;
 }
 

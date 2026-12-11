@@ -2,14 +2,15 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "flatbuffers/flatbuffers.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
-#include "tensorflow/lite/micro/schema/schema_generated.h"
 #include "tensorflow/lite/micro/system_setup.h"
+#include "tensorflow/lite/micro/schema/schema_generated.h"
 
 namespace {
 
-using SpotterOpResolver = tflite::MicroMutableOpResolver<12>;
+using SpotterOpResolver = tflite::MicroMutableOpResolver<20>;
 
 const tflite::Model *g_model = nullptr;
 SpotterOpResolver *g_resolver = nullptr;
@@ -36,6 +37,14 @@ SpotterOpResolver *ensure_resolver()
     res->AddAveragePool2D();
     res->AddMaxPool2D();
     res->AddAdd();
+    res->AddMul();
+    res->AddSub();
+    res->AddRelu();
+    res->AddRelu6();
+    res->AddPad();
+    res->AddConcatenation();
+    res->AddStridedSlice();
+    res->AddPack();
     g_resolver = res;
     return g_resolver;
 }
@@ -60,6 +69,14 @@ extern "C" bool nearic_tflm_bind_model(const uint8_t *weights,
     if (weights == nullptr || weights_len < 64 || arena == nullptr || arena_len < 16384) {
         return false;
     }
+    if (memcmp(weights + 4, "TFL3", 4) != 0) {
+        return false;
+    }
+    /* Bounds-check every FlatBuffer vtable, vector, and tensor offset before touching GetModel(). */
+    flatbuffers::Verifier verifier(weights, weights_len);
+    if (!tflite::VerifyModelBuffer(verifier)) {
+        return false;
+    }
     if (!g_system_initialized) {
         tflite::InitializeTarget();
         g_system_initialized = true;
@@ -79,6 +96,15 @@ extern "C" bool nearic_tflm_bind_model(const uint8_t *weights,
         interp->~MicroInterpreter();
         return false;
     }
+    TfLiteTensor *input = interp->input(0);
+    TfLiteTensor *output = interp->output(0);
+    if (input == nullptr || output == nullptr ||
+        input->type != kTfLiteInt8 || input->bytes != 49U * 40U ||
+        (output->type != kTfLiteInt8 && output->type != kTfLiteUInt8 && output->type != kTfLiteFloat32) ||
+        output->bytes < 1U) {
+        interp->~MicroInterpreter();
+        return false;
+    }
     g_model = model;
     g_interpreter = interp;
     return true;
@@ -91,7 +117,7 @@ extern "C" bool nearic_tflm_eval_window(const int8_t *mel_flat,
     if (out_prob_scaled != nullptr) {
         *out_prob_scaled = 0;
     }
-    if (g_interpreter == nullptr || mel_flat == nullptr) {
+    if (g_interpreter == nullptr || mel_flat == nullptr || elem_count < 49U * 40U) {
         return false;
     }
     TfLiteTensor *input = g_interpreter->input(0);
@@ -99,11 +125,7 @@ extern "C" bool nearic_tflm_eval_window(const int8_t *mel_flat,
     if (input == nullptr || output == nullptr || input->data.int8 == nullptr) {
         return false;
     }
-    const size_t copy_bytes = input->bytes < elem_count ? input->bytes : elem_count;
-    memcpy(input->data.int8, mel_flat, copy_bytes);
-    if (input->bytes > copy_bytes) {
-        memset(input->data.int8 + copy_bytes, -128, input->bytes - copy_bytes);
-    }
+    memcpy(input->data.int8, mel_flat, 49U * 40U);
     if (g_interpreter->Invoke() != kTfLiteOk) {
         return false;
     }

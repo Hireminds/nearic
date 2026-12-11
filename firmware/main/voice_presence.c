@@ -5,6 +5,10 @@
 static void refresh_ota_lock(nearic_presence_sm_t *sm)
 {
     sm->ota_locked = (sm->state != NEARIC_PRESENCE_SLEEP && sm->state != NEARIC_PRESENCE_OFFLINE);
+    if (sm->tracked_watchdog_state != sm->state) {
+        sm->tracked_watchdog_state = sm->state;
+        sm->state_entered_ms = 0;
+    }
 }
 
 static void assign_turn_id(nearic_voice_turn_state_t *turn, const char *turn_id)
@@ -43,6 +47,7 @@ static void begin_turn(nearic_presence_sm_t *sm,
     sm->turn.played_ms = 0;
     sm->turn.interrupted_stream_id = interrupted_stream_id;
     sm->turn.interrupted_at_ms = interrupted_at_ms;
+    sm->turn.playback_is_final = true;
     sm->turn.outcome = NEARIC_TURN_OUTCOME_IN_PROGRESS;
 
     sm->wait_cue_armed = false;
@@ -51,6 +56,7 @@ static void begin_turn(nearic_presence_sm_t *sm,
     sm->duck_restore_deadline_ms = 0;
     sm->follow_up_deadline_ms = 0;
     sm->state = NEARIC_PRESENCE_LISTEN;
+    sm->state_entered_ms = 0;
     refresh_ota_lock(sm);
 }
 
@@ -61,6 +67,7 @@ void nearic_presence_init(nearic_presence_sm_t *sm)
     }
     memset(sm, 0, sizeof(*sm));
     sm->state = NEARIC_PRESENCE_OFFLINE;
+    sm->tracked_watchdog_state = NEARIC_PRESENCE_OFFLINE;
     sm->activation_mode = NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP;
     sm->follow_up_window_ms = NEARIC_VOICE_FOLLOWUP_DEFAULT_MS;
     sm->wait_cue_delay_ms = NEARIC_VOICE_WAIT_CUE_DEFAULT_MS;
@@ -153,6 +160,19 @@ bool nearic_presence_on_wake_word(nearic_presence_sm_t *sm,
     return true;
 }
 
+bool nearic_presence_on_midwork_wake(nearic_presence_sm_t *sm,
+                                     const char *new_turn_id,
+                                     uint16_t preroll_ms)
+{
+    if (sm == NULL || !sm->wss_connected ||
+        sm->activation_mode != NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP ||
+        sm->state != NEARIC_PRESENCE_WORK) {
+        return false;
+    }
+    begin_turn(sm, new_turn_id, NEARIC_VOICE_TRIGGER_BARGE_IN, preroll_ms, 0, 0);
+    return true;
+}
+
 bool nearic_presence_on_followup_speech(nearic_presence_sm_t *sm,
                                         const char *turn_id,
                                         uint16_t preroll_ms)
@@ -204,6 +224,29 @@ void nearic_presence_on_tap(nearic_presence_sm_t *sm,
     }
 }
 
+bool nearic_presence_cancel_turn(nearic_presence_sm_t *sm)
+{
+    if (sm == NULL || !sm->wss_connected) {
+        return false;
+    }
+    if (sm->state == NEARIC_PRESENCE_SLEEP || sm->state == NEARIC_PRESENCE_OFFLINE) {
+        return false;
+    }
+    const bool had_turn = (sm->state == NEARIC_PRESENCE_LISTEN ||
+                           sm->state == NEARIC_PRESENCE_WORK ||
+                           sm->state == NEARIC_PRESENCE_SPEAK);
+    sm->turn.outcome = NEARIC_TURN_OUTCOME_CANCELLED_BY_TAP;
+    sm->turn.playback_stream_id = 0;
+    sm->wait_cue_armed = false;
+    sm->wait_cue_playing = false;
+    sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
+    sm->duck_restore_deadline_ms = 0;
+    sm->follow_up_deadline_ms = 0;
+    sm->state = NEARIC_PRESENCE_SLEEP;
+    refresh_ota_lock(sm);
+    return had_turn;
+}
+
 bool nearic_presence_on_eou(nearic_presence_sm_t *sm, uint16_t custom_wait_ms, uint64_t now_ms)
 {
     if (sm == NULL || !sm->wss_connected || sm->state != NEARIC_PRESENCE_LISTEN) {
@@ -213,10 +256,14 @@ bool nearic_presence_on_eou(nearic_presence_sm_t *sm, uint16_t custom_wait_ms, u
         sm->wait_cue_delay_ms = custom_wait_ms;
     }
     sm->state = NEARIC_PRESENCE_WORK;
+    sm->state_entered_ms = now_ms;
     sm->wait_cue_armed = true;
     sm->wait_cue_playing = false;
     sm->wait_cue_deadline_ms = now_ms + sm->wait_cue_delay_ms;
     refresh_ota_lock(sm);
+    if (now_ms > 0) {
+        sm->state_entered_ms = now_ms;
+    }
     return true;
 }
 
@@ -225,17 +272,23 @@ void nearic_presence_on_turn_cancelled(nearic_presence_sm_t *sm)
     if (sm == NULL || !sm->wss_connected) {
         return;
     }
-    if (sm->state == NEARIC_PRESENCE_LISTEN || sm->state == NEARIC_PRESENCE_WORK) {
+    if (sm->state == NEARIC_PRESENCE_LISTEN ||
+        sm->state == NEARIC_PRESENCE_WORK ||
+        sm->state == NEARIC_PRESENCE_SPEAK) {
+        sm->turn.playback_stream_id = 0;
         sm->wait_cue_armed = false;
         sm->wait_cue_playing = false;
+        sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
+        sm->duck_restore_deadline_ms = 0;
         sm->state = NEARIC_PRESENCE_SLEEP;
         refresh_ota_lock(sm);
     }
 }
 
-bool nearic_presence_on_playback_audio_start(nearic_presence_sm_t *sm,
-                                             uint32_t playback_stream_id,
-                                             bool *out_stop_wait_cue)
+bool nearic_presence_on_playback_audio_start_ex(nearic_presence_sm_t *sm,
+                                                uint32_t playback_stream_id,
+                                                bool is_final_playback,
+                                                bool *out_stop_wait_cue)
 {
     if (out_stop_wait_cue != NULL) {
         *out_stop_wait_cue = false;
@@ -252,11 +305,19 @@ bool nearic_presence_on_playback_audio_start(nearic_presence_sm_t *sm,
         sm->turn.playback_stream_id = playback_stream_id;
         sm->turn.played_ms = 0;
     }
+    sm->turn.playback_is_final = is_final_playback;
     sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
     sm->duck_restore_deadline_ms = 0;
     sm->state = NEARIC_PRESENCE_SPEAK;
     refresh_ota_lock(sm);
     return true;
+}
+
+bool nearic_presence_on_playback_audio_start(nearic_presence_sm_t *sm,
+                                             uint32_t playback_stream_id,
+                                             bool *out_stop_wait_cue)
+{
+    return nearic_presence_on_playback_audio_start_ex(sm, playback_stream_id, true, out_stop_wait_cue);
 }
 
 bool nearic_presence_accept_downlink_frame(nearic_presence_sm_t *sm, uint16_t frame_turn_slot)
@@ -331,11 +392,22 @@ bool nearic_presence_on_playback_finished(nearic_presence_sm_t *sm,
     if (final_played_ms >= sm->turn.played_ms) {
         sm->turn.played_ms = final_played_ms;
     }
-    sm->turn.outcome = NEARIC_TURN_OUTCOME_COMPLETED;
+    const bool is_final = sm->turn.playback_is_final;
     sm->turn.playback_stream_id = 0;
     sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
     sm->duck_restore_deadline_ms = 0;
 
+    if (!is_final) {
+        /* Intermediate voice_progress or queued acknowledgement finished -> return to WORK while agent continues! */
+        sm->state = NEARIC_PRESENCE_WORK;
+        refresh_ota_lock(sm);
+        if (now_ms > 0) {
+            sm->state_entered_ms = now_ms;
+        }
+        return true;
+    }
+
+    sm->turn.outcome = NEARIC_TURN_OUTCOME_COMPLETED;
     if (sm->activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
         sm->state = NEARIC_PRESENCE_FOLLOW_UP;
         sm->follow_up_deadline_ms = now_ms + sm->follow_up_window_ms;
@@ -355,6 +427,27 @@ void nearic_presence_tick(nearic_presence_sm_t *sm,
     if (sm == NULL) {
         if (out_actions != NULL) *out_actions = act;
         return;
+    }
+
+    if ((sm->state == NEARIC_PRESENCE_LISTEN || sm->state == NEARIC_PRESENCE_WORK) && now_ms > 0) {
+        if (sm->state_entered_ms == 0) {
+            sm->state_entered_ms = now_ms;
+        } else {
+            const uint64_t limit = (sm->state == NEARIC_PRESENCE_LISTEN)
+                ? NEARIC_VOICE_LISTEN_WATCHDOG_MS
+                : NEARIC_VOICE_WORK_WATCHDOG_MS;
+            if (now_ms >= sm->state_entered_ms + limit) {
+                sm->wait_cue_armed = false;
+                sm->wait_cue_playing = false;
+                sm->turn.playback_stream_id = 0;
+                sm->state = NEARIC_PRESENCE_SLEEP;
+                refresh_ota_lock(sm);
+                act.watchdog_timed_out = true;
+                act.entered_sleep = true;
+                if (out_actions != NULL) *out_actions = act;
+                return;
+            }
+        }
     }
 
     if (sm->state == NEARIC_PRESENCE_WORK && sm->wait_cue_armed &&

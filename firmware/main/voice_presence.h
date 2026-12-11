@@ -14,6 +14,9 @@
 #define NEARIC_VOICE_WAIT_CUE_DEFAULT_MS 700U
 #define NEARIC_VOICE_WAIT_CUE_MAX_MS 1500U
 
+#define NEARIC_VOICE_LISTEN_WATCHDOG_MS 45000U
+#define NEARIC_VOICE_WORK_WATCHDOG_MS 120000U
+
 #define NEARIC_VOICE_DUCK_GAIN_MIN 200U
 #define NEARIC_VOICE_DUCK_GAIN_DEFAULT 280U
 #define NEARIC_VOICE_DUCK_GAIN_FULL 1000U
@@ -47,6 +50,7 @@ typedef struct {
     uint32_t played_ms;
     uint32_t interrupted_stream_id;
     uint32_t interrupted_at_ms;
+    bool playback_is_final;
     nearic_voice_turn_outcome_t outcome;
 } nearic_voice_turn_state_t;
 
@@ -67,6 +71,8 @@ typedef struct {
     bool wait_cue_playing;
     uint64_t duck_restore_deadline_ms;
     uint64_t follow_up_deadline_ms;
+    uint64_t state_entered_ms;
+    nearic_presence_state_t tracked_watchdog_state;
 } nearic_presence_sm_t;
 
 typedef struct {
@@ -74,6 +80,7 @@ typedef struct {
     bool stop_wait_cue;
     bool entered_sleep;
     bool restore_duck_gain;
+    bool watchdog_timed_out;
 } nearic_presence_tick_actions_t;
 
 void nearic_presence_init(nearic_presence_sm_t *sm);
@@ -94,6 +101,11 @@ bool nearic_presence_on_wake_word(nearic_presence_sm_t *sm,
                                   const char *turn_id,
                                   uint16_t preroll_ms);
 
+/* Wake word spotter hit during work -> enters listen to steer/queue/interrupt busy agent. */
+bool nearic_presence_on_midwork_wake(nearic_presence_sm_t *sm,
+                                     const char *new_turn_id,
+                                     uint16_t preroll_ms);
+
 /* VAD speech onset during follow_up window (7-10 s) -> enters listen without repeating wake word. */
 bool nearic_presence_on_followup_speech(nearic_presence_sm_t *sm,
                                         const char *turn_id,
@@ -103,7 +115,7 @@ bool nearic_presence_on_followup_speech(nearic_presence_sm_t *sm,
  * Tap-to-Talk gesture on the 3D hero screen:
  * - sleep / follow_up -> starts listen (out_started_turn = true)
  * - listen -> finishes user utterance into work (out_ended_audio = true)
- * - speak -> stops playback immediately into sleep (out_stopped_playback = true)
+ * - speak / work -> stops playback immediately into sleep (out_stopped_playback = true)
  */
 void nearic_presence_on_tap(nearic_presence_sm_t *sm,
                             const char *new_turn_id,
@@ -113,16 +125,24 @@ void nearic_presence_on_tap(nearic_presence_sm_t *sm,
                             bool *out_ended_audio,
                             bool *out_stopped_playback);
 
+/* Explicit VoiceBar stop button: cancels active listen/work/speak/follow_up turn into sleep. */
+bool nearic_presence_cancel_turn(nearic_presence_sm_t *sm);
+
 /* Semantic EOU from Nearic Service -> listen -> work + arms 700 ms WaitingClip timer. */
 bool nearic_presence_on_eou(nearic_presence_sm_t *sm, uint16_t custom_wait_ms, uint64_t now_ms);
 
-/* Empty/false-wake cancellation from Service -> returns cleanly to sleep. */
+/* Empty/false-wake cancellation or server turn error -> returns cleanly to sleep. */
 void nearic_presence_on_turn_cancelled(nearic_presence_sm_t *sm);
 
 /* First downlink audio frame for playback_stream_id -> cancels WaitingClip and enters speak. */
 bool nearic_presence_on_playback_audio_start(nearic_presence_sm_t *sm,
                                              uint32_t playback_stream_id,
                                              bool *out_stop_wait_cue);
+
+bool nearic_presence_on_playback_audio_start_ex(nearic_presence_sm_t *sm,
+                                                uint32_t playback_stream_id,
+                                                bool is_final_playback,
+                                                bool *out_stop_wait_cue);
 
 /* Update exact DAC-counted playedMs and check whether stream_id matches active playback. */
 bool nearic_presence_accept_downlink_frame(nearic_presence_sm_t *sm, uint16_t frame_turn_slot);
@@ -144,18 +164,18 @@ bool nearic_presence_on_barge_in(nearic_presence_sm_t *sm,
                                  uint32_t exact_played_ms,
                                  uint16_t preroll_ms);
 
-/* Playback finished draining through ES8311 -> enters follow_up (7-10 s) or sleep. */
+/* Playback finished draining through ES8311 -> enters work (if non-final progress) or follow_up/sleep. */
 bool nearic_presence_on_playback_finished(nearic_presence_sm_t *sm,
                                           uint32_t playback_stream_id,
                                           uint32_t final_played_ms,
                                           uint64_t now_ms);
 
-/* Periodic timer evaluation (700 ms wait cue, ducking hold release, 7-10 s follow-up expiry). */
+/* Advance timers (700 ms wait cue, duck hold expiry, 7-10 s follow-up window, listen/work watchdogs). */
 void nearic_presence_tick(nearic_presence_sm_t *sm,
                           uint64_t now_ms,
                           nearic_presence_tick_actions_t *out_actions);
 
-/* Map presence state to 3D hero choreography mode (specs/003-voice-core/data-model.md Section 3). */
+/* Map live voice presence state onto 3D hero animation mode. */
 nearic_demo_mode_t nearic_presence_to_hero_mode(const nearic_presence_sm_t *sm);
 
 /* Global runtime hooks queried by service_runtime.c and demo_ui.c (weak/stubbable in host tests). */

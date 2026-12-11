@@ -127,22 +127,28 @@ char *nearic_voice_wire_encode_hello(const nearic_wake_word_model_t *active_wake
 
     cJSON *root = cJSON_CreateObject();
     cJSON *wake = cJSON_CreateObject();
-    if (root == NULL || wake == NULL) {
+    cJSON *caps_arr = cJSON_CreateStringArray(caps, 5);
+    cJSON *codecs_arr = cJSON_CreateStringArray(codecs, 1);
+    if (root == NULL || wake == NULL || caps_arr == NULL || codecs_arr == NULL) {
         cJSON_Delete(root);
         cJSON_Delete(wake);
+        cJSON_Delete(caps_arr);
+        cJSON_Delete(codecs_arr);
         return NULL;
     }
-    cJSON_AddStringToObject(wake, "wordId", active_wake->word_id);
-    cJSON_AddStringToObject(wake, "version", active_wake->version);
-    cJSON_AddStringToObject(wake, "sha256", sha_hex);
-
-    cJSON_AddStringToObject(root, "type", "voice.hello");
-    cJSON_AddNumberToObject(root, "protocolVersion", 1);
-    cJSON_AddItemToObject(root, "capabilities", cJSON_CreateStringArray(caps, 5));
-    cJSON_AddItemToObject(root, "codecs", cJSON_CreateStringArray(codecs, 1));
-    cJSON_AddItemToObject(root, "activeWakeWord", wake);
-    cJSON_AddStringToObject(root, "activationMode", nearic_voice_activation_mode_str(mode));
-    cJSON_AddNumberToObject(root, "volumePercent", volume_percent);
+    if (cJSON_AddStringToObject(wake, "wordId", active_wake->word_id) == NULL ||
+        cJSON_AddStringToObject(wake, "version", active_wake->version) == NULL ||
+        cJSON_AddStringToObject(wake, "sha256", sha_hex) == NULL ||
+        cJSON_AddStringToObject(root, "type", "voice.hello") == NULL ||
+        cJSON_AddNumberToObject(root, "protocolVersion", 1) == NULL ||
+        !cJSON_AddItemToObject(root, "capabilities", caps_arr) ||
+        !cJSON_AddItemToObject(root, "codecs", codecs_arr) ||
+        !cJSON_AddItemToObject(root, "activeWakeWord", wake) ||
+        cJSON_AddStringToObject(root, "activationMode", nearic_voice_activation_mode_str(mode)) == NULL ||
+        cJSON_AddNumberToObject(root, "volumePercent", volume_percent) == NULL) {
+        cJSON_Delete(root);
+        return NULL;
+    }
 
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -174,9 +180,14 @@ char *nearic_voice_wire_encode_turn_start(const char *turn_id,
     }
     if (interrupted_stream_id > 0) {
         cJSON *intr = cJSON_CreateObject();
-        cJSON_AddNumberToObject(intr, "playbackStreamId", (double)interrupted_stream_id);
-        cJSON_AddNumberToObject(intr, "playedMs", (double)interrupted_played_ms);
-        cJSON_AddItemToObject(root, "interrupted", intr);
+        if (intr == NULL ||
+            cJSON_AddNumberToObject(intr, "playbackStreamId", (double)interrupted_stream_id) == NULL ||
+            cJSON_AddNumberToObject(intr, "playedMs", (double)interrupted_played_ms) == NULL ||
+            !cJSON_AddItemToObject(root, "interrupted", intr)) {
+            cJSON_Delete(intr);
+            cJSON_Delete(root);
+            return NULL;
+        }
     } else {
         cJSON_AddNullToObject(root, "interrupted");
     }
@@ -339,6 +350,13 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
     const char *mode_str = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "activationMode"));
     if (nearic_voice_parse_activation_mode(mode_str, &out_event->activation_mode)) {
         out_event->has_activation_mode = true;
+    }
+
+    out_event->is_final_playback = true;
+    const cJSON *final_item = cJSON_GetObjectItemCaseSensitive(root, "final");
+    if (cJSON_IsBool(final_item)) {
+        out_event->is_final_playback = cJSON_IsTrue(final_item);
+        out_event->has_final_playback = true;
     }
 
     if (strcmp(type, "voice.ready") == 0) {
