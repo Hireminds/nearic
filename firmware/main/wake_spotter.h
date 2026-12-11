@@ -1,0 +1,49 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+#include "wake_word_store.h"
+
+#define NEARIC_SPOTTER_MEL_BINS 40U
+#define NEARIC_SPOTTER_WINDOW_FRAMES 49U /* 980 ms sliding window @ 20 ms stride */
+#define NEARIC_SPOTTER_COOLDOWN_FRAMES 45U /* 900 ms refractory period after trigger */
+#define NEARIC_SPOTTER_ARENA_BYTES (64U * 1024U)
+
+typedef struct {
+    nearic_wake_word_store_t *store;
+    uint8_t *weights_buf;
+    size_t weights_len;
+    uint8_t *tensor_arena;
+    int8_t mel_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
+    uint16_t frames_filled;
+    uint16_t cooldown_remaining;
+    uint8_t hit_streak;
+    bool tflm_graph_ready;
+    bool initialized;
+} nearic_wake_spotter_t;
+
+esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_word_store_t *store);
+void nearic_wake_spotter_deinit(nearic_wake_spotter_t *spotter);
+
+/* Hot-swap active weights from store into the pre-allocated PSRAM arena (< 50 ms, zero reboot). */
+esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter);
+
+/*
+ * Feed one 20 ms (320-sample) 16 kHz clean AEC+NS mono PCM frame.
+ * Computes 40-bin int8 log-mel features, evaluates active microWakeWord model,
+ * and returns true when probability >= active.threshold_scaled / 100.
+ */
+bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
+                                       const int16_t pcm_frame[320],
+                                       bool vad_speech,
+                                       uint8_t *out_score_scaled);
+
+#ifdef ESP_PLATFORM
+/* C++ TFLite Micro MicroInterpreter bridge (wake_spotter_tflm.cc). */
+bool nearic_tflm_bind_model(const uint8_t *weights, size_t weights_len, uint8_t *arena, size_t arena_len);
+bool nearic_tflm_eval_window(const int8_t *mel_flat, size_t elem_count, uint8_t *out_prob_scaled);
+void nearic_tflm_release(void);
+#endif

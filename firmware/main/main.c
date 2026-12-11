@@ -21,6 +21,7 @@
 #include "service_runtime.h"
 #include "update.h"
 #include "usb_preparation.h"
+#include "voice_stream_client.h"
 
 static const char *TAG = "nearic";
 static atomic_bool wifi_setup_requested;
@@ -139,6 +140,10 @@ void app_main(void)
     error = nearic_audio_player_init();
     if (error != ESP_OK) {
         ESP_LOGW(TAG, "Audio player unavailable: %s", esp_err_to_name(error));
+    }
+    error = nearic_voice_stream_client_init();
+    if (error != ESP_OK) {
+        ESP_LOGW(TAG, "Voice duplex core unavailable: %s", esp_err_to_name(error));
     }
 
     error = nearic_update_read_rollback(NULL, NULL);

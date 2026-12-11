@@ -14,12 +14,19 @@ typedef struct {
 } nearic_service_ota_t;
 
 typedef struct {
+    const char *word_id;
+    const char *version;
+    uint8_t sha256[NEARIC_UPDATE_SHA256_SIZE];
+} nearic_active_wake_report_t;
+
+typedef struct {
     const char *const *capabilities;
     int capability_count;
     const cJSON *operation_result;
     const char *renew_registration_code;
     const nearic_volume_change_t *volume_change;
     const nearic_demo_answer_t *demo_answer;
+    const nearic_active_wake_report_t *active_wake_word;
     uint32_t demo_revision;
     uint32_t demo_wait_ms;
     bool (*can_update)(void *context);

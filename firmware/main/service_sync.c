@@ -44,6 +44,28 @@ static cJSON *make_rollback(const rollback_report_t *report)
     return json;
 }
 
+static cJSON *make_active_wake(const nearic_active_wake_report_t *wake)
+{
+    if (wake == NULL || wake->word_id == NULL || wake->word_id[0] == '\0' ||
+        wake->version == NULL || wake->version[0] == '\0') {
+        return NULL;
+    }
+    char sha[NEARIC_UPDATE_SHA256_SIZE * 2 + 1];
+    for (size_t i = 0; i < NEARIC_UPDATE_SHA256_SIZE; ++i) {
+        sha[i * 2] = hex[wake->sha256[i] >> 4];
+        sha[i * 2 + 1] = hex[wake->sha256[i] & 15];
+    }
+    sha[sizeof(sha) - 1] = '\0';
+    cJSON *json = cJSON_CreateObject();
+    if (!cJSON_AddStringToObject(json, "wordId", wake->word_id) ||
+        !cJSON_AddStringToObject(json, "version", wake->version) ||
+        !cJSON_AddStringToObject(json, "sha256", sha)) {
+        cJSON_Delete(json);
+        return NULL;
+    }
+    return json;
+}
+
 static char *make_request(const nearic_service_sync_input_t *input, const rollback_report_t *report)
 {
     cJSON *json = cJSON_CreateObject();
@@ -61,6 +83,8 @@ static char *make_request(const nearic_service_sync_input_t *input, const rollba
          add_json(json, "volumeChange", nearic_volume_encode_change(input->volume_change))) &&
         (input->demo_answer == NULL || !input->demo_answer->pending ||
          add_json(json, "demoAnswer", nearic_demo_encode_answer(input->demo_answer))) &&
+        (input->active_wake_word == NULL ||
+         add_json(json, "activeWakeWord", make_active_wake(input->active_wake_word))) &&
         (input->demo_wait_ms == 0 ||
          (cJSON_AddNumberToObject(json, "demoRevision", input->demo_revision) &&
           cJSON_AddNumberToObject(json, "demoWaitMs", input->demo_wait_ms)))) {

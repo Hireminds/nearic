@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 #include "service_status.h"
 #include "service_sync.h"
+#include "voice_stream_client.h"
 
 #ifdef NEARIC_HAS_PILOT_PROFILE
 #include "nearic_pilot_profile.h"
@@ -126,6 +127,9 @@ static void observe_step(void *context, nearic_join_step_t step)
 
 static bool can_update(void *context)
 {
+    if (nearic_voice_presence_ota_locked()) {
+        return false;
+    }
     update_context_t *update = context;
     portENTER_CRITICAL(&service_lock);
     const bool allowed = service_link.online && service_link.generation == update->generation;
@@ -163,8 +167,16 @@ static void publish_registration(uint32_t generation, const nearic_registration_
 
 static void poll_service(void *context)
 {
-    static const char *const capabilities[] = {"status", "pairing_display", "ota", "channel_status", "volume"};
+    static const char *const capabilities[] = {
+        "status", "pairing_display", "ota", "channel_status", "volume",
+        "voice_duplex_v1", "wake_word_hotswap_tflite_v1"
+    };
+    static const char *const capabilities_no_vol[] = {
+        "status", "pairing_display", "ota", "channel_status",
+        "voice_duplex_v1", "wake_word_hotswap_tflite_v1"
+    };
     const bool volume_available = nearic_audio_volume_available();
+    const bool voice_available = nearic_voice_core_available();
     const nearic_pilot_profile_t *profile = context;
     nearic_update_endpoint_t endpoint = profile->origin;
     nearic_device_grant_t grant = {0};
@@ -180,6 +192,7 @@ static void poll_service(void *context)
     while (true) {
         service_link_t current = read_link();
         if (!current.online || grant_rejected) {
+            nearic_voice_stream_client_disconnect();
             registered_once = false;
             last_demo_revision = 0;
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -221,13 +234,23 @@ static void poll_service(void *context)
             const bool allow_long_poll = registered_once && !sending_volume && !sending_demo_answer &&
                 result == NULL && current.renewal[0] == '\0';
             update_context_t update = { .generation = current.generation, .ota = &ota };
+            nearic_wake_word_model_t wake_snapshot = {0};
+            nearic_active_wake_report_t wake_report = {0};
+            const bool has_wake = voice_available && nearic_voice_stream_client_get_active_wake(&wake_snapshot);
+            if (has_wake) {
+                wake_report.word_id = wake_snapshot.word_id;
+                wake_report.version = wake_snapshot.version;
+                memcpy(wake_report.sha256, wake_snapshot.sha256, sizeof(wake_report.sha256));
+            }
+            const int base_cap_count = volume_available ? 5 : 4;
             nearic_service_sync_input_t input = {
-                .capabilities = capabilities,
-                .capability_count = volume_available ? 5 : 4,
+                .capabilities = volume_available ? capabilities : capabilities_no_vol,
+                .capability_count = voice_available ? (base_cap_count + 2) : base_cap_count,
                 .operation_result = result,
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
                 .volume_change = sending_volume ? &volume_change : NULL,
                 .demo_answer = sending_demo_answer ? &demo_answer : NULL,
+                .active_wake_word = has_wake ? &wake_report : NULL,
                 .demo_revision = last_demo_revision,
                 .demo_wait_ms = allow_long_poll ? SERVICE_DEMO_LONG_POLL_MS : 0,
                 .can_update = can_update,
@@ -258,6 +281,8 @@ static void poll_service(void *context)
                     last_demo_revision = next_demo_rev;
                     nearic_demo_runtime_receive(&output.demo_state, &endpoint);
                     nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
+                    nearic_voice_stream_client_configure(
+                        &endpoint, registration.phase >= NEARIC_REGISTRATION_REGISTERED);
                 }
             }
             cJSON_Delete(output.snapshot);
@@ -270,6 +295,7 @@ static void poll_service(void *context)
                 portEXIT_CRITICAL(&service_lock);
             }
             if (output.http_status == 401 || output.http_status == 403) {
+                nearic_voice_stream_client_disconnect();
                 explicit_bzero(&grant, sizeof(grant));
                 status = (nearic_service_status_t){0};
                 endpoint.access_token = NULL;

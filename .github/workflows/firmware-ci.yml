@@ -69,6 +69,25 @@ jobs:
             tests/firmware/test_station_measurement.c firmware/main/station_measurement.c \
             "$mbedtls_dir/library/libmbedcrypto.a" -o "$RUNNER_TEMP/nearic-station-measurement-test"
           "$RUNNER_TEMP/nearic-station-measurement-test"
+          cc "${flags[@]}" -I tests/firmware/stubs \
+            tests/firmware/test_voice_preroll.c firmware/main/voice_preroll.c \
+            -o "$RUNNER_TEMP/nearic-voice-preroll-test"
+          "$RUNNER_TEMP/nearic-voice-preroll-test"
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_wake_word_store.c firmware/main/wake_word_store.c \
+            "$mbedtls_dir/library/libmbedcrypto.a" -o "$RUNNER_TEMP/nearic-wake-word-store-test"
+          "$RUNNER_TEMP/nearic-wake-word-store-test"
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_voice_stream_wire.c firmware/main/voice_stream_wire.c \
+            firmware/main/wake_word_store.c "$cjson_dir/cJSON.c" \
+            "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-wire-test"
+          "$RUNNER_TEMP/nearic-voice-stream-wire-test"
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_voice_presence.c firmware/main/voice_presence.c \
+            firmware/main/voice_waiting_clips.c firmware/main/voice_stream_wire.c \
+            firmware/main/wake_word_store.c "$cjson_dir/cJSON.c" \
+            "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-presence-test"
+          "$RUNNER_TEMP/nearic-voice-presence-test"
 
       - name: Build for ESP32-S3
         shell: bash
