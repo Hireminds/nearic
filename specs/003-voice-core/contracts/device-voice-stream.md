@@ -1,0 +1,112 @@
+# Контракт потокового голосового канала и смены модели споттера (`BOX ↔ Nearic Service`)
+
+**Фича**: [spec.md](../spec.md) · **Модель данных**: [data-model.md](../data-model.md) · **Связанный сервис**: `nearic-service` (`specs/005-voice-channel/contracts/voice-gateway.md`)
+
+## 1. Защищённый дуплексный транспорт `WSS`
+
+- **Endpoint**: `wss://<service-host>/device/v1/voice/stream`
+- **Аутентификация**: существующий отзываемый токен доступа устройства из `device_access` (`Authorization: Bearer <deviceAccessToken>`) с проверкой серверного TLS-сертификата и синхронизированных часов (`clock_sync`). Устройство никогда не хранит и не получает ключи провайдеров STT/TTS или токены агента.
+- **Keepalive и восстановление**: WebSocket `ping/pong` каждые `15 с`; при отсутствии `pong` более `5 с` соединение закрывается, автомат переходит в `offline` и запускает экспоненциальный переподъём `500 мс .. 10 с` с джиттером.
+
+---
+
+## 2. Бинарные аудио-кадры (`20 мс`)
+
+В обоих направлениях бинарный кадр WebSocket несёт `8`-байтовый заголовок фиксированной длины (little-endian) и полезную аудио-нагрузку ровно за `20 мс`:
+
+| Смещение | Размер | Поле | Описание |
+|---|---|---|---|
+| `0` | `1 B` | `direction_flags` | Бит `0`: `0` = `uplink` (`BOX -> Service`), `1` = `downlink` (`Service -> BOX`); Бит `1`: `1` = кадр из кольцевого пребуфера `500 мс`; Бит `2`: `1` = финальный кадр потока (`eof`). |
+| `1` | `1 B` | `codec_id` | `0x01` = `pcm_s16le_16k` (`640` байт, базовый обязательный кодек Итерации 1); `0x02` = `opus_16k` (опциональное согласование). |
+| `2..3` | `2 B` | `turn_slot` | Младший 16-битный идентификатор текущего хода / `playbackStreamId` для мгновенной фильтрации устаревших пакетов после `barge-in`. |
+| `4..7` | `4 B` | `seq` | Монотонный номер `20 мс` кадра (`0, 1, 2, ...`). |
+| `8..N` | `640 B` (PCM) | `payload` | `320` моно-отсчётов `int16_t` (`16 кГц`) после локального `ESP-AFE` (`AEC + NS`) для `uplink` либо синтезированный голос ответа для `downlink`. |
+
+**Правило приватности (`FR-001`)**: Пока `PresenceStateMachine.state` равен `sleep` или `offline`, устройство отправляет `0` бинарных `uplink`-кадров.
+
+---
+
+## 3. Текстовые JSON-кадры управления (`WSS`)
+
+### 3.1. Рукопожатие и возможности (`BOX -> Service`: `voice.hello`)
+
+Отправляется сразу после открытия `WSS`:
+
+```json
+{
+  "type": "voice.hello",
+  "protocolVersion": 1,
+  "capabilities": [
+    "voice_duplex_v1",
+    "afe_aec_2mic_es7210",
+    "wake_word_hotswap_tflite_v1",
+    "barge_in_80ms",
+    "local_wait_cues_v1"
+  ],
+  "codecs": ["pcm_s16le_16k"],
+  "activeWakeWord": {
+    "wordId": "nearic",
+    "version": "1.0.0",
+    "sha256": "3b9c8d2a4f1e6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c"
+  },
+  "activationMode": "spotter_followup",
+  "volumePercent": 65
+}
+```
+
+### 3.2. Конфигурация сессии и назначенное слово активации (`Service -> BOX`: `voice.ready` / `voice.wake_word.assign`)
+
+```json
+{
+  "type": "voice.ready",
+  "codec": "pcm_s16le_16k",
+  "followUpWindowMs": 8000,
+  "waitCueDelayMs": 700,
+  "desiredWakeWord": {
+    "wordId": "tamagent",
+    "displayName": "Тамагент",
+    "version": "1.0.0",
+    "sha256": "8f14e45fceea167a5a36dedd4bea25438f14e45fceea167a5a36dedd4bea2543",
+    "sizeBytes": 61440,
+    "downloadPath": "/device/v1/voice/wake-words/tamagent/1.0.0.tflite",
+    "thresholdScaled": 82
+  }
+}
+```
+
+Если `desiredWakeWord.wordId` или `sha256` отличается от активного `WakeWordModel`, устройство скачивает пакет по HTTPS (`GET <downloadPath>`), сверяет `SHA-256` и размер `8192..122880` байт, сохраняет в свободный A/B-слот и применяет сразу (в `sleep`) либо по завершении текущего хода (`stagedPending = true`), подтверждая кадром `voice.wake_word.activated`.
+
+### 3.3. Старт реплики или голосового перебивания (`BOX -> Service`: `voice.turn.start`)
+
+Немедленно при срабатывании споттера, `tap_to_talk`, речи в `follow_up` или локальном `barge_in` устройство отправляет `voice.turn.start` (по которому сервис мгновенно прогревает STT, TTS и канал коннектора), а следом выгружает `25` бинарных кадров пребуфера (`500 мс`, флаг `bit 1 = 1`) и живой поток:
+
+```json
+{
+  "type": "voice.turn.start",
+  "turnId": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "turnSlot": 14,
+  "trigger": "barge_in",
+  "prerollMs": 500,
+  "wakeWordId": "tamagent",
+  "interrupted": {
+    "playbackStreamId": 13,
+    "playedMs": 4180
+  }
+}
+```
+
+Для обычного старта из `sleep` или `follow_up` поле `interrupted` равно `null`.
+
+### 3.4. Реакция поддакивания, перебивания и воспроизведения (`Service <-> BOX`)
+
+- **`Service -> BOX`: `voice.playback.duck`** — `{ "type": "voice.playback.duck", "playbackStreamId": 13, "gainPermille": 280, "holdMs": 450 }` — мягкое приглушение без сброса буфера при коротком подтверждении («угу», «понял»).
+- **`Service -> BOX`: `voice.playback.stop`** — `{ "type": "voice.playback.stop", "playbackStreamId": 13, "reason": "barge_in" }` — принудительная очистка буфера динамика быстрее `80 мс`, если серверный STT классифицировал перебивание раньше локального порога.
+- **`Service -> BOX`: `voice.playback.start` / `voice.playback.end`** — открывает и завершает поток `downlink` с новым `playbackStreamId` (`turn_slot`). При приходе первого аудио-кадра устройство мгновенно останавливает локальный `WaitingClip` и переводит героя в `speak`.
+- **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
+- **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 700 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `700 мс` до `WaitingClip`.
+
+---
+
+## 4. Расширение синхронизации `/device/v1/sync`
+
+В периодическом HTTPS-обмене `service_sync` устройство дополнительно передаёт в `capabilities` маркеры голосового ядра и поле `activeWakeWord` (`wordId`, `version`, `sha256`), чтобы сервис и кабинет видели текущее слово активации даже при временно неактивном `WSS`, а колбэк `can_update` возвращает `false`, пока `PresenceStateMachine.otaLocked == true`.
