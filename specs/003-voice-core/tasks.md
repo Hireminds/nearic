@@ -1,0 +1,131 @@
+# Tasks: Голосовое ядро и споттер устройства
+
+**Input**: Design documents from `/specs/003-voice-core/`
+
+**Prerequisites**: `plan.md`, `spec.md`, `research.md`, `data-model.md`, `contracts/device-voice-stream.md`, `quickstart.md`
+
+**Tests**: Каждая задача включает детерминированные модульные/контрактные C11-проверки на хосте (`tests/firmware/`), а финальная задача фиксирует акустическую и ресурсную приёмку на физическом `ESP32-S3-BOX-3B` в соответствии с Конституцией (`Принцип II`, `Принцип VI`).
+
+**Organization**: Задачи сгруппированы по фазам и пользовательским историям (`US1..US4`), снабжены якорями `### T001..T008` для прямой привязки из Linear и допускают независимую проверку каждого инкремента.
+
+## Format: `[ID] [P?] [Story] Description`
+
+- **[P]**: Можно выполнять параллельно (разные файлы, нет блокирующих зависимостей)
+- **[Story]**: Принадлежность пользовательской истории (`[US1]`, `[US2]`, `[US3]`, `[US4]`)
+- Каждая задача указывает точные пути файлов и канонические поля `data-model.md`
+
+---
+
+## Phase 1: Setup (Shared Infrastructure)
+
+**Purpose**: Подключение компонентов `ESP-SR` (`ESP-AFE`), `esp-tflite-micro` и `esp_websocket_client` без изменения разметки `firmware/partitions.csv`.
+
+### T001
+
+- [ ] T001 **Подключить компоненты `ESP-AFE`, `TFLite Micro` и `WebSocket` в сборку прошивки без переразметки OTA.** Обновить `firmware/main/idf_component.yml`, `firmware/sdkconfig.defaults`, `firmware/main/CMakeLists.txt` и подготовить базовые заглушки хост-тестов в `tests/firmware/stubs/voice_hal_stub.h`, сохранив таблицу `firmware/partitions.csv` (`ota_0` и `ota_1` по `7 МиБ`) неизменной.
+
+---
+
+## Phase 2: Foundational (Blocking Prerequisites)
+
+**Purpose**: Постоянный синхронный полнодуплексный аудио-тракт `ES8311 + ES7210`, бинарный протокол `20 мс` кадров `WSS` и каркас автомата присутствия.
+
+### T002
+
+- [ ] T002 **Реализовать полнодуплексный аудио-тракт `ES8311 + ES7210` с `ESP-AFE`, бинарный транспорт `WSS` (`20 мс`) и блокировку OTA.** Создать `firmware/main/audio_duplex.h`, `firmware/main/audio_duplex.c`, `firmware/main/voice_stream_wire.h`, `firmware/main/voice_stream_wire.c`, `firmware/main/voice_stream_client.h`, `firmware/main/voice_stream_client.c`, `firmware/main/voice_presence.h` и `firmware/main/voice_presence.c` по `contracts/device-voice-stream.md` и согласно `data-model.md` для `PresenceStateMachine.state`, `PresenceStateMachine.wssConnected`, `PresenceStateMachine.otaLocked`, `VoiceTurnState.turnId`, `VoiceTurnState.txSeq`, `VoiceTurnState.playbackStreamId`, `VoiceTurnState.outcome`.
+
+**Checkpoint**: Дуплексный `I2S`/`ESP-AFE` на Ядре 1, защищённый поток `WSS` с `device_access` и каркас автомата присутствия готовы.
+
+---
+
+## Phase 3: User Story 1 - Пробуждение голосом, касанием и живое продолжение диалога (Priority: P1) 🎯 MVP
+
+**Goal**: Локальное круглосуточное пробуждение (`0 байт` в сеть в покое), сохранение первых слогов через кольцевой пребуфер `500 мс`, окно продолжения диалога `7–10 с` без повтора имени и режим `Tap-to-Talk` (с резервом состояния `live_call` под Итерацию 2).
+
+**Independent Test**: На `BOX-3B` подтвердить отсутствие исходящих аудио-кадров в `sleep`, слитное произнесение имени активации с запросом на `1,5 м`, продолжение диалога в окне `7–10 с` и запуск/остановку касанием экрана.
+
+### T003
+
+- [ ] T003 [P] [US1] **Реализовать кольцевой PCM-пребуфер `500 мс` в PSRAM и локальный потоковый споттер `TFLite Micro`.** Создать `firmware/main/voice_preroll.h`, `firmware/main/voice_preroll.c`, `firmware/main/wake_spotter.h`, `firmware/main/wake_spotter.c`, встроенную резервную модель по умолчанию `firmware/main/models/wake_nearic_default.tflite` (**«Nearic | Ниарик»**) и модульные хост-тесты в `tests/firmware/test_voice_preroll.c` согласно `data-model.md` для `VoiceTurnState.prerollMs`, `WakeWordModel.thresholdScaled`.
+
+### T004
+
+- [ ] T004 [US1] **Реализовать режимы активации со споттером, окном `follow-up` (`7–10 с`) и касанием `Tap-to-Talk`.** Расширить `firmware/main/voice_presence.c`, привязать жест `Tap-to-Talk` на экране персонажа в `firmware/main/demo_ui.c` (сохраняя текстовые экраны чатов и сессий на демонстрационных моках в Итерации 1) и покрыть переходы хост-тестами в `tests/firmware/test_voice_presence.c` согласно `data-model.md` для `PresenceStateMachine.activationMode`, `PresenceStateMachine.followUpWindowMs`, `VoiceTurnState.triggerSource`.
+
+**Checkpoint**: Устройство пробуждается голосом и касанием без потери первых слогов и поддерживает живое продолжение беседы `7–10 с`.
+
+---
+
+## Phase 4: User Story 2 - Горячая смена слова активации без перепрошивки (Priority: P1)
+
+**Goal**: Загрузка по HTTPS, проверка `SHA-256`, хранение во внешних A/B-слотах Flash (`0xE20000..0xE60000`) и горячее переключение между пятью стартовыми словами (**«Nearic | Ниарик»**, **«Claw»**, **«Claude»**, **«Codex»**, **«Тамагент»**) быстрее `1 с` без перезагрузки и без правки `partitions.csv`.
+
+**Independent Test**: Переключить слово активации с «Nearic | Ниарик» на «Тамагент» и «Claw», проверить подмену `< 1 с` без перезагрузки, откат при неверном `SHA-256` и сохранение после отключения питания.
+
+### T005
+
+- [ ] T005 [US2] **Реализовать A/B-хранилище моделей споттера во внешней области Flash (`0xE20000`) и горячую подмену слова активации быстрее `1 с`.** Создать `firmware/main/wake_word_store.h`, `firmware/main/wake_word_store.c`, интегрировать HTTPS-загрузку и отложенную подмену при активном ходе в `firmware/main/wake_spotter.c` и `firmware/main/voice_stream_client.c`, публиковать голосовые `capabilities` и активную модель в `firmware/main/service_sync.c` и `firmware/main/service_runtime.c`, покрыть хост-тестами в `tests/firmware/test_wake_word_store.c` согласно `data-model.md` для `WakeWordModel.wordId`, `WakeWordModel.displayName`, `WakeWordModel.version`, `WakeWordModel.sha256`, `WakeWordModel.weightsSize`, `WakeWordModel.slotIndex`, `WakeWordModel.stagedPending`.
+
+**Checkpoint**: Любое из пяти стартовых имён активации применяется на лету без перепрошивки и сохраняется между перезапусками.
+
+---
+
+## Phase 5: User Story 3 - Одновременная речь, поддакивание и мгновенное перебивание (Priority: P1)
+
+**Goal**: Плавное приглушение громкости (*audio ducking*) на коротких подтверждениях и прекращение звука динамика быстрее `80 мс` при встречной фразе (*Barge-in*) с передачей сервису точной прозвучавшей длительности `playedMs`.
+
+**Independent Test**: На рабочей громкости проверить `0` самопрерываний за `1 час`, мягкий *ducking* на коротком «угу» и тишину в динамике `< 80 мс` при перебивании с отчётом `playedMs`.
+
+### T006
+
+- [ ] T006 [US3] **Реализовать потоковый вывод `60 мс`, плавный *audio ducking*, сброс буфера динамика быстрее `80 мс` и отчёт `playedMs` при `Barge-in`.** Доработать `firmware/main/audio_player.h`, `firmware/main/audio_player.c`, `firmware/main/voice_presence.c` и `firmware/main/voice_stream_client.c`, добавить контрактные хост-тесты в `tests/firmware/test_voice_stream_wire.c` согласно `data-model.md` для `PresenceStateMachine.duckGainPermille`, `VoiceTurnState.playedMs`, `VoiceTurnState.interruptedStreamId`, `VoiceTurnState.interruptedAtMs`.
+
+**Checkpoint**: Полный дуплекс различает короткое «угу» и встречную фразу с мгновенным прекращением звука и точным `playedMs`.
+
+---
+
+## Phase 6: User Story 4 - Реакция ожидания в паузах, синхронизация 3D-персонажа и явные состояния связи (Priority: P2)
+
+**Goal**: Локальная невербальная звуковая реакция персонажа при паузе размышления агента свыше `700 мс`, синхронные позы 3D-героя и `VoiceBar` без просадки анимации и честная индикация потери связи (`offline`).
+
+**Independent Test**: Проверить отмену клипа ожидания при ответе `< 700 мс`, запуск клипа ровно на `700 мс` при долгой задаче, индикацию `offline` при обрыве сети и `30+` последовательных ходов с 3D-персонажем.
+
+### T007
+
+- [ ] T007 [US4] **Встроить локальные клипы реакции ожидания по таймеру `700 мс` и синхронизировать 3D-персонажа, `VoiceBar` и индикацию `offline`.** Создать `firmware/main/voice_waiting_clips.h` и `firmware/main/voice_waiting_clips.c`, подключить таймер `700 мс` в `firmware/main/voice_presence.c` и синхронизацию поз/амплитуды/громкости в `firmware/main/hero_player.c`, `firmware/main/demo_ui.c` и `firmware/main/main.c` согласно `data-model.md` для `WaitingClip.clipId`, `WaitingClip.sampleRateHz`, `WaitingClip.durationMs`, `WaitingClip.loopable`, `PresenceStateMachine.waitCueDelayMs`.
+
+**Checkpoint**: Все 4 пользовательские истории работают совместно с 3D-героем в рамках бюджета PSRAM (`~3,2 МиБ / 16 МиБ`).
+
+---
+
+## Phase 7: Polish & Cross-Cutting Concerns
+
+**Purpose**: Сквозная программная и аппаратная приёмка на `ESP32-S3-BOX-3B`.
+
+### T008
+
+- [ ] T008 **Обновить документацию прошивки и провести аппаратную приёмку `SC-001..SC-005` на физическом `ESP32-S3-BOX-3B`.** Обновить навигацию в `README.md`, выполнить полный прогон модульных тестов `tests/firmware/`, целевую сборку `idf.py build` и акустические/ресурсные проверки (`1 час` тишины от самопрерываний, смена 5 слов активации `< 1 с`, `barge-in < 80 мс`, `30+` ходов подряд) по `specs/003-voice-core/quickstart.md`.
+
+---
+
+## Dependencies & Execution Order
+
+- **T001 (Setup)** -> **T002 (Foundational)** блокируют пользовательские истории `T003..T007`.
+- **T003 (`[P] [US1]`)** и подготовка хранилища **T005 (`[US2]`)** могут выполняться параллельно после `T002`.
+- **T004 (`[US1]`)** зависит от `T002` и `T003`.
+- **T006 (`[US3]`)** зависит от `T002` и пребуфера `T003`.
+- **T007 (`[US4]`)** интегрирует состояния `T004` и `T006`.
+- **T008 (Polish & Hardware Acceptance)** завершает итерацию после `T003..T007` совместно с сервисом и коннекторами.
+
+## Parallel Example
+
+```bash
+Task: "T003 [P] [US1] Реализовать кольцевой PCM-пребуфер 500 мс и локальный потоковый споттер TFLite Micro"
+Task: "T005 [US2] Реализовать A/B-хранилище моделей споттера во внешней области Flash (0xE20000)"
+```
+
+## Implementation Strategy
+
+1. **MVP (`T001..T004`)**: Дуплексный `I2S`/`ESP-AFE`, поток `WSS 20 мс`, базовый споттер «Nearic | Ниарик» с пребуфером `500 мс`, окно `7–10 с` и `Tap-to-Talk`.
+2. **Индивидуальность и живой дуплекс (`T005..T007`)**: Горячая смена пятёрки слов активации без OTA, *ducking* и *barge-in* `< 80 мс` с `playedMs`, реакция ожидания `700 мс` и синхронизация 3D-героя.
+3. **Аппаратная приёмка (`T008`)**: Подтверждение всех метрик `SC-001..SC-005` на реальном `BOX-3B`.
