@@ -1,0 +1,69 @@
+#include <assert.h>
+
+#include "voice_audio.h"
+#include "voice_tx_stats.h"
+
+static void test_box_dma(void)
+{
+    unsigned silent_blocks = 0;
+    int16_t sw[] = {-201, 0};
+    int16_t mr[4];
+    for (unsigned block = 1; block <= 6; ++block) {
+        int16_t rx[] = {32, 1000, 8000, -1500, -32, -1000, 8000, 1500};
+        nearic_signal_energy_t raw[4] = {0};
+        nearic_prepare_afe_block(rx, sw, mr, 2, &silent_blocks, raw);
+        assert(raw[0].peak == 32 && nearic_signal_rms(raw[0], 2) == 32);
+        assert(raw[1].peak == 1000 && raw[2].peak == 8000 && raw[3].peak == 1500);
+        assert(rx[0] == (block < 5 ? 32 : -201));
+        assert(rx[4] == (block < 5 ? -32 : 0));
+        assert(rx[2] == 8000 && rx[3] == -1500);
+        assert(mr[0] == 1000 && mr[1] == rx[0] && mr[2] == -1000 && mr[3] == rx[4]);
+    }
+    int16_t rx[] = {0, 40, 0, 10, -33, 11, 0, INT16_MIN};
+    nearic_signal_energy_t raw[4] = {0};
+    nearic_prepare_afe_block(rx, sw, NULL, 2, &silent_blocks, raw);
+    assert(silent_blocks == 0 && rx[4] == -33 && raw[3].peak == 32768);
+    assert(nearic_signal_rms(raw[0], 0) == 0);
+    assert(nearic_signal_rms(raw[0], 2) == 23);
+
+    silent_blocks = 4;
+    sw[0] = 200;
+    rx[4] = 0;
+    nearic_signal_energy_t quiet[4] = {0};
+    nearic_prepare_afe_block(rx, sw, NULL, 2, &silent_blocks, quiet);
+    assert(silent_blocks == 0 && rx[0] == 0);
+}
+
+static void test_playback(void)
+{
+    assert(VOICE_STREAM_PREBUFFER_BYTES == 8 * 640);
+    assert(nearic_voice_can_resume(false, 640, false));
+    assert(!nearic_voice_can_resume(true, 640, false));
+    assert(!nearic_voice_can_resume(true, 1919, false));
+    assert(nearic_voice_can_resume(true, 1920, false));
+    assert(nearic_voice_can_resume(true, 640, true));
+    assert(!nearic_voice_barge_speech(false, 2000));
+    assert(!nearic_voice_barge_speech(true, 699));
+    assert(nearic_voice_barge_speech(true, 700));
+}
+
+static void test_tx(void)
+{
+    nearic_voice_tx_stats_t tx = {0};
+    nearic_voice_tx_select(&tx, 1);
+    nearic_voice_tx_result(&tx, 648, 648);
+    nearic_voice_tx_result(&tx, 648, 647);
+    nearic_voice_tx_select(&tx, 1);
+    nearic_voice_tx_result(&tx, 80, -1);
+    assert(tx.sent == 1 && tx.errors == 2 && nearic_voice_tx_dropped(tx, 5) == 2);
+    nearic_voice_tx_select(&tx, 2);
+    assert(tx.sent == 0 && tx.errors == 0 && nearic_voice_tx_dropped(tx, 1) == 1);
+}
+
+int main(void)
+{
+    test_box_dma();
+    test_playback();
+    test_tx();
+    return 0;
+}

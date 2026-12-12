@@ -10,19 +10,21 @@
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "voice_audio.h"
 
 #define SAMPLE_RATE_HZ 16000
 #define CHUNK_SAMPLES 320 /* 20 ms at 16 kHz */
 #define AUDIO_TASK_STACK 6144
 #define STREAM_RING_BYTES (256 * 1024)       /* ~8 seconds of 16 kHz 16-bit mono PCM in PSRAM */
 #define STREAM_PREBUFFER_BYTES 22400         /* 700 ms jitter cushion for legacy HTTP demo streams */
-#define VOICE_STREAM_PREBUFFER_BYTES 1920    /* 60 ms (3 x 20 ms) low-latency start for WSS voice channel */
 #define TAIL_SILENCE_CHUNKS 2                /* 40 ms clean tail on normal EOF */
 
 static const char tag[] = "nearic_audio";
+static const int16_t silence_mono[CHUNK_SAMPLES] = {0};
 static SemaphoreHandle_t queue_lock;
 static TaskHandle_t audio_task;
 static uint8_t *pending_pcm;
@@ -46,6 +48,33 @@ static atomic_uint_fast32_t target_duck_permille = 1000;
 static portMUX_TYPE progress_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t played_speech_samples;
 static uint32_t tracked_stream_id;
+static nearic_audio_player_stats_t stats;
+
+nearic_audio_player_stats_t nearic_audio_player_take_diag_stats(bool reset)
+{
+    portENTER_CRITICAL(&progress_lock);
+    const nearic_audio_player_stats_t snapshot = stats;
+    if (reset) memset(&stats, 0, sizeof(stats));
+    portEXIT_CRITICAL(&progress_lock);
+    return snapshot;
+}
+
+static bool write_mono(esp_codec_dev_handle_t speaker, const int16_t *mono, size_t samples)
+{
+    /* Serialize reference insertion with flush, never hold the queue mutex across DAC I/O. */
+    xSemaphoreTake(queue_lock, portMAX_DELAY);
+    const bool stopped = atomic_load(&stop_requested);
+    if (!stopped) nearic_audio_duplex_push_playback_ref(mono, samples);
+    xSemaphoreGive(queue_lock);
+    if (stopped && mono != silence_mono) return false;
+    if (esp_codec_dev_write(speaker, (void *)mono, (int)(samples * sizeof(*mono))) == ESP_CODEC_DEV_OK) {
+        return true;
+    }
+    portENTER_CRITICAL(&progress_lock);
+    ++stats.dac_write_errors;
+    portEXIT_CRITICAL(&progress_lock);
+    return false;
+}
 
 static portMUX_TYPE level_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t current_levels[9];
@@ -146,7 +175,6 @@ static void play_buffer(esp_codec_dev_handle_t speaker,
                         bool loop_until_stopped)
 {
     static int16_t out_mono[CHUNK_SAMPLES];
-    static const int16_t silence_mono[CHUNK_SAMPLES] = {0};
     esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
 
     uint32_t cur_duck = atomic_load(&target_duck_permille);
@@ -166,9 +194,8 @@ static void play_buffer(esp_codec_dev_handle_t speaker,
             if (is_speech && visual_started && !atomic_load(&stop_requested)) {
                 update_levels_from_chunk(out_mono, chunk);
             }
-            nearic_audio_duplex_push_playback_ref(out_mono, chunk);
-            if (esp_codec_dev_write(speaker, out_mono, (int)(chunk * sizeof(int16_t))) != ESP_CODEC_DEV_OK) {
-                ESP_LOGW(tag, "Speaker write interrupted");
+            if (!write_mono(speaker, out_mono, chunk)) {
+                if (!atomic_load(&stop_requested)) ESP_LOGW(tag, "Speaker write interrupted");
                 loop_until_stopped = false;
                 break;
             }
@@ -187,8 +214,7 @@ static void play_buffer(esp_codec_dev_handle_t speaker,
     }
     const int tail_chunks = atomic_load(&fast_barge_flush) ? 1 : TAIL_SILENCE_CHUNKS;
     for (int t = 0; t < tail_chunks; ++t) {
-        nearic_audio_duplex_push_playback_ref(silence_mono, CHUNK_SAMPLES);
-        (void)esp_codec_dev_write(speaker, (void *)silence_mono, (int)sizeof(silence_mono));
+        (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES);
     }
 }
 
@@ -226,7 +252,9 @@ static void play_stream(esp_codec_dev_handle_t speaker,
                         uint32_t voice_stream_id)
 {
     const bool count_voice_samples = (voice_stream_id != 0);
-    for (int wait_step = 0; wait_step < 400; ++wait_step) {
+    const int64_t deadline_us = esp_timer_get_time() + 2000000;
+    const TickType_t delay = pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1;
+    while (true) {
         xSemaphoreTake(queue_lock, portMAX_DELAY);
         const bool alive = stream_active && stream_generation == token;
         const bool ready = ring_used >= prebuffer_bytes || (stream_eof && ring_used >= 2);
@@ -236,17 +264,16 @@ static void play_stream(esp_codec_dev_handle_t speaker,
             mark_stream_inactive(token);
             return;
         }
-        if (ready) {
+        if (ready || esp_timer_get_time() >= deadline_us) {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(delay);
     }
 
     esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
 
     static int16_t mono[CHUNK_SAMPLES];
     static int16_t out_mono[CHUNK_SAMPLES];
-    static const int16_t silence_mono[CHUNK_SAMPLES] = {0};
 
     /* Never trim leading samples on WSS voice streams: preserves initial unvoiced consonants
      * and keeps DAC playedMs 1:1 aligned with server audioOffsetMs timeline! */
@@ -255,13 +282,15 @@ static void play_stream(esp_codec_dev_handle_t speaker,
     size_t trimmed_samples = 0;
     bool speech_started = count_voice_samples;
     bool visual_started = false;
+    bool rebuffering = false;
     int stall_count = 0;
     uint32_t cur_duck = atomic_load(&target_duck_permille);
 
     while (!atomic_load(&stop_requested)) {
         xSemaphoreTake(queue_lock, portMAX_DELAY);
         const bool alive = stream_generation == token;
-        const size_t got_bytes = alive ? ring_pop_even_locked((uint8_t *)mono, sizeof(mono)) : 0;
+        const bool resume = nearic_voice_can_resume(rebuffering, ring_used, stream_eof);
+        const size_t got_bytes = alive && resume ? ring_pop_even_locked((uint8_t *)mono, sizeof(mono)) : 0;
         const bool eof = !alive || (stream_eof && ring_used < 2);
         xSemaphoreGive(queue_lock);
 
@@ -269,13 +298,22 @@ static void play_stream(esp_codec_dev_handle_t speaker,
             break;
         }
         if (got_bytes == 0) {
-            if (eof || ++stall_count > 100) {
+            if (eof || (!count_voice_samples && ++stall_count > 100)) {
                 break;
             }
-            nearic_audio_duplex_push_playback_ref(silence_mono, CHUNK_SAMPLES);
-            (void)esp_codec_dev_write(speaker, (void *)silence_mono, (int)sizeof(silence_mono));
+            if (!rebuffering) {
+                portENTER_CRITICAL(&progress_lock);
+                ++stats.ring_underruns;
+                portEXIT_CRITICAL(&progress_lock);
+                rebuffering = count_voice_samples;
+            }
+            if (!write_mono(speaker, silence_mono, CHUNK_SAMPLES)) break;
+            portENTER_CRITICAL(&progress_lock);
+            stats.inserted_silence_ms += 20;
+            portEXIT_CRITICAL(&progress_lock);
             continue;
         }
+        rebuffering = false;
         stall_count = 0;
 
         size_t samples = got_bytes / 2;
@@ -307,9 +345,8 @@ static void play_stream(esp_codec_dev_handle_t speaker,
         if (visual_started && !atomic_load(&stop_requested)) {
             update_levels_from_chunk(out_mono, play_n);
         }
-        nearic_audio_duplex_push_playback_ref(out_mono, play_n);
-        if (esp_codec_dev_write(speaker, out_mono, (int)(play_n * sizeof(int16_t))) != ESP_CODEC_DEV_OK) {
-            ESP_LOGW(tag, "Speaker stream write interrupted");
+        if (!write_mono(speaker, out_mono, play_n)) {
+            if (!atomic_load(&stop_requested)) ESP_LOGW(tag, "Speaker stream write interrupted");
             break;
         }
         if (count_voice_samples && !atomic_load(&stop_requested)) {
@@ -327,8 +364,7 @@ static void play_stream(esp_codec_dev_handle_t speaker,
     /* On barge-in, flush 1 single 20 ms zero frame into the 30 ms I2S DMA -> speaker silent in <= 50 ms (< 80 ms)! */
     const int tail_chunks = atomic_load(&fast_barge_flush) ? 1 : TAIL_SILENCE_CHUNKS;
     for (int t = 0; t < tail_chunks; ++t) {
-        nearic_audio_duplex_push_playback_ref(silence_mono, CHUNK_SAMPLES);
-        (void)esp_codec_dev_write(speaker, (void *)silence_mono, (int)sizeof(silence_mono));
+        (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES);
     }
     mark_stream_inactive(token);
 }
@@ -580,6 +616,7 @@ uint32_t nearic_audio_player_flush_barge_in(uint32_t *out_playback_stream_id)
 {
     const uint32_t played_ms = nearic_audio_player_get_played_ms(out_playback_stream_id);
     if (queue_lock == NULL) {
+        nearic_audio_duplex_reset_playback_ref();
         return played_ms;
     }
     atomic_store(&fast_barge_flush, true);
@@ -600,6 +637,7 @@ uint32_t nearic_audio_player_flush_barge_in(uint32_t *out_playback_stream_id)
     atomic_store(&stop_requested, true);
     atomic_store(&playing_now, false);
     clear_levels();
+    nearic_audio_duplex_reset_playback_ref();
     xSemaphoreGive(queue_lock);
     return played_ms;
 }

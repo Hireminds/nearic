@@ -105,6 +105,28 @@
 - **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
 - **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 700 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `700 мс` до `WaitingClip`.
 
+### 3.5. Завершение ввода и диагностика (`BOX -> Service`)
+
+При повторном касании в `listen` устройство ставит `voice.turn.audio_end` с `turnId`
+в очередь после уже принятых кадров речи. Отмена хода по-прежнему удаляет неотправленную речь.
+
+Кадры `voice.diag` содержат только поля верхнего уровня. Помимо `type` и `event`
+разрешены следующие поля для каждого события.
+
+| `event` | Когда отправляется | Поля |
+|---|---|---|
+| `boot` | После `voice.hello` при каждом подключении | `fw`, `tickHz`, `afeFormat`, `afeChannels`, `freeInt`, `feedAlive`, `fetchAlive` |
+| `turn_end` | При окончании ввода и затем при завершении или отмене хода | `turnId`, `trigger`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `vadFrames`, `rxFrames`, `rxErrors`, `txSent`, `txDropped`, `txErrors`, `downlinkFrames`, `ringUnderruns`, `insertedSilenceMs`, `dacWriteErrors` |
+| `barge_in` | При локальном перебивании, с идентификаторами прерванного хода и потока | `turnId`, `streamId`, `reason` (`spotter` или `vad_streak`), `playedMs`, `vadStreak`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `ringUnderruns` |
+
+Снимки накопительные с начала хода. Значения RMS относятся к исходным слотам DMA
+до подмены опоры и к выходу AFE. `rxFrames` считает блоки DMA, `vadFrames` — кадры
+речи по 20 мс, `ringUnderruns` — отдельные эпизоды опустошения буфера.
+Счётчики TX учитывают аудио и управляющие сообщения до снимка, исключая саму
+диагностику. Неполная отправка считается ошибкой, удаление из очереди — потерей.
+При заполненной очереди устройство может пропустить диагностику. Аудиоданные,
+текст речи, токены и конфигурация подключения в эти кадры не входят.
+
 ---
 
 ## 4. Расширение синхронизации `/device/v1/sync`

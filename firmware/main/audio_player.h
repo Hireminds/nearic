@@ -37,3 +37,11 @@ void nearic_audio_player_stop(void);
 bool nearic_audio_player_is_playing(void);
 bool nearic_audio_player_voice_stream_busy(uint32_t playback_stream_id);
 void nearic_audio_player_get_levels(uint8_t out_levels[9]);
+
+typedef struct {
+    uint32_t ring_underruns;
+    uint32_t inserted_silence_ms;
+    uint32_t dac_write_errors;
+} nearic_audio_player_stats_t;
+
+nearic_audio_player_stats_t nearic_audio_player_take_diag_stats(bool reset);

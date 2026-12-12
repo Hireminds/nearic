@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "voice_audio.h"
 
 #define DUPLEX_OUT_FRAME_SAMPLES 320 /* Exact 20 ms frame for spotter, pre-roll & WSS */
 #define REF_RING_SAMPLES 8192        /* 512 ms fallback playback reference ring (allocated in PSRAM) */
@@ -28,30 +29,90 @@ static nearic_audio_duplex_frame_cb_t frame_cb;
 static void *frame_cb_ctx;
 static atomic_bool duplex_running;
 static int afe_input_channels = 4;
+static size_t feed_samples;
+static atomic_bool feed_alive, fetch_alive;
+static const char *afe_mode_name;
+
+typedef struct {
+    nearic_signal_energy_t raw[4], clean;
+    uint64_t raw_samples;
+    uint32_t rx_frames, rx_errors, afe_frames, afe_errors, vad_frames;
+} duplex_interval_t;
+
+static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
+static duplex_interval_t stats;
+
+static void merge_energy(nearic_signal_energy_t *total, nearic_signal_energy_t block)
+{
+    total->squares += block.squares;
+    if (block.peak > total->peak) total->peak = block.peak;
+}
+
+void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool reset)
+{
+    portENTER_CRITICAL(&stats_lock);
+    const duplex_interval_t snapshot = stats;
+    if (reset) memset(&stats, 0, sizeof(stats));
+    portEXIT_CRITICAL(&stats_lock);
+    if (out == NULL) return;
+
+    for (size_t i = 0; i < 4; ++i) {
+        out->raw_rms[i] = nearic_signal_rms(snapshot.raw[i], snapshot.raw_samples);
+        out->raw_peak[i] = snapshot.raw[i].peak;
+    }
+    out->clean_rms = nearic_signal_rms(snapshot.clean, (uint64_t)snapshot.afe_frames * DUPLEX_OUT_FRAME_SAMPLES);
+    out->clean_peak = snapshot.clean.peak;
+    out->vad_frames = snapshot.vad_frames;
+    out->rx_frames = snapshot.rx_frames;
+    out->rx_errors = snapshot.rx_errors;
+    out->afe_frames = snapshot.afe_frames;
+    out->afe_errors = snapshot.afe_errors;
+}
+
+nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
+{
+    return (nearic_audio_duplex_metadata_t){
+        .afe_format = afe_input_channels == 4 ? "RMNM" : "MR",
+        .afe_channels = afe_input_channels,
+        .afe_mode = afe_mode_name,
+        .feed_alive = atomic_load(&feed_alive),
+        .fetch_alive = atomic_load(&fetch_alive),
+    };
+}
 
 static portMUX_TYPE ref_lock = portMUX_INITIALIZER_UNLOCKED;
 static int16_t *ref_ring;
 static size_t ref_read;
 static size_t ref_write;
 static size_t ref_used;
+static unsigned ref_generation;
+
+void nearic_audio_duplex_reset_playback_ref(void)
+{
+    portENTER_CRITICAL(&ref_lock);
+    ref_read = ref_write = ref_used = 0;
+    ++ref_generation;
+    portEXIT_CRITICAL(&ref_lock);
+}
 
 static portMUX_TYPE mic_level_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t mic_levels[9];
 
-static void update_mic_levels(const int16_t samples[DUPLEX_OUT_FRAME_SAMPLES], uint32_t *out_peak)
+static void update_mic_levels(const int16_t samples[DUPLEX_OUT_FRAME_SAMPLES], nearic_signal_energy_t *energy)
 {
     uint8_t next[9];
-    uint32_t overall_peak = 0;
     const size_t bucket = DUPLEX_OUT_FRAME_SAMPLES / 9U;
     for (size_t b = 0; b < 9U; ++b) {
         uint32_t peak = 0;
         const size_t base = b * bucket;
-        for (size_t i = 0; i < bucket; ++i) {
-            const int32_t v = samples[base + i];
+        const size_t end = b == 8U ? DUPLEX_OUT_FRAME_SAMPLES : base + bucket;
+        for (size_t i = base; i < end; ++i) {
+            const int32_t v = samples[i];
             const uint32_t mag = (uint32_t)(v < 0 ? -v : v);
+            energy->squares += mag * mag;
             if (mag > peak) peak = mag;
         }
-        if (peak > overall_peak) overall_peak = peak;
+        if (peak > energy->peak) energy->peak = peak;
         uint32_t scaled = 4U + (peak * 20U / 10000U);
         if (scaled > 24U) scaled = 24U;
         next[b] = (uint8_t)scaled;
@@ -59,9 +120,6 @@ static void update_mic_levels(const int16_t samples[DUPLEX_OUT_FRAME_SAMPLES], u
     portENTER_CRITICAL(&mic_level_lock);
     memcpy(mic_levels, next, sizeof(mic_levels));
     portEXIT_CRITICAL(&mic_level_lock);
-    if (out_peak != NULL) {
-        *out_peak = overall_peak;
-    }
 }
 
 void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t sample_count)
@@ -82,7 +140,7 @@ void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t s
     portEXIT_CRITICAL(&ref_lock);
 }
 
-static void pop_playback_ref(int16_t *dst, size_t count)
+static unsigned pop_playback_ref(int16_t *dst, size_t count)
 {
     portENTER_CRITICAL(&ref_lock);
     for (size_t i = 0; i < count; ++i) {
@@ -94,65 +152,47 @@ static void pop_playback_ref(int16_t *dst, size_t count)
             dst[i] = 0;
         }
     }
+    const unsigned generation = ref_generation;
     portEXIT_CRITICAL(&ref_lock);
+    return generation;
 }
 
 static void duplex_feed_task(void *arg)
 {
-    (void)arg;
-    const int chunk_samples = afe_iface->get_feed_chunksize(afe_data);
-    const size_t n = chunk_samples > 0 ? (size_t)chunk_samples : 512U;
-    /* 4-channel TDM buffer from ES7210: [MIC1, MIC2, MIC3_HardwareAnalogRef, MIC4] ("MMRN"). */
-    int16_t *rx_4ch = heap_caps_calloc(n * 4U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int16_t *sw_ref = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int16_t *mr_2ch = (afe_input_channels == 2)
-        ? heap_caps_calloc(n * 2U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-        : NULL;
-    if (rx_4ch == NULL || sw_ref == NULL || (afe_input_channels == 2 && mr_2ch == NULL)) {
-        ESP_LOGE(tag, "Failed to allocate AFE 4ch feed buffers");
-        free(rx_4ch);
-        free(sw_ref);
-        free(mr_2ch);
-        vTaskDelete(NULL);
-        return;
-    }
-
+    /* Startup owns the allocation until both tasks exist. */
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    const size_t n = feed_samples;
+    int16_t *rx_4ch = arg;
+    int16_t *sw_ref = rx_4ch + n * 4U;
+    int16_t *mr_2ch = afe_input_channels == 2 ? sw_ref + n : NULL;
+    unsigned silent_blocks = 0, generation = 0;
+    atomic_store(&feed_alive, true);
     while (atomic_load(&duplex_running)) {
         const int read_bytes = (int)(n * 4U * sizeof(int16_t));
         if (esp_codec_dev_read(mic_dev, rx_4ch, read_bytes) != ESP_CODEC_DEV_OK) {
+            portENTER_CRITICAL(&stats_lock);
+            ++stats.rx_errors;
+            portEXIT_CRITICAL(&stats_lock);
+            silent_blocks = 0;
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        /* Drain software playback reference ring so it stays aligned, and only substitute into slot 2
-         * if MIC3 hardware analog loopback is completely disconnected (all zeros while speaker is active). */
-        pop_playback_ref(sw_ref, n);
-        bool hw_ref_present = false;
-        for (size_t i = 0; i < n; ++i) {
-            const int16_t hw = rx_4ch[i * 4U + 2U];
-            if (hw > 12 || hw < -12) {
-                hw_ref_present = true;
-                break;
-            }
-        }
-        if (!hw_ref_present) {
-            for (size_t i = 0; i < n; ++i) {
-                rx_4ch[i * 4U + 2U] = sw_ref[i];
-            }
-        }
-        if (afe_input_channels == 2) {
-            for (size_t i = 0; i < n; ++i) {
-                mr_2ch[i * 2U] = rx_4ch[i * 4U];
-                mr_2ch[i * 2U + 1U] = rx_4ch[i * 4U + 2U];
-            }
-            afe_iface->feed(afe_data, mr_2ch);
-        } else {
-            afe_iface->feed(afe_data, rx_4ch);
-        }
+        const unsigned current = pop_playback_ref(sw_ref, n);
+        if (current != generation) silent_blocks = 0;
+        generation = current;
+        nearic_signal_energy_t raw[4] = {0};
+        nearic_prepare_afe_block(rx_4ch, sw_ref, mr_2ch, n, &silent_blocks, raw);
+        const int fed = afe_iface->feed(afe_data, mr_2ch != NULL ? mr_2ch : rx_4ch);
+        portENTER_CRITICAL(&stats_lock);
+        for (size_t i = 0; i < 4; ++i) merge_energy(&stats.raw[i], raw[i]);
+        stats.raw_samples += n;
+        ++stats.rx_frames;
+        if (fed <= 0) ++stats.afe_errors;
+        portEXIT_CRITICAL(&stats_lock);
     }
 
+    atomic_store(&feed_alive, false);
     free(rx_4ch);
-    free(sw_ref);
-    free(mr_2ch);
     vTaskDelete(NULL);
 }
 
@@ -161,11 +201,16 @@ static void duplex_fetch_task(void *arg)
     (void)arg;
     int16_t accum[DUPLEX_OUT_FRAME_SAMPLES];
     size_t accum_len = 0;
+    const TickType_t delay = pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1;
+    atomic_store(&fetch_alive, true);
 
     while (atomic_load(&duplex_running)) {
         afe_fetch_result_t *res = afe_iface->fetch(afe_data);
         if (res == NULL || res->ret_value == ESP_FAIL || res->data == NULL || res->data_size <= 0) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            portENTER_CRITICAL(&stats_lock);
+            ++stats.afe_errors;
+            portEXIT_CRITICAL(&stats_lock);
+            vTaskDelay(delay);
             continue;
         }
         const bool vad_speech = (res->vad_state == VAD_SPEECH);
@@ -178,15 +223,21 @@ static void duplex_fetch_task(void *arg)
             accum_len += take;
             pos += take;
             if (accum_len == DUPLEX_OUT_FRAME_SAMPLES) {
-                uint32_t peak = 0;
-                update_mic_levels(accum, &peak);
+                nearic_signal_energy_t clean = {0};
+                update_mic_levels(accum, &clean);
+                portENTER_CRITICAL(&stats_lock);
+                merge_energy(&stats.clean, clean);
+                ++stats.afe_frames;
+                if (vad_speech) ++stats.vad_frames;
+                portEXIT_CRITICAL(&stats_lock);
                 if (frame_cb != NULL) {
-                    frame_cb(accum, vad_speech, peak, frame_cb_ctx);
+                    frame_cb(accum, vad_speech, clean.peak, frame_cb_ctx);
                 }
                 accum_len = 0;
             }
         }
     }
+    atomic_store(&fetch_alive, false);
     vTaskDelete(NULL);
 }
 
@@ -214,7 +265,9 @@ static bool try_create_afe(const char *format, afe_mode_t mode, bool enable_se)
     afe_iface = esp_afe_handle_from_config(cfg);
     afe_data = (afe_iface != NULL) ? afe_iface->create_from_config(cfg) : NULL;
     afe_config_free(cfg);
-    return afe_iface != NULL && afe_data != NULL;
+    if (afe_data == NULL) return false;
+    afe_mode_name = mode == AFE_MODE_HIGH_PERF ? "HIGH_PERF" : "LOW_COST";
+    return true;
 }
 
 esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, void *user_ctx)
@@ -240,12 +293,12 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
     }
 
     /*
-     * Configure ESP-AFE in "MMRN" (MIC1, MIC2, MIC3 hardware analog ES8311 DAC feedback, MIC4 unused) on Core 1,
+     * Configure ESP-AFE in BOX-3B DMA order (MIC3 reference, MIC1, unused MIC4, MIC2),
      * falling back to LOW_COST / "MR" if internal SRAM is fragmented so voice duplex never fails to boot.
      */
     afe_input_channels = 4;
-    if (!try_create_afe("MMRN", AFE_MODE_HIGH_PERF, true) &&
-        !try_create_afe("MMRN", AFE_MODE_LOW_COST, false)) {
+    if (!try_create_afe("RMNM", AFE_MODE_HIGH_PERF, true) &&
+        !try_create_afe("RMNM", AFE_MODE_LOW_COST, false)) {
         afe_input_channels = 2;
         if (!try_create_afe("MR", AFE_MODE_LOW_COST, false)) {
             ESP_LOGW(tag, "ESP-AFE initialization failed (free_int=%u)",
@@ -254,29 +307,44 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
         }
     }
 
+    /* Fail synchronously before advertising duplex or starting a fetch task with no input. */
+    const int chunk_samples = afe_iface->get_feed_chunksize(afe_data);
+    feed_samples = chunk_samples > 0 ? (size_t)chunk_samples : 512U;
+    const size_t channels = 4U + 1U + (afe_input_channels == 2 ? 2U : 0U);
+    int16_t *feed_buffer = heap_caps_calloc(feed_samples * channels, sizeof(int16_t),
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (feed_buffer == NULL) {
+        atomic_store(&feed_alive, false);
+        afe_iface->destroy(afe_data);
+        afe_data = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     frame_cb = on_frame;
     frame_cb_ctx = user_ctx;
     atomic_store(&duplex_running, true);
 
     TaskHandle_t feed_handle = NULL;
-    TaskHandle_t fetch_handle = NULL;
     const BaseType_t feed_ok = xTaskCreatePinnedToCore(
-        duplex_feed_task, "nearic_afe_in", FEED_STACK_BYTES, NULL, tskIDLE_PRIORITY + 6, &feed_handle, 1);
-    BaseType_t fetch_ok = xTaskCreatePinnedToCoreWithCaps(
-        duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, &fetch_handle, 1,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (fetch_ok != pdPASS) {
-        fetch_ok = xTaskCreatePinnedToCore(
-            duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, &fetch_handle, 1);
+        duplex_feed_task, "nearic_afe_in", FEED_STACK_BYTES, feed_buffer, tskIDLE_PRIORITY + 6, &feed_handle, 1);
+    BaseType_t fetch_ok = pdFAIL;
+    if (feed_ok == pdPASS) {
+        fetch_ok = xTaskCreatePinnedToCoreWithCaps(
+            duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (fetch_ok != pdPASS) {
+            fetch_ok = xTaskCreatePinnedToCore(
+                duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1);
+        }
     }
-    if (feed_ok != pdPASS || fetch_ok != pdPASS) {
+    if (fetch_ok != pdPASS) {
         atomic_store(&duplex_running, false);
-        if (feed_handle != NULL) vTaskDelete(feed_handle);
-        if (fetch_handle != NULL) vTaskDelete(fetch_handle);
+        if (feed_ok == pdPASS) vTaskDelete(feed_handle);
+        free(feed_buffer);
         afe_iface->destroy(afe_data);
         afe_data = NULL;
         return ESP_ERR_NO_MEM;
     }
+    xTaskNotifyGive(feed_handle);
 
     ESP_LOGI(tag, "Full-duplex 16 kHz ES7210(%dch)+ES8311 ESP-AFE active on Core 1 (free_int=%u)",
              afe_input_channels, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));

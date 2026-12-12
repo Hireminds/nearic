@@ -69,6 +69,8 @@ jobs:
             tests/firmware/test_station_measurement.c firmware/main/station_measurement.c \
             "$mbedtls_dir/library/libmbedcrypto.a" -o "$RUNNER_TEMP/nearic-station-measurement-test"
           "$RUNNER_TEMP/nearic-station-measurement-test"
+          cc "${flags[@]}" tests/firmware/test_voice_audio.c -lm -o "$RUNNER_TEMP/nearic-voice-audio-test"
+          "$RUNNER_TEMP/nearic-voice-audio-test"
           cc "${flags[@]}" -I tests/firmware/stubs \
             tests/firmware/test_voice_preroll.c firmware/main/voice_preroll.c \
             -o "$RUNNER_TEMP/nearic-voice-preroll-test"

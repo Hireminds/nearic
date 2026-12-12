@@ -31,6 +31,27 @@ typedef enum {
     NEARIC_VOICE_TRIGGER_BARGE_IN = 3,
 } nearic_voice_trigger_t;
 
+typedef enum {
+    NEARIC_VOICE_DIAG_BOOT,
+    NEARIC_VOICE_DIAG_TURN_END,
+    NEARIC_VOICE_DIAG_BARGE_IN,
+} nearic_voice_diag_event_t;
+
+typedef struct {
+    nearic_voice_diag_event_t event;
+    const char *fw, *afe_format;
+    uint32_t tick_hz, afe_channels, free_int;
+    bool feed_alive, fetch_alive;
+    char turn_id[37];
+    nearic_voice_trigger_t trigger;
+    uint32_t raw_rms[4], clean_rms, clean_peak;
+    uint32_t vad_frames, rx_frames, rx_errors;
+    uint32_t tx_sent, tx_dropped, tx_errors, downlink_frames;
+    uint32_t ring_underruns, inserted_silence_ms, dac_write_errors;
+    uint32_t stream_id, played_ms, vad_streak;
+    bool spotter_hit;
+} nearic_voice_diag_t;
+
 typedef struct {
     uint8_t direction_flags;
     uint8_t codec_id;
@@ -122,6 +143,7 @@ char *nearic_voice_wire_encode_turn_start(const char *turn_id,
                                           uint32_t interrupted_stream_id,
                                           uint32_t interrupted_played_ms);
 
+char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag);
 char *nearic_voice_wire_encode_turn_audio_end(const char *turn_id);
 char *nearic_voice_wire_encode_turn_cancel(const char *turn_id);
 

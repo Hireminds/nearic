@@ -225,6 +225,65 @@ char *nearic_voice_wire_encode_turn_start(const char *turn_id,
     return out;
 }
 
+char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
+{
+    if (diag == NULL) return NULL;
+    const char *event;
+    switch (diag->event) {
+    case NEARIC_VOICE_DIAG_BOOT: event = "boot"; break;
+    case NEARIC_VOICE_DIAG_TURN_END: event = "turn_end"; break;
+    case NEARIC_VOICE_DIAG_BARGE_IN: event = "barge_in"; break;
+    default: return NULL;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) return NULL;
+    bool ok = cJSON_AddStringToObject(root, "type", "voice.diag") &&
+              cJSON_AddStringToObject(root, "event", event);
+    if (diag->event == NEARIC_VOICE_DIAG_BOOT) {
+        ok = ok && diag->fw && diag->afe_format &&
+            cJSON_AddStringToObject(root, "fw", diag->fw) &&
+            cJSON_AddNumberToObject(root, "tickHz", diag->tick_hz) &&
+            cJSON_AddStringToObject(root, "afeFormat", diag->afe_format) &&
+            cJSON_AddNumberToObject(root, "afeChannels", diag->afe_channels) &&
+            cJSON_AddNumberToObject(root, "freeInt", diag->free_int) &&
+            cJSON_AddBoolToObject(root, "feedAlive", diag->feed_alive) &&
+            cJSON_AddBoolToObject(root, "fetchAlive", diag->fetch_alive);
+    } else {
+        ok = ok && diag->turn_id[0] &&
+            cJSON_AddStringToObject(root, "turnId", diag->turn_id) &&
+            cJSON_AddNumberToObject(root, "rawRms0", diag->raw_rms[0]) &&
+            cJSON_AddNumberToObject(root, "rawRms1", diag->raw_rms[1]) &&
+            cJSON_AddNumberToObject(root, "rawRms2", diag->raw_rms[2]) &&
+            cJSON_AddNumberToObject(root, "rawRms3", diag->raw_rms[3]) &&
+            cJSON_AddNumberToObject(root, "cleanRms", diag->clean_rms) &&
+            cJSON_AddNumberToObject(root, "cleanPeak", diag->clean_peak) &&
+            cJSON_AddNumberToObject(root, "ringUnderruns", diag->ring_underruns);
+        if (diag->event == NEARIC_VOICE_DIAG_TURN_END) {
+            ok = ok &&
+                cJSON_AddStringToObject(root, "trigger", nearic_voice_trigger_str(diag->trigger)) &&
+                cJSON_AddNumberToObject(root, "vadFrames", diag->vad_frames) &&
+                cJSON_AddNumberToObject(root, "rxFrames", diag->rx_frames) &&
+                cJSON_AddNumberToObject(root, "rxErrors", diag->rx_errors) &&
+                cJSON_AddNumberToObject(root, "txSent", diag->tx_sent) &&
+                cJSON_AddNumberToObject(root, "txDropped", diag->tx_dropped) &&
+                cJSON_AddNumberToObject(root, "txErrors", diag->tx_errors) &&
+                cJSON_AddNumberToObject(root, "downlinkFrames", diag->downlink_frames) &&
+                cJSON_AddNumberToObject(root, "insertedSilenceMs", diag->inserted_silence_ms) &&
+                cJSON_AddNumberToObject(root, "dacWriteErrors", diag->dac_write_errors);
+        } else {
+            ok = ok &&
+                cJSON_AddNumberToObject(root, "streamId", diag->stream_id) &&
+                cJSON_AddStringToObject(root, "reason", diag->spotter_hit ? "spotter" : "vad_streak") &&
+                cJSON_AddNumberToObject(root, "playedMs", diag->played_ms) &&
+                cJSON_AddNumberToObject(root, "vadStreak", diag->vad_streak);
+        }
+    }
+    char *out = ok ? cJSON_PrintUnformatted(root) : NULL;
+    cJSON_Delete(root);
+    return out;
+}
+
 char *nearic_voice_wire_encode_turn_audio_end(const char *turn_id)
 {
     cJSON *root = cJSON_CreateObject();
