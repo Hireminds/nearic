@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VOICE_STREAM_PREBUFFER_BYTES 5120U /* Eight 20 ms frames */
+#define VOICE_STREAM_PREBUFFER_BYTES 7680U /* Twelve 20 ms frames (240 ms) absorb TTS proxy gaps */
 #define VOICE_STREAM_REBUFFER_BYTES 1920U  /* Three 20 ms frames */
 
 typedef struct {
@@ -58,9 +58,4 @@ static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_r
 static inline bool nearic_voice_can_resume(bool rebuffering, size_t used, bool eof)
 {
     return !rebuffering || used >= VOICE_STREAM_REBUFFER_BYTES || eof;
-}
-
-static inline bool nearic_voice_barge_speech(bool vad_speech, uint32_t peak_amplitude)
-{
-    return vad_speech && peak_amplitude >= 700U;
 }

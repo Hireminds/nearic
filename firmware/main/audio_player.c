@@ -361,7 +361,8 @@ static void play_stream(esp_codec_dev_handle_t speaker,
 
     atomic_store(&playing_now, false);
     clear_levels();
-    /* On barge-in, flush 1 single 20 ms zero frame into the 30 ms I2S DMA -> speaker silent in <= 50 ms (< 80 ms)! */
+    /* On barge-in, queue 1 single 20 ms zero frame behind at most 60 ms of already-DMA'd audio
+     * (auto_clear outputs zeros afterwards) -> speaker silent in <= 60 ms (< 80 ms). */
     const int tail_chunks = atomic_load(&fast_barge_flush) ? 1 : TAIL_SILENCE_CHUNKS;
     for (int t = 0; t < tail_chunks; ++t) {
         (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES);
@@ -444,8 +445,10 @@ esp_err_t nearic_audio_player_init(void)
     if (stream_ring == NULL) {
         ESP_LOGW(tag, "Could not allocate PSRAM stream ring buffer");
     }
-    if (xTaskCreate(audio_worker, "nearic_audio", AUDIO_TASK_STACK, NULL,
-                    tskIDLE_PRIORITY + 6, &audio_task) != pdPASS) {
+    /* Core 1 above nearic_afe_in (+6) / nearic_afe_out (+5): DAC feeding stays isolated from
+     * Core 0 Wi-Fi/TLS/LVGL bursts. The worker mostly blocks in I2S writes. */
+    if (xTaskCreatePinnedToCore(audio_worker, "nearic_audio", AUDIO_TASK_STACK, NULL,
+                                tskIDLE_PRIORITY + 7, &audio_task, 1) != pdPASS) {
         free(stream_ring);
         stream_ring = NULL;
         vSemaphoreDelete(queue_lock);
