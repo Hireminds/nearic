@@ -18,9 +18,9 @@ enum {
     HAS_LOCAL_EDIT = 1,
     HAS_SENT_CHANGE = 2,
     DUPLEX_RATE_HZ = 16000,
-    /* 6 x 160 frames @ 16 kHz = 60 ms total DMA buffer: absorbs Core 0 Wi-Fi/TLS/LVGL stalls
-     * around 20 ms writes while keeping barge-in speaker silence < 80 ms. */
-    DUPLEX_DMA_DESC_NUM = 6,
+    /* 4 x 160 frames @ 16 kHz = 40 ms in DMA. Leaves 20 ms of slack per 20 ms write
+     * while reserving more internal SRAM for Wi-Fi/LwIP than six descriptors. */
+    DUPLEX_DMA_DESC_NUM = 4,
     DUPLEX_DMA_FRAME_NUM = 160,
 };
 

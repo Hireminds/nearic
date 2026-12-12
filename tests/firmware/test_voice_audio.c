@@ -44,6 +44,22 @@ static void test_playback(void)
     assert(nearic_voice_can_resume(true, 640, true));
 }
 
+static void test_followup_echo_holdoff(void)
+{
+    uint16_t streak = 2;
+    for (unsigned ms = 0; ms < 500; ms += 20) {
+        streak = nearic_voice_followup_vad_streak(streak, true, ms);
+        assert(streak == 0);
+    }
+    assert(nearic_voice_followup_vad_streak(2, true, 499) == 0);
+    streak = nearic_voice_followup_vad_streak(streak, true, 500);
+    assert(streak == 1);
+    streak = nearic_voice_followup_vad_streak(streak, true, 520);
+    assert(streak == 2);
+    assert(nearic_voice_followup_vad_streak(streak, true, 540) == 3);
+    assert(nearic_voice_followup_vad_streak(streak, false, 540) == 0);
+}
+
 static void test_tx(void)
 {
     nearic_voice_tx_stats_t tx = {0};
@@ -61,6 +77,7 @@ int main(void)
 {
     test_box_dma();
     test_playback();
+    test_followup_echo_holdoff();
     test_tx();
     return 0;
 }
