@@ -5,8 +5,64 @@
 #include "cJSON.h"
 #include "voice_stream_wire.h"
 
+static void check_diag(const nearic_voice_diag_t *diag, const char *expected)
+{
+    char *encoded = nearic_voice_wire_encode_diag(diag);
+    assert(encoded && !strchr(encoded, '\n'));
+    cJSON *actual = cJSON_Parse(encoded);
+    cJSON *reference = cJSON_Parse(expected);
+    assert(actual && reference && cJSON_Compare(actual, reference, true));
+    cJSON_Delete(reference);
+    cJSON_Delete(actual);
+    cJSON_free(encoded);
+}
+
+static void test_diag(void)
+{
+    nearic_voice_diag_t d = {
+        .event = NEARIC_VOICE_DIAG_BOOT, .fw = "0.1.0", .tick_hz = 100,
+        .afe_format = "RMNM", .afe_channels = 4, .free_int = 54817, .feed_alive = true,
+        .turn_id = "test-turn", .trigger = NEARIC_VOICE_TRIGGER_TAP_TO_TALK,
+        .raw_rms = {10, 11, 12, 13}, .clean_rms = 14, .clean_peak = 32768,
+        .vad_frames = 16, .rx_frames = 17, .rx_errors = 18, .tx_sent = 19,
+        .tx_dropped = 20, .tx_errors = 21, .downlink_frames = 22, .ring_underruns = 23,
+        .inserted_silence_ms = 240, .dac_write_errors = 25, .stream_id = 70001,
+        .played_ms = 4200, .vad_streak = 22,
+    };
+    check_diag(&d,
+        "{\"type\":\"voice.diag\",\"event\":\"boot\",\"fw\":\"0.1.0\",\"tickHz\":100,"
+        "\"afeFormat\":\"RMNM\",\"afeChannels\":4,\"freeInt\":54817,\"feedAlive\":true,"
+        "\"fetchAlive\":false}");
+    d.event = NEARIC_VOICE_DIAG_TURN_END;
+    check_diag(&d,
+        "{\"type\":\"voice.diag\",\"event\":\"turn_end\",\"turnId\":\"test-turn\",\"rawRms0\":10,"
+        "\"rawRms1\":11,\"rawRms2\":12,\"rawRms3\":13,\"cleanRms\":14,"
+        "\"cleanPeak\":32768,\"ringUnderruns\":23,\"trigger\":\"tap_to_talk\",\"vadFrames\":16,"
+        "\"rxFrames\":17,\"rxErrors\":18,\"txSent\":19,\"txDropped\":20,"
+        "\"txErrors\":21,\"downlinkFrames\":22,\"insertedSilenceMs\":240,\"dacWriteErrors\":25}");
+    d.event = NEARIC_VOICE_DIAG_BARGE_IN;
+    check_diag(&d,
+        "{\"type\":\"voice.diag\",\"event\":\"barge_in\",\"turnId\":\"test-turn\",\"rawRms0\":10,"
+        "\"rawRms1\":11,\"rawRms2\":12,\"rawRms3\":13,\"cleanRms\":14,"
+        "\"cleanPeak\":32768,\"ringUnderruns\":23,\"streamId\":70001,\"reason\":\"vad_streak\","
+        "\"playedMs\":4200,\"vadStreak\":22}");
+    d.spotter_hit = true;
+    check_diag(&d,
+        "{\"type\":\"voice.diag\",\"event\":\"barge_in\",\"turnId\":\"test-turn\",\"rawRms0\":10,"
+        "\"rawRms1\":11,\"rawRms2\":12,\"rawRms3\":13,\"cleanRms\":14,"
+        "\"cleanPeak\":32768,\"ringUnderruns\":23,\"streamId\":70001,\"reason\":\"spotter\","
+        "\"playedMs\":4200,\"vadStreak\":22}");
+    d.turn_id[0] = '\0';
+    assert(nearic_voice_wire_encode_diag(&d) == NULL);
+    d.event = (nearic_voice_diag_event_t)99;
+    assert(nearic_voice_wire_encode_diag(&d) == NULL);
+    assert(nearic_voice_wire_encode_diag(NULL) == NULL);
+}
+
 int main(void)
 {
+    test_diag();
+
     /* 1. Binary 20 ms frame <BBHI little-endian contract round-trip. */
     uint8_t pcm[NEARIC_VOICE_WIRE_PCM_FRAME_BYTES];
     for (size_t i = 0; i < sizeof(pcm); ++i) {

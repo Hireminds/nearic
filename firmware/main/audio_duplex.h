@@ -26,3 +26,22 @@ void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t s
 
 /* Latest 9-bar VoiceBar amplitude snapshot computed from clean user speech. */
 void nearic_audio_duplex_get_mic_levels(uint8_t out_levels[9]);
+
+void nearic_audio_duplex_reset_playback_ref(void);
+
+typedef struct {
+    uint32_t raw_rms[4], raw_peak[4];
+    uint32_t clean_rms, clean_peak, vad_frames;
+    uint32_t rx_frames, rx_errors, afe_frames, afe_errors;
+} nearic_audio_duplex_stats_t;
+
+typedef struct {
+    const char *afe_format;
+    const char *afe_mode;
+    unsigned afe_channels;
+    bool feed_alive, fetch_alive;
+} nearic_audio_duplex_metadata_t;
+
+/* Raw frames count DMA blocks, clean frames count 20 ms output frames. NULL discards the interval. */
+void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool reset);
+nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void);
