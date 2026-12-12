@@ -19,7 +19,9 @@
 #define SAMPLE_RATE_HZ 16000
 #define CHUNK_SAMPLES 320 /* 20 ms at 16 kHz */
 #define AUDIO_TASK_STACK 6144
-#define STREAM_RING_BYTES (256 * 1024)       /* ~8 seconds of 16 kHz 16-bit mono PCM in PSRAM */
+#define STREAM_RING_BYTES (1024 * 1024)      /* ~32 seconds of 16 kHz 16-bit mono PCM in PSRAM */
+#define STREAM_RING_FALLBACK_BYTES (256 * 1024)
+#define STREAM_WRITE_WAIT_TICKS pdMS_TO_TICKS(2000)
 #define STREAM_PREBUFFER_BYTES 22400         /* 700 ms jitter cushion for legacy HTTP demo streams */
 #define TAIL_SILENCE_CHUNKS 2                /* 40 ms clean tail on normal EOF */
 
@@ -32,6 +34,8 @@ static size_t pending_bytes;
 static bool pending_is_speech;
 static bool pending_loop;
 static uint8_t *stream_ring;
+static size_t ring_capacity;
+static TickType_t voice_wait_left;
 static size_t ring_read;
 static size_t ring_write;
 static size_t ring_used;
@@ -225,14 +229,14 @@ static size_t ring_pop_even_locked(uint8_t *dst, size_t max_bytes)
     if (avail == 0 || stream_ring == NULL) {
         return 0;
     }
-    const size_t first = STREAM_RING_BYTES - ring_read;
+    const size_t first = ring_capacity - ring_read;
     if (avail <= first) {
         memcpy(dst, stream_ring + ring_read, avail);
     } else {
         memcpy(dst, stream_ring + ring_read, first);
         memcpy(dst + first, stream_ring, avail - first);
     }
-    ring_read = (ring_read + avail) % STREAM_RING_BYTES;
+    ring_read = (ring_read + avail) % ring_capacity;
     ring_used -= avail;
     return avail;
 }
@@ -361,8 +365,8 @@ static void play_stream(esp_codec_dev_handle_t speaker,
 
     atomic_store(&playing_now, false);
     clear_levels();
-    /* On barge-in, queue 1 single 20 ms zero frame behind at most 60 ms of already-DMA'd audio
-     * (auto_clear outputs zeros afterwards) -> speaker silent in <= 60 ms (< 80 ms). */
+    /* On barge-in, queue one 20 ms zero frame behind at most 40 ms of audio in DMA.
+     * auto_clear keeps the output silent afterwards. */
     const int tail_chunks = atomic_load(&fast_barge_flush) ? 1 : TAIL_SILENCE_CHUNKS;
     for (int t = 0; t < tail_chunks; ++t) {
         (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES);
@@ -441,9 +445,13 @@ esp_err_t nearic_audio_player_init(void)
     if (queue_lock == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    stream_ring = heap_caps_malloc(STREAM_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ring_capacity = STREAM_RING_BYTES;
+    stream_ring = heap_caps_malloc(ring_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (stream_ring == NULL) {
-        ESP_LOGW(tag, "Could not allocate PSRAM stream ring buffer");
+        ESP_LOGW(tag, "1 MiB stream ring unavailable, trying 256 KiB in PSRAM");
+        ring_capacity = STREAM_RING_FALLBACK_BYTES;
+        stream_ring = heap_caps_malloc(ring_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (stream_ring == NULL) ESP_LOGW(tag, "Could not allocate PSRAM stream ring buffer");
     }
     /* Core 1 above nearic_afe_in (+6) / nearic_afe_out (+5): DAC feeding stays isolated from
      * Core 0 Wi-Fi/TLS/LVGL bursts. The worker mostly blocks in I2S writes. */
@@ -514,6 +522,7 @@ static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_
     }
     const uint32_t token = stream_generation;
     active_voice_stream_id = playback_stream_id;
+    voice_wait_left = STREAM_WRITE_WAIT_TICKS;
     stream_prebuffer_target = prebuffer_bytes;
     ring_read = 0;
     ring_write = 0;
@@ -548,32 +557,49 @@ bool nearic_audio_player_stream_write(uint32_t token, const uint8_t *pcm_bytes, 
     if (token == 0 || pcm_bytes == NULL || byte_len == 0 || queue_lock == NULL || stream_ring == NULL) {
         return false;
     }
+    const TickType_t start = xTaskGetTickCount();
     size_t offset = 0;
     while (offset < byte_len) {
-        xSemaphoreTake(queue_lock, portMAX_DELAY);
+        const TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= STREAM_WRITE_WAIT_TICKS ||
+            xSemaphoreTake(queue_lock, STREAM_WRITE_WAIT_TICKS - elapsed) != pdTRUE) {
+            return false;
+        }
         if (!stream_active || stream_generation != token) {
             xSemaphoreGive(queue_lock);
             return false;
         }
-        const size_t free_space = STREAM_RING_BYTES - ring_used;
+        const size_t free_space = ring_capacity - ring_used;
         const size_t rem = byte_len - offset;
         const size_t to_write = rem < free_space ? rem : free_space;
-        if (to_write > 0) {
-            const size_t first = STREAM_RING_BYTES - ring_write;
-            if (to_write <= first) {
-                memcpy(stream_ring + ring_write, pcm_bytes + offset, to_write);
-            } else {
-                memcpy(stream_ring + ring_write, pcm_bytes + offset, first);
-                memcpy(stream_ring, pcm_bytes + offset + first, to_write - first);
-            }
-            ring_write = (ring_write + to_write) % STREAM_RING_BYTES;
-            ring_used += to_write;
-            offset += to_write;
-        }
-        xSemaphoreGive(queue_lock);
         if (to_write == 0) {
-            vTaskDelay(pdMS_TO_TICKS(15));
+            /* Consecutive WSS callbacks share a delay budget. Even short waits per frame
+             * can otherwise leave a pong queued behind seconds of cached audio. */
+            TickType_t delay = pdMS_TO_TICKS(15);
+            if (delay == 0) delay = 1;
+            const TickType_t waited = xTaskGetTickCount() - start;
+            if (waited >= STREAM_WRITE_WAIT_TICKS) delay = 0;
+            else if (delay > STREAM_WRITE_WAIT_TICKS - waited) delay = STREAM_WRITE_WAIT_TICKS - waited;
+            if (active_voice_stream_id != 0) {
+                if (delay > voice_wait_left) delay = voice_wait_left;
+                voice_wait_left -= delay;
+            }
+            xSemaphoreGive(queue_lock);
+            if (delay == 0) return false;
+            vTaskDelay(delay);
+            continue;
         }
+        const size_t first = ring_capacity - ring_write;
+        if (to_write <= first) {
+            memcpy(stream_ring + ring_write, pcm_bytes + offset, to_write);
+        } else {
+            memcpy(stream_ring + ring_write, pcm_bytes + offset, first);
+            memcpy(stream_ring, pcm_bytes + offset + first, to_write - first);
+        }
+        ring_write = (ring_write + to_write) % ring_capacity;
+        ring_used += to_write;
+        offset += to_write;
+        xSemaphoreGive(queue_lock);
     }
     return true;
 }

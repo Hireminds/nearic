@@ -500,11 +500,9 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     if (st == NEARIC_PRESENCE_FOLLOW_UP) {
         const bool spotter_hit = atomic_load(&spotter_available) && g_spotter != NULL &&
             nearic_wake_spotter_process_frame(g_spotter, clean_pcm_320, vad_speech, NULL);
-        if (vad_speech) {
-            ++followup_vad_streak;
-        } else {
-            followup_vad_streak = 0;
-        }
+        /* Only automatic VAD onset needs protection from the speaker's echo tail. */
+        followup_vad_streak = nearic_voice_followup_vad_streak(
+            followup_vad_streak, vad_speech, now_monotonic_ms() - g_presence.state_entered_ms);
         if (g_presence.wss_connected && (spotter_hit || followup_vad_streak >= VOICE_FOLLOWUP_SPEECH_FRAMES)) {
             followup_vad_streak = 0;
             char turn_id[37];
@@ -787,7 +785,7 @@ static void handle_server_binary(const uint8_t *raw, size_t raw_len)
 
     uint32_t token_to_write = 0;
     uint32_t stream_to_begin = 0;
-    bool mark_eof = false;
+    const bool mark_eof = (frame.direction_flags & NEARIC_VOICE_FLAG_EOF) != 0;
 
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     if (ignored_downlink_slot != 0 && frame.turn_slot == ignored_downlink_slot) {
@@ -818,10 +816,6 @@ static void handle_server_binary(const uint8_t *raw, size_t raw_len)
     } else {
         token_to_write = active_player_token;
     }
-    if ((frame.direction_flags & NEARIC_VOICE_FLAG_EOF) != 0) {
-        downlink_eof_seen = true;
-        mark_eof = true;
-    }
     xSemaphoreGive(voice_lock);
 
     if (stream_to_begin != 0) {
@@ -841,11 +835,29 @@ static void handle_server_binary(const uint8_t *raw, size_t raw_len)
 
 write_chunk:
     /* Write PCM outside voice_lock so ring backpressure never blocks Core 1 AFE duplex callback! */
-    if (token_to_write != 0 && frame.payload != NULL && frame.payload_len > 0) {
-        (void)nearic_audio_player_stream_write(token_to_write, frame.payload, frame.payload_len);
-    }
-    if (token_to_write != 0 && mark_eof) {
-        nearic_audio_player_stream_end(token_to_write, true);
+    if (token_to_write == 0) return;
+    const bool ok = frame.payload_len == 0 ||
+        nearic_audio_player_stream_write(token_to_write, frame.payload, frame.payload_len);
+    if (!ok || mark_eof) {
+        /* A failed final write must never be reported as finished. A tap or a new turn
+         * may already have invalidated this token while the RX task was waiting. */
+        xSemaphoreTake(voice_lock, portMAX_DELAY);
+        if (active_player_token == token_to_write) {
+            if (ok) {
+                downlink_eof_seen = true;
+            } else {
+                ESP_LOGW(tag, "Downlink write failed, cancelling playback");
+                purge_unsent_tx_pcm();
+                active_player_token = 0;
+                active_downlink_stream_id = 0;
+                downlink_eof_seen = false;
+                nearic_presence_on_turn_cancelled(&g_presence);
+                enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_presence.turn.turn_id));
+                report_turn_end_locked(true);
+            }
+        }
+        xSemaphoreGive(voice_lock);
+        nearic_audio_player_stream_end(token_to_write, ok);
     }
 }
 
@@ -1205,6 +1217,10 @@ static void voice_control_worker(void *arg)
                 active_player_token = 0;
                 active_downlink_stream_id = 0;
                 (void)nearic_presence_on_playback_finished(&g_presence, current_stream_id, final_ms, now_ms);
+                if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
+                    g_presence.state_entered_ms = now_ms;
+                    followup_vad_streak = 0;
+                }
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(current_stream_id, final_ms, true));
                 if (g_presence.turn.playback_is_final) report_turn_end_locked(true);
             } else if (now_ms >= last_progress_sent_ms + VOICE_PROGRESS_REPORT_MS) {

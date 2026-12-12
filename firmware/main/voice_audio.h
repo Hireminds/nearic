@@ -7,6 +7,7 @@
 
 #define VOICE_STREAM_PREBUFFER_BYTES 7680U /* Twelve 20 ms frames (240 ms) absorb TTS proxy gaps */
 #define VOICE_STREAM_REBUFFER_BYTES 1920U  /* Three 20 ms frames */
+#define VOICE_FOLLOWUP_ECHO_HOLDOFF_MS 500U
 
 typedef struct {
     uint64_t squares;
@@ -58,4 +59,10 @@ static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_r
 static inline bool nearic_voice_can_resume(bool rebuffering, size_t used, bool eof)
 {
     return !rebuffering || used >= VOICE_STREAM_REBUFFER_BYTES || eof;
+}
+
+static inline uint16_t nearic_voice_followup_vad_streak(uint16_t streak, bool speech, uint64_t elapsed_ms)
+{
+    if (!speech || elapsed_ms < VOICE_FOLLOWUP_ECHO_HOLDOFF_MS) return 0;
+    return streak + 1U;
 }
