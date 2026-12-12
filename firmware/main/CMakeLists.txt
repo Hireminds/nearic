@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "display.c" "network.c" "setup_dns.c" "setup_dns_packet.c" "provisioning.c" "wifi_settings.c" "device_access.c"
+    SRCS "main.c" "display.c" "ui_box/volume.c" "network.c" "setup_dns.c" "setup_dns_packet.c" "provisioning.c" "wifi_settings.c" "device_access.c"
          "fonts/nearic_setup_caption.c" "fonts/nearic_wifi_action.c"
          "device_https.c" "device_bootstrap.c" "service_sync.c" "update.c" "update_journal.c" "update_download.c"
          "clock_sync.c" "roughtime_packet.c" "registration.c" "json_object.c" "service_runtime.c" "service_status.c"
