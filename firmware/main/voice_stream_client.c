@@ -30,7 +30,6 @@
 #define VOICE_PING_INTERVAL_SEC 15
 #define VOICE_PONG_TIMEOUT_SEC 5
 #define VOICE_PROGRESS_REPORT_MS 200
-#define VOICE_BARGE_IN_SPEECH_FRAMES 22U /* 440 ms sustained post-AEC speech triggers local <80ms barge-in */
 #define VOICE_FOLLOWUP_SPEECH_FRAMES 3U  /* 60 ms post-AEC speech onset continues dialogue in follow-up */
 
 #define VOICE_TX_QUEUE_CAP 96U
@@ -112,7 +111,6 @@ static uint32_t active_downlink_stream_id;
 static uint16_t ignored_downlink_slot;
 static bool downlink_eof_seen;
 static uint64_t last_progress_sent_ms;
-static uint16_t speak_vad_streak;
 static uint16_t followup_vad_streak;
 
 /* RX reassembly buffers in PSRAM (owned exclusively by esp_websocket_client event task). */
@@ -334,7 +332,7 @@ static void report_turn_locked(nearic_voice_diag_event_t event, bool spotter_hit
         .dac_write_errors = playback.dac_write_errors,
         .stream_id = g_presence.turn.playback_stream_id,
         .played_ms = played_ms,
-        .vad_streak = speak_vad_streak,
+        .vad_streak = 0, /* SPEAK barge-in is spotter-only; field kept for wire compatibility */
         .spotter_hit = spotter_hit,
     };
     memcpy(diag.turn_id, g_presence.turn.turn_id, sizeof(diag.turn_id));
@@ -447,6 +445,7 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
                             void *user_ctx)
 {
     (void)user_ctx;
+    (void)peak_amplitude; /* Raw peak no longer gates local barge-in during SPEAK. */
     if (voice_lock == NULL) {
         return;
     }
@@ -460,7 +459,6 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     const nearic_presence_state_t st = g_presence.state;
 
     if (st == NEARIC_PRESENCE_SLEEP) {
-        speak_vad_streak = 0;
         followup_vad_streak = 0;
         if (g_presence.wss_connected &&
             atomic_load(&spotter_available) &&
@@ -480,7 +478,6 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     }
 
     if (st == NEARIC_PRESENCE_WORK) {
-        speak_vad_streak = 0;
         followup_vad_streak = 0;
         if (g_presence.wss_connected &&
             atomic_load(&spotter_available) &&
@@ -501,7 +498,6 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     }
 
     if (st == NEARIC_PRESENCE_FOLLOW_UP) {
-        speak_vad_streak = 0;
         const bool spotter_hit = atomic_load(&spotter_available) && g_spotter != NULL &&
             nearic_wake_spotter_process_frame(g_spotter, clean_pcm_320, vad_speech, NULL);
         if (vad_speech) {
@@ -522,7 +518,6 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     }
 
     if (st == NEARIC_PRESENCE_LISTEN) {
-        speak_vad_streak = 0;
         followup_vad_streak = 0;
         if (nearic_presence_allow_uplink(&g_presence)) {
             const uint16_t slot = g_presence.turn.turn_slot;
@@ -535,17 +530,14 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
 
     if (st == NEARIC_PRESENCE_SPEAK) {
         followup_vad_streak = 0;
+        /* Local barge-in fires only on the wake-word spotter. Raw post-AEC VAD/peak during
+         * playback is dominated by speaker echo at high volume and caused self-barge-in;
+         * screen tap and server voice.playback.stop remain the other immediate stop paths. */
         const bool spotter_hit = atomic_load(&spotter_available) && g_spotter != NULL &&
             nearic_wake_spotter_process_frame(g_spotter, clean_pcm_320, vad_speech, NULL);
-        if (nearic_voice_barge_speech(vad_speech, peak_amplitude)) {
-            ++speak_vad_streak;
-        } else {
-            speak_vad_streak = 0;
-        }
-        if (g_presence.wss_connected && (spotter_hit || speak_vad_streak >= VOICE_BARGE_IN_SPEECH_FRAMES)) {
+        if (g_presence.wss_connected && spotter_hit) {
             const uint32_t exact_played_ms = nearic_audio_player_flush_barge_in(NULL);
-            report_turn_locked(NEARIC_VOICE_DIAG_BARGE_IN, spotter_hit, exact_played_ms);
-            speak_vad_streak = 0;
+            report_turn_locked(NEARIC_VOICE_DIAG_BARGE_IN, true, exact_played_ms);
             active_player_token = 0;
             active_downlink_stream_id = 0;
             downlink_eof_seen = false;

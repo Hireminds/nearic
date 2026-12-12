@@ -18,8 +18,9 @@ enum {
     HAS_LOCAL_EDIT = 1,
     HAS_SENT_CHANGE = 2,
     DUPLEX_RATE_HZ = 16000,
-    /* 3 x 160 frames @ 16 kHz = 30 ms total DMA buffer -> guarantees < 80 ms Barge-in speaker silence! */
-    DUPLEX_DMA_DESC_NUM = 3,
+    /* 6 x 160 frames @ 16 kHz = 60 ms total DMA buffer: absorbs Core 0 Wi-Fi/TLS/LVGL stalls
+     * around 20 ms writes while keeping barge-in speaker silence < 80 ms. */
+    DUPLEX_DMA_DESC_NUM = 6,
     DUPLEX_DMA_FRAME_NUM = 160,
 };
 

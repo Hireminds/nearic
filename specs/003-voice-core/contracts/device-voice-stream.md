@@ -100,7 +100,7 @@
 ### 3.4. Реакция поддакивания, перебивания и воспроизведения (`Service <-> BOX`)
 
 - **`Service -> BOX`: `voice.playback.duck`** — `{ "type": "voice.playback.duck", "playbackStreamId": 13, "gainPermille": 280, "holdMs": 450 }` — мягкое приглушение без сброса буфера при коротком подтверждении («угу», «понял»).
-- **`Service -> BOX`: `voice.playback.stop`** — `{ "type": "voice.playback.stop", "playbackStreamId": 13, "reason": "barge_in" }` — принудительная очистка буфера динамика быстрее `80 мс`, если серверный STT классифицировал перебивание раньше локального порога.
+- **`Service -> BOX`: `voice.playback.stop`** — `{ "type": "voice.playback.stop", "playbackStreamId": 13, "reason": "barge_in" }` — принудительная очистка буфера динамика быстрее `80 мс`, когда серверный STT классифицировал перебивание. Устройство не останавливает ответ по серии кадров VAD: локально во время `speak` перебивание вызывают только споттер слова активации и касание экрана.
 - **`Service -> BOX`: `voice.playback.start` / `voice.playback.end`** — открывает и завершает поток `downlink` с новым `playbackStreamId` (`turn_slot`). При приходе первого аудио-кадра устройство мгновенно останавливает локальный `WaitingClip` и переводит героя в `speak`.
 - **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
 - **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 700 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `700 мс` до `WaitingClip`.
@@ -117,7 +117,11 @@
 |---|---|---|
 | `boot` | После `voice.hello` при каждом подключении | `fw`, `tickHz`, `afeFormat`, `afeChannels`, `freeInt`, `feedAlive`, `fetchAlive` |
 | `turn_end` | При окончании ввода и затем при завершении или отмене хода | `turnId`, `trigger`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `vadFrames`, `rxFrames`, `rxErrors`, `txSent`, `txDropped`, `txErrors`, `downlinkFrames`, `ringUnderruns`, `insertedSilenceMs`, `dacWriteErrors` |
-| `barge_in` | При локальном перебивании, с идентификаторами прерванного хода и потока | `turnId`, `streamId`, `reason` (`spotter` или `vad_streak`), `playedMs`, `vadStreak`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `ringUnderruns` |
+| `barge_in` | При локальном перебивании по споттеру, с идентификаторами прерванного хода и потока | `turnId`, `streamId`, `reason`, `playedMs`, `vadStreak`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `ringUnderruns` |
+
+Текущая прошивка отправляет `reason: "spotter"` и `vadStreak: 0`. Значение
+`reason: "vad_streak"` с ненулевым `vadStreak` приходит только от прежних прошивок
+и остаётся допустимым при разборе.
 
 Снимки накопительные с начала хода. Значения RMS относятся к исходным слотам DMA
 до подмены опоры и к выходу AFE. `rxFrames` считает блоки DMA, `vadFrames` — кадры

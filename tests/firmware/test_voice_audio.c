@@ -36,15 +36,12 @@ static void test_box_dma(void)
 
 static void test_playback(void)
 {
-    assert(VOICE_STREAM_PREBUFFER_BYTES == 8 * 640);
+    assert(VOICE_STREAM_PREBUFFER_BYTES == 12 * 640);
     assert(nearic_voice_can_resume(false, 640, false));
     assert(!nearic_voice_can_resume(true, 640, false));
     assert(!nearic_voice_can_resume(true, 1919, false));
     assert(nearic_voice_can_resume(true, 1920, false));
     assert(nearic_voice_can_resume(true, 640, true));
-    assert(!nearic_voice_barge_speech(false, 2000));
-    assert(!nearic_voice_barge_speech(true, 699));
-    assert(nearic_voice_barge_speech(true, 700));
 }
 
 static void test_tx(void)
