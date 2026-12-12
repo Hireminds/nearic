@@ -109,6 +109,11 @@ char *nearic_voice_wire_encode_hello(const nearic_wake_word_model_t *active_wake
                                      nearic_voice_activation_mode_t mode,
                                      uint8_t volume_percent);
 
+char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_wake,
+                                        bool spotter_available,
+                                        nearic_voice_activation_mode_t mode,
+                                        uint8_t volume_percent);
+
 char *nearic_voice_wire_encode_turn_start(const char *turn_id,
                                           uint16_t turn_slot,
                                           nearic_voice_trigger_t trigger,

@@ -131,9 +131,29 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
     (void)endpoint;
 }
 
+static bool mock_voice_core_available = false;
+static bool mock_voice_spotter_available = false;
+
 bool nearic_voice_core_available(void)
 {
-    return false;
+    return mock_voice_core_available;
+}
+
+bool nearic_voice_spotter_available(void)
+{
+    return mock_voice_spotter_available;
+}
+
+void nearic_voice_get_init_status(nearic_voice_init_status_t *out_status)
+{
+    if (out_status != NULL) {
+        *out_status = (nearic_voice_init_status_t){
+            .state = mock_voice_core_available ? (mock_voice_spotter_available ? "ready" : "spotter_degraded") : "failed",
+            .stage = mock_voice_core_available ? (mock_voice_spotter_available ? "complete" : "wake_spotter") : "not_initialized",
+            .err_code = mock_voice_core_available ? 0 : -1,
+            .free_internal_bytes = 131072,
+        };
+    }
 }
 
 bool nearic_voice_presence_ota_locked(void)
@@ -177,7 +197,14 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
 {
     assert(clock_calls == 2 && access_calls == 1);
     assert(input->can_update != NULL && !ota->staged);
-    assert(input->capability_count == 5 && strcmp(input->capabilities[0], "status") == 0);
+    assert(input->voice_init_status != NULL && input->voice_init_status->free_internal_bytes == 131072);
+    if (sync_calls == 6) {
+        assert(input->capability_count == 6 && strcmp(input->capabilities[5], "voice_duplex_v1") == 0);
+        assert(strcmp(input->voice_init_status->state, "spotter_degraded") == 0);
+    } else {
+        assert(input->capability_count == 5);
+    }
+    assert(strcmp(input->capabilities[0], "status") == 0);
     assert(strcmp(input->capabilities[1], "pairing_display") == 0);
     assert(strcmp(input->capabilities[2], "ota") == 0);
     assert(strcmp(input->capabilities[3], "channel_status") == 0);
@@ -230,8 +257,11 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
             "\"acknowledgedOperationId\":\"op-1\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"b\"}}");
+        mock_voice_core_available = true;
+        mock_voice_spotter_available = false;
         break;
     case 7:
+        mock_voice_core_available = false;
         assert(input->operation_result == NULL);
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"a\"}}");

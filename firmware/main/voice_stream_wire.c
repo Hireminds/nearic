@@ -107,45 +107,63 @@ bool nearic_voice_wire_decode_frame(const uint8_t *raw,
     return true;
 }
 
-char *nearic_voice_wire_encode_hello(const nearic_wake_word_model_t *active_wake,
-                                     nearic_voice_activation_mode_t mode,
-                                     uint8_t volume_percent)
+char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_wake,
+                                        bool spotter_available,
+                                        nearic_voice_activation_mode_t mode,
+                                        uint8_t volume_percent)
 {
-    if (active_wake == NULL) {
+    if (spotter_available && active_wake == NULL) {
         return NULL;
     }
-    static const char *const caps[] = {
+    static const char *const caps_full[] = {
         "voice_duplex_v1",
         "afe_aec_2mic_es7210",
         "wake_word_hotswap_tflite_v1",
         "barge_in_80ms",
         "local_wait_cues_v1",
     };
+    static const char *const caps_no_spotter[] = {
+        "voice_duplex_v1",
+        "afe_aec_2mic_es7210",
+        "barge_in_80ms",
+        "local_wait_cues_v1",
+    };
     static const char *const codecs[] = {"pcm_s16le_16k"};
-    char sha_hex[65];
-    nearic_wake_word_encode_sha256_hex(active_wake->sha256, sha_hex);
 
     cJSON *root = cJSON_CreateObject();
-    cJSON *wake = cJSON_CreateObject();
-    cJSON *caps_arr = cJSON_CreateStringArray(caps, 5);
+    cJSON *caps_arr = spotter_available
+        ? cJSON_CreateStringArray(caps_full, 5)
+        : cJSON_CreateStringArray(caps_no_spotter, 4);
     cJSON *codecs_arr = cJSON_CreateStringArray(codecs, 1);
-    if (root == NULL || wake == NULL || caps_arr == NULL || codecs_arr == NULL) {
+    if (root == NULL || caps_arr == NULL || codecs_arr == NULL) {
         cJSON_Delete(root);
-        cJSON_Delete(wake);
         cJSON_Delete(caps_arr);
         cJSON_Delete(codecs_arr);
         return NULL;
     }
-    if (cJSON_AddStringToObject(wake, "wordId", active_wake->word_id) == NULL ||
-        cJSON_AddStringToObject(wake, "version", active_wake->version) == NULL ||
-        cJSON_AddStringToObject(wake, "sha256", sha_hex) == NULL ||
-        cJSON_AddStringToObject(root, "type", "voice.hello") == NULL ||
+    if (cJSON_AddStringToObject(root, "type", "voice.hello") == NULL ||
         cJSON_AddNumberToObject(root, "protocolVersion", 1) == NULL ||
         !cJSON_AddItemToObject(root, "capabilities", caps_arr) ||
         !cJSON_AddItemToObject(root, "codecs", codecs_arr) ||
-        !cJSON_AddItemToObject(root, "activeWakeWord", wake) ||
         cJSON_AddStringToObject(root, "activationMode", nearic_voice_activation_mode_str(mode)) == NULL ||
         cJSON_AddNumberToObject(root, "volumePercent", volume_percent) == NULL) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (spotter_available && active_wake != NULL) {
+        char sha_hex[65];
+        nearic_wake_word_encode_sha256_hex(active_wake->sha256, sha_hex);
+        cJSON *wake = cJSON_CreateObject();
+        if (wake == NULL ||
+            cJSON_AddStringToObject(wake, "wordId", active_wake->word_id) == NULL ||
+            cJSON_AddStringToObject(wake, "version", active_wake->version) == NULL ||
+            cJSON_AddStringToObject(wake, "sha256", sha_hex) == NULL ||
+            !cJSON_AddItemToObject(root, "activeWakeWord", wake)) {
+            cJSON_Delete(wake);
+            cJSON_Delete(root);
+            return NULL;
+        }
+    } else if (cJSON_AddNullToObject(root, "activeWakeWord") == NULL) {
         cJSON_Delete(root);
         return NULL;
     }
@@ -153,6 +171,16 @@ char *nearic_voice_wire_encode_hello(const nearic_wake_word_model_t *active_wake
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return out;
+}
+
+char *nearic_voice_wire_encode_hello(const nearic_wake_word_model_t *active_wake,
+                                     nearic_voice_activation_mode_t mode,
+                                     uint8_t volume_percent)
+{
+    if (active_wake == NULL) {
+        return NULL;
+    }
+    return nearic_voice_wire_encode_hello_ex(active_wake, true, mode, volume_percent);
 }
 
 char *nearic_voice_wire_encode_turn_start(const char *turn_id,
