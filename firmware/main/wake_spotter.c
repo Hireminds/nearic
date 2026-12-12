@@ -1,0 +1,335 @@
+#include "wake_spotter.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define SPOTTER_FFT_BINS (NEARIC_SPOTTER_FFT_N / 2U + 1U) /* 257 */
+
+static bool g_mel_tables_ready = false;
+static float g_hann_480[480];
+static float g_twiddle_cos[NEARIC_SPOTTER_FFT_N / 2U];
+static float g_twiddle_sin[NEARIC_SPOTTER_FFT_N / 2U];
+static uint16_t g_bitrev[NEARIC_SPOTTER_FFT_N];
+static uint16_t g_mel_left[NEARIC_SPOTTER_MEL_BINS];
+static uint16_t g_mel_center[NEARIC_SPOTTER_MEL_BINS];
+static uint16_t g_mel_right[NEARIC_SPOTTER_MEL_BINS];
+
+static float hz_to_mel(float hz)
+{
+    return 2595.0f * log10f(1.0f + hz / 700.0f);
+}
+
+static float mel_to_hz(float mel)
+{
+    return 700.0f * (powf(10.0f, mel / 2595.0f) - 1.0f);
+}
+
+static void ensure_mel_tables(void)
+{
+    if (g_mel_tables_ready) {
+        return;
+    }
+    for (size_t i = 0; i < 480U; ++i) {
+        g_hann_480[i] = 0.5f - 0.5f * cosf((2.0f * (float)M_PI * (float)i) / 479.0f);
+    }
+    for (size_t k = 0; k < NEARIC_SPOTTER_FFT_N / 2U; ++k) {
+        const float ang = -2.0f * (float)M_PI * (float)k / (float)NEARIC_SPOTTER_FFT_N;
+        g_twiddle_cos[k] = cosf(ang);
+        g_twiddle_sin[k] = sinf(ang);
+    }
+    for (uint16_t i = 0; i < NEARIC_SPOTTER_FFT_N; ++i) {
+        uint16_t x = i;
+        uint16_t r = 0;
+        for (int b = 0; b < 9; ++b) {
+            r = (uint16_t)((r << 1) | (x & 1U));
+            x >>= 1;
+        }
+        g_bitrev[i] = r;
+    }
+
+    const float mel_lo = hz_to_mel(80.0f);
+    const float mel_hi = hz_to_mel(7600.0f);
+    uint16_t pts[NEARIC_SPOTTER_MEL_BINS + 2U];
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS + 2U; ++m) {
+        const float mel = mel_lo + (mel_hi - mel_lo) * (float)m / (float)(NEARIC_SPOTTER_MEL_BINS + 1U);
+        const float hz = mel_to_hz(mel);
+        int bin = (int)floorf(((float)(NEARIC_SPOTTER_FFT_N + 1U) * hz) / 16000.0f);
+        if (bin < 1) bin = 1;
+        if (bin > (int)(SPOTTER_FFT_BINS - 1U)) bin = (int)(SPOTTER_FFT_BINS - 1U);
+        pts[m] = (uint16_t)bin;
+    }
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        uint16_t l = pts[m];
+        uint16_t c = pts[m + 1U];
+        uint16_t r = pts[m + 2U];
+        if (c <= l) c = (uint16_t)(l + 1U);
+        if (r <= c) r = (uint16_t)(c + 1U);
+        if (r >= SPOTTER_FFT_BINS) r = (uint16_t)(SPOTTER_FFT_BINS - 1U);
+        g_mel_left[m] = l;
+        g_mel_center[m] = c;
+        g_mel_right[m] = r;
+    }
+    g_mel_tables_ready = true;
+}
+
+static void fft_512(float re[NEARIC_SPOTTER_FFT_N], float im[NEARIC_SPOTTER_FFT_N])
+{
+    for (uint16_t i = 0; i < NEARIC_SPOTTER_FFT_N; ++i) {
+        const uint16_t j = g_bitrev[i];
+        if (j > i) {
+            const float tr = re[i];
+            re[i] = re[j];
+            re[j] = tr;
+            const float ti = im[i];
+            im[i] = im[j];
+            im[j] = ti;
+        }
+    }
+    for (size_t len = 2U; len <= NEARIC_SPOTTER_FFT_N; len <<= 1) {
+        const size_t half = len >> 1;
+        const size_t step = NEARIC_SPOTTER_FFT_N / len;
+        for (size_t i = 0; i < NEARIC_SPOTTER_FFT_N; i += len) {
+            for (size_t j = 0; j < half; ++j) {
+                const size_t tw = j * step;
+                const float wr = g_twiddle_cos[tw];
+                const float wi = g_twiddle_sin[tw];
+                const float ur = re[i + j];
+                const float ui = im[i + j];
+                const float vr = re[i + j + half] * wr - im[i + j + half] * wi;
+                const float vi = re[i + j + half] * wi + im[i + j + half] * wr;
+                re[i + j] = ur + vr;
+                im[i + j] = ui + vi;
+                re[i + j + half] = ur - vr;
+                im[i + j + half] = ui - vi;
+            }
+        }
+    }
+}
+
+static void extract_40bin_int8_log_mel(nearic_wake_spotter_t *spotter,
+                                       const int16_t pcm320[320],
+                                       int8_t out_mel[NEARIC_SPOTTER_MEL_BINS])
+{
+    int16_t win480[480];
+    if (spotter->prev_pcm_valid) {
+        memcpy(win480, spotter->prev_pcm, 160U * sizeof(int16_t));
+    } else {
+        memcpy(win480, pcm320, 160U * sizeof(int16_t));
+        spotter->prev_pcm_valid = true;
+    }
+    memcpy(win480 + 160U, pcm320, 320U * sizeof(int16_t));
+    memcpy(spotter->prev_pcm, pcm320 + 160U, 160U * sizeof(int16_t));
+
+    float re[NEARIC_SPOTTER_FFT_N];
+    float im[NEARIC_SPOTTER_FFT_N];
+    memset(re, 0, sizeof(re));
+    memset(im, 0, sizeof(im));
+    float prev = (float)win480[0];
+    for (size_t i = 0; i < 480U; ++i) {
+        const float cur = (float)win480[i];
+        const float pre = cur - 0.97f * prev;
+        prev = cur;
+        re[i] = (pre / 32768.0f) * g_hann_480[i];
+    }
+    fft_512(re, im);
+
+    float power[SPOTTER_FFT_BINS];
+    for (size_t k = 0; k < SPOTTER_FFT_BINS; ++k) {
+        power[k] = re[k] * re[k] + im[k] * im[k] + 1e-10f;
+    }
+
+    float db_bins[NEARIC_SPOTTER_MEL_BINS];
+    float frame_mean_db = 0.0f;
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        const uint16_t l = g_mel_left[m];
+        const uint16_t c = g_mel_center[m];
+        const uint16_t r = g_mel_right[m];
+        float sum = 0.0f;
+        for (uint16_t k = l; k < c; ++k) {
+            const float w = (float)(k - l) / (float)(c - l);
+            sum += power[k] * w;
+        }
+        for (uint16_t k = c; k <= r; ++k) {
+            const float w = (float)(r - k) / (float)(r - c + 1U);
+            sum += power[k] * w;
+        }
+        const float db = 10.0f * log10f(sum + 1e-9f);
+        db_bins[m] = db;
+        frame_mean_db += db;
+    }
+    frame_mean_db /= (float)NEARIC_SPOTTER_MEL_BINS;
+
+    if (frame_mean_db < spotter->noise_floor_db + 6.0f) {
+        spotter->noise_floor_db = 0.96f * spotter->noise_floor_db + 0.04f * frame_mean_db;
+    } else {
+        spotter->noise_floor_db = 0.998f * spotter->noise_floor_db + 0.002f * frame_mean_db;
+    }
+    if (spotter->noise_floor_db < -85.0f) spotter->noise_floor_db = -85.0f;
+    if (spotter->noise_floor_db > -25.0f) spotter->noise_floor_db = -25.0f;
+
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        float rel_db = db_bins[m] - spotter->noise_floor_db;
+        if (rel_db < 0.0f) rel_db = 0.0f;
+        if (rel_db > 50.0f) rel_db = 50.0f;
+        int q = (int)lroundf((rel_db / 50.0f) * 255.0f - 128.0f);
+        if (q < -128) q = -128;
+        if (q > 127) q = 127;
+        out_mel[m] = (int8_t)q;
+    }
+}
+
+static uint8_t *spotter_alloc_aligned16(size_t bytes)
+{
+    const size_t aligned_bytes = (bytes + 15U) & ~(size_t)15U;
+#ifdef ESP_PLATFORM
+    uint8_t *p = heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p != NULL) {
+        return p;
+    }
+    p = heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_8BIT);
+    if (p != NULL) {
+        return p;
+    }
+#else
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 16U, aligned_bytes) == 0 && ptr != NULL) {
+        memset(ptr, 0, aligned_bytes);
+        return (uint8_t *)ptr;
+    }
+#endif
+    return calloc(1U, aligned_bytes);
+}
+
+static void spotter_reset_frontend(nearic_wake_spotter_t *spotter)
+{
+    memset(spotter->mel_history, -128, sizeof(spotter->mel_history));
+    memset(spotter->prev_pcm, 0, sizeof(spotter->prev_pcm));
+    spotter->prev_pcm_valid = false;
+    spotter->noise_floor_db = -65.0f;
+    spotter->frames_filled = 0;
+    spotter->cooldown_remaining = 0;
+    spotter->hit_streak = 0;
+}
+
+esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_word_store_t *store)
+{
+    if (spotter == NULL || store == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ensure_mel_tables();
+    memset(spotter, 0, sizeof(*spotter));
+    spotter->store = store;
+    spotter->weights_buf = spotter_alloc_aligned16(NEARIC_WAKE_MAX_WEIGHTS_BYTES);
+    spotter->tensor_arena = spotter_alloc_aligned16(NEARIC_SPOTTER_ARENA_BYTES);
+    if (spotter->weights_buf == NULL || spotter->tensor_arena == NULL) {
+        nearic_wake_spotter_deinit(spotter);
+        return ESP_ERR_NO_MEM;
+    }
+    spotter_reset_frontend(spotter);
+    spotter->initialized = true;
+    esp_err_t err = nearic_wake_spotter_reload(spotter);
+    if (err != ESP_OK) {
+        nearic_wake_spotter_deinit(spotter);
+        return err;
+    }
+    return ESP_OK;
+}
+
+void nearic_wake_spotter_deinit(nearic_wake_spotter_t *spotter)
+{
+    if (spotter == NULL) {
+        return;
+    }
+    nearic_tflm_release();
+    free(spotter->weights_buf);
+    free(spotter->tensor_arena);
+    memset(spotter, 0, sizeof(*spotter));
+}
+
+esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter)
+{
+    if (spotter == NULL || !spotter->initialized || spotter->store == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t loaded = 0;
+    esp_err_t err = nearic_wake_word_store_load_active_weights(
+        spotter->store, spotter->weights_buf, NEARIC_WAKE_MAX_WEIGHTS_BYTES, &loaded);
+    if (err != ESP_OK) {
+        return err;
+    }
+    spotter->weights_len = loaded;
+    spotter_reset_frontend(spotter);
+
+    spotter->tflm_graph_ready = nearic_tflm_bind_model(
+        spotter->weights_buf, loaded, spotter->tensor_arena, NEARIC_SPOTTER_ARENA_BYTES);
+    if (!spotter->tflm_graph_ready) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
+bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
+                                       const int16_t pcm_frame[320],
+                                       bool vad_speech,
+                                       uint8_t *out_score_scaled)
+{
+    if (out_score_scaled != NULL) {
+        *out_score_scaled = 0;
+    }
+    if (spotter == NULL || !spotter->initialized || !spotter->tflm_graph_ready || pcm_frame == NULL) {
+        return false;
+    }
+
+    memmove(&spotter->mel_history[0],
+            &spotter->mel_history[1],
+            (NEARIC_SPOTTER_WINDOW_FRAMES - 1U) * NEARIC_SPOTTER_MEL_BINS);
+    extract_40bin_int8_log_mel(spotter, pcm_frame, spotter->mel_history[NEARIC_SPOTTER_WINDOW_FRAMES - 1U]);
+    if (spotter->frames_filled < NEARIC_SPOTTER_WINDOW_FRAMES) {
+        ++spotter->frames_filled;
+    }
+
+    if (spotter->cooldown_remaining > 0) {
+        --spotter->cooldown_remaining;
+        return false;
+    }
+    if (!vad_speech || spotter->frames_filled < 16U) {
+        spotter->hit_streak = 0;
+        return false;
+    }
+
+    uint8_t score = 0;
+    if (!nearic_tflm_eval_window(
+            &spotter->mel_history[0][0],
+            NEARIC_SPOTTER_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS,
+            &score)) {
+        spotter->hit_streak = 0;
+        return false;
+    }
+
+    if (out_score_scaled != NULL) {
+        *out_score_scaled = score;
+    }
+
+    nearic_wake_word_model_t active;
+    nearic_wake_word_store_get_active(spotter->store, &active);
+    if (score >= active.threshold_scaled) {
+        ++spotter->hit_streak;
+        if (spotter->hit_streak >= 2U) {
+            spotter->hit_streak = 0;
+            spotter->cooldown_remaining = NEARIC_SPOTTER_COOLDOWN_FRAMES;
+            return true;
+        }
+    } else {
+        spotter->hit_streak = 0;
+    }
+    return false;
+}

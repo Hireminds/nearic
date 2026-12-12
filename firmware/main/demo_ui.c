@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "hero_player.h"
 #include "network.h"
+#include "voice_stream_client.h"
 
 LV_FONT_DECLARE(box_font_badge)
 LV_FONT_DECLARE(box_font_body)
@@ -214,6 +215,8 @@ static struct {
     char answered_question_id[65];
     char answered_choice_label[65];
     bool last_audio_playing;
+    nearic_presence_state_t last_voice_presence;
+    bool last_voice_wss;
     int last_minute;
     int last_volume_shown;
 } ui;
@@ -397,6 +400,13 @@ static nearic_demo_mode_t compute_effective_mode(void)
     }
     if (!ui.service_reachable) {
         return NEARIC_DEMO_MODE_OFFLINE;
+    }
+    if (nearic_voice_core_available()) {
+        nearic_demo_mode_t voice_mode = NEARIC_DEMO_MODE_IDLE;
+        bool wss_ok = false;
+        if (nearic_voice_stream_client_get_ui_state(NULL, &voice_mode, &wss_ok, NULL)) {
+            return wss_ok ? voice_mode : NEARIC_DEMO_MODE_OFFLINE;
+        }
     }
     return NEARIC_DEMO_MODE_IDLE;
 }
@@ -618,6 +628,10 @@ static void on_hero_clicked(lv_event_t *event)
     if (ui.press_max_move > SETTINGS_TAP_SLOP_PX) {
         return;
     }
+    if (!ui.state.active && nearic_voice_core_available() && nearic_voice_stream_client_tap_to_talk()) {
+        ui.pending_voice_stop_ui = true;
+        return;
+    }
     on_go_sessions(event);
 }
 
@@ -753,6 +767,9 @@ static void on_make_session_active(lv_event_t *event)
 static void on_stop_voice(lv_event_t *event)
 {
     (void)event;
+    if (!ui.state.active && nearic_voice_core_available()) {
+        (void)nearic_voice_stream_client_cancel_turn();
+    }
     nearic_audio_player_stop();
     if (ui.state.active) {
         ui.stopped_speak_active = true;
@@ -1176,8 +1193,25 @@ static void rebuild_home_dynamic(void)
         lv_obj_add_event_cb(pill, on_open_primary_question, LV_EVENT_CLICKED, NULL);
         lv_obj_center(pill);
     } else if (mode == NEARIC_DEMO_MODE_LISTEN) {
-        lv_obj_t *act = box_activity(ui.slot_wrap, "Слушаю…", &box_font_body, true);
-        lv_obj_center(act);
+        nearic_presence_state_t vst = NEARIC_PRESENCE_SLEEP;
+        uint8_t mic_levels[BOX_VOICE_BARS] = {0};
+        const bool has_live_voice = !ui.state.active && nearic_voice_core_available() &&
+            nearic_voice_stream_client_get_ui_state(&vst, NULL, NULL, mic_levels);
+        if (has_live_voice && vst == NEARIC_PRESENCE_LISTEN) {
+            ui.home_voice_bar = box_voice_bar(ui.slot_wrap);
+            ui.home_voice_created = true;
+            lv_obj_set_width(ui.home_voice_bar.row, 296);
+            lv_obj_center(ui.home_voice_bar.row);
+            lv_obj_set_ext_click_area(ui.home_voice_bar.stop, 8);
+            lv_obj_add_event_cb(ui.home_voice_bar.open, on_open_active_chat, LV_EVENT_CLICKED, NULL);
+            lv_obj_add_event_cb(ui.home_voice_bar.stop, on_stop_voice, LV_EVENT_CLICKED, NULL);
+            box_voice_bar_set_levels(&ui.home_voice_bar, mic_levels);
+        } else {
+            const char *listen_lbl = (has_live_voice && vst == NEARIC_PRESENCE_FOLLOW_UP)
+                ? "Жду продолжения…" : "Слушаю…";
+            lv_obj_t *act = box_activity(ui.slot_wrap, listen_lbl, &box_font_body, true);
+            lv_obj_center(act);
+        }
     } else if (mode == NEARIC_DEMO_MODE_WORK) {
         const char *caption = (ui.state.active && ui.state.work_text[0] != '\0')
             ? ui.state.work_text : "Проверяю сборку";
@@ -1659,11 +1693,27 @@ static void ui_tick(lv_timer_t *timer)
         }
     }
 
+    nearic_presence_state_t live_vst = ui.last_voice_presence;
+    bool live_wss = ui.last_voice_wss;
+    uint8_t live_mic_levels[BOX_VOICE_BARS] = {0};
+    const bool has_voice = !ui.state.active && nearic_voice_core_available() &&
+        nearic_voice_stream_client_get_ui_state(&live_vst, NULL, &live_wss, live_mic_levels);
+    const bool voice_changed = has_voice &&
+        (live_vst != ui.last_voice_presence || live_wss != ui.last_voice_wss);
+    if (has_voice) {
+        if (live_vst != NEARIC_PRESENCE_SLEEP && live_vst != NEARIC_PRESENCE_OFFLINE) {
+            ui.local_cycle_active = false;
+        }
+        ui.last_voice_presence = live_vst;
+        ui.last_voice_wss = live_wss;
+    }
+
     const bool playing = nearic_audio_player_is_playing();
-    if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui) {
+    if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui || voice_changed) {
         ui.pending_voice_stop_ui = false;
         ui.last_audio_playing = playing;
         ui.effective_mode = compute_effective_mode();
+        refresh_connection_badges();
         update_hero_pose_and_motion(ui.effective_mode, playing);
         rebuild_home_dynamic();
         rebuild_sessions();
@@ -1680,6 +1730,8 @@ static void ui_tick(lv_timer_t *timer)
         if (ui.chat_voice_created && ui.overlay == OVERLAY_CHAT) {
             box_voice_bar_set_levels(&ui.chat_voice_bar, levels);
         }
+    } else if (has_voice && live_vst == NEARIC_PRESENCE_LISTEN && ui.home_voice_created) {
+        box_voice_bar_set_levels(&ui.home_voice_bar, live_mic_levels);
     }
 
     if (ui.settings_open && nearic_audio_volume_available()) {

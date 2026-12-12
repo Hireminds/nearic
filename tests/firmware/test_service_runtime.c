@@ -12,6 +12,7 @@
 #include "service_runtime.h"
 #include "service_status.h"
 #include "service_sync.h"
+#include "voice_stream_client.h"
 
 static jmp_buf finished;
 static TaskFunction_t service_task;
@@ -128,6 +129,32 @@ void nearic_demo_runtime_receive(const nearic_demo_state_t *state, const nearic_
 {
     (void)state;
     (void)endpoint;
+}
+
+bool nearic_voice_core_available(void)
+{
+    return false;
+}
+
+bool nearic_voice_presence_ota_locked(void)
+{
+    return false;
+}
+
+bool nearic_voice_stream_client_get_active_wake(nearic_wake_word_model_t *out_model)
+{
+    (void)out_model;
+    return false;
+}
+
+void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoint, bool registered_online)
+{
+    (void)endpoint;
+    (void)registered_online;
+}
+
+void nearic_voice_stream_client_disconnect(void)
+{
 }
 
 static void expect_result(const cJSON *result, const char *operation, const char *binding, unsigned uptime_ms)

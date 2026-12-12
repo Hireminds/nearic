@@ -22,7 +22,7 @@
 
 ### T001
 
-- [ ] T001 **Подключить компоненты `ESP-AFE`, `TFLite Micro` и `WebSocket` в сборку прошивки без переразметки OTA.** Обновить `firmware/main/idf_component.yml`, `firmware/sdkconfig.defaults`, `firmware/main/CMakeLists.txt` и подготовить базовые заглушки хост-тестов в `tests/firmware/stubs/voice_hal_stub.h`, сохранив таблицу `firmware/partitions.csv` (`ota_0` и `ota_1` по `7 МиБ`) неизменной.
+- [x] T001 **Подключить компоненты `ESP-AFE`, `TFLite Micro` и `WebSocket` в сборку прошивки без переразметки OTA.** Обновить `firmware/main/idf_component.yml`, `firmware/sdkconfig.defaults`, `firmware/main/CMakeLists.txt` и подготовить базовые заглушки хост-тестов в `tests/firmware/stubs/voice_hal_stub.h`, сохранив таблицу `firmware/partitions.csv` (`ota_0` и `ota_1` по `7 МиБ`) неизменной.
 
 ---
 
@@ -32,7 +32,7 @@
 
 ### T002
 
-- [ ] T002 **Реализовать полнодуплексный аудио-тракт `ES8311 + ES7210` с `ESP-AFE`, бинарный транспорт `WSS` (`20 мс`) и блокировку OTA.** Создать `firmware/main/audio_duplex.h`, `firmware/main/audio_duplex.c`, `firmware/main/voice_stream_wire.h`, `firmware/main/voice_stream_wire.c`, `firmware/main/voice_stream_client.h`, `firmware/main/voice_stream_client.c`, `firmware/main/voice_presence.h` и `firmware/main/voice_presence.c` по `contracts/device-voice-stream.md` и согласно `data-model.md` для `PresenceStateMachine.state`, `PresenceStateMachine.wssConnected`, `PresenceStateMachine.otaLocked`, `VoiceTurnState.turnId`, `VoiceTurnState.txSeq`, `VoiceTurnState.playbackStreamId`, `VoiceTurnState.outcome`.
+- [x] T002 **Реализовать полнодуплексный аудио-тракт `ES8311 + ES7210` с `ESP-AFE`, бинарный транспорт `WSS` (`20 мс`) и блокировку OTA.** Создать `firmware/main/audio_duplex.h`, `firmware/main/audio_duplex.c`, `firmware/main/voice_stream_wire.h`, `firmware/main/voice_stream_wire.c`, `firmware/main/voice_stream_client.h`, `firmware/main/voice_stream_client.c`, `firmware/main/voice_presence.h` и `firmware/main/voice_presence.c` по `contracts/device-voice-stream.md` и согласно `data-model.md` для `PresenceStateMachine.state`, `PresenceStateMachine.wssConnected`, `PresenceStateMachine.otaLocked`, `VoiceTurnState.turnId`, `VoiceTurnState.txSeq`, `VoiceTurnState.playbackStreamId`, `VoiceTurnState.outcome`.
 
 **Checkpoint**: Дуплексный `I2S`/`ESP-AFE` на Ядре 1, защищённый поток `WSS` с `device_access` и каркас автомата присутствия готовы.
 
@@ -46,11 +46,11 @@
 
 ### T003
 
-- [ ] T003 [P] [US1] **Реализовать кольцевой PCM-пребуфер `500 мс` в PSRAM и локальный потоковый споттер `TFLite Micro`.** Создать `firmware/main/voice_preroll.h`, `firmware/main/voice_preroll.c`, `firmware/main/wake_spotter.h`, `firmware/main/wake_spotter.c`, встроенную резервную модель по умолчанию `firmware/main/models/wake_nearic_default.tflite` (**«Nearic | Ниарик»**) и модульные хост-тесты в `tests/firmware/test_voice_preroll.c` согласно `data-model.md` для `VoiceTurnState.prerollMs`, `WakeWordModel.thresholdScaled`.
+- [x] T003 [P] [US1] **Реализовать кольцевой PCM-пребуфер `500 мс` в PSRAM и локальный потоковый споттер `TFLite Micro`.** Создать `firmware/main/voice_preroll.h`, `firmware/main/voice_preroll.c`, `firmware/main/wake_spotter.h`, `firmware/main/wake_spotter.c`, встроенную резервную модель по умолчанию `firmware/main/models/wake_nearic_default.tflite` (**«Nearic | Ниарик»**) и модульные хост-тесты в `tests/firmware/test_voice_preroll.c` согласно `data-model.md` для `VoiceTurnState.prerollMs`, `WakeWordModel.thresholdScaled`.
 
 ### T004
 
-- [ ] T004 [US1] **Реализовать режимы активации со споттером, окном `follow-up` (`7–10 с`) и касанием `Tap-to-Talk`.** Расширить `firmware/main/voice_presence.c`, привязать жест `Tap-to-Talk` на экране персонажа в `firmware/main/demo_ui.c` (сохраняя текстовые экраны чатов и сессий на демонстрационных моках в Итерации 1) и покрыть переходы хост-тестами в `tests/firmware/test_voice_presence.c` согласно `data-model.md` для `PresenceStateMachine.activationMode`, `PresenceStateMachine.followUpWindowMs`, `VoiceTurnState.triggerSource`.
+- [x] T004 [US1] **Реализовать режимы активации со споттером, окном `follow-up` (`7–10 с`) и касанием `Tap-to-Talk`.** Расширить `firmware/main/voice_presence.c`, привязать жест `Tap-to-Talk` на экране персонажа в `firmware/main/demo_ui.c` (сохраняя текстовые экраны чатов и сессий на демонстрационных моках в Итерации 1) и покрыть переходы хост-тестами в `tests/firmware/test_voice_presence.c` согласно `data-model.md` для `PresenceStateMachine.activationMode`, `PresenceStateMachine.followUpWindowMs`, `VoiceTurnState.triggerSource`.
 
 **Checkpoint**: Устройство пробуждается голосом и касанием без потери первых слогов и поддерживает живое продолжение беседы `7–10 с`.
 
@@ -64,7 +64,7 @@
 
 ### T005
 
-- [ ] T005 [US2] **Реализовать A/B-хранилище моделей споттера во внешней области Flash (`0xE20000`) и горячую подмену слова активации быстрее `1 с`.** Создать `firmware/main/wake_word_store.h`, `firmware/main/wake_word_store.c`, интегрировать HTTPS-загрузку и отложенную подмену при активном ходе в `firmware/main/wake_spotter.c` и `firmware/main/voice_stream_client.c`, публиковать голосовые `capabilities` и активную модель в `firmware/main/service_sync.c` и `firmware/main/service_runtime.c`, покрыть хост-тестами в `tests/firmware/test_wake_word_store.c` согласно `data-model.md` для `WakeWordModel.wordId`, `WakeWordModel.displayName`, `WakeWordModel.version`, `WakeWordModel.sha256`, `WakeWordModel.weightsSize`, `WakeWordModel.slotIndex`, `WakeWordModel.stagedPending`.
+- [x] T005 [US2] **Реализовать A/B-хранилище моделей споттера во внешней области Flash (`0xE20000`) и горячую подмену слова активации быстрее `1 с`.** Создать `firmware/main/wake_word_store.h`, `firmware/main/wake_word_store.c`, интегрировать HTTPS-загрузку и отложенную подмену при активном ходе в `firmware/main/wake_spotter.c` и `firmware/main/voice_stream_client.c`, публиковать голосовые `capabilities` и активную модель в `firmware/main/service_sync.c` и `firmware/main/service_runtime.c`, покрыть хост-тестами в `tests/firmware/test_wake_word_store.c` согласно `data-model.md` для `WakeWordModel.wordId`, `WakeWordModel.displayName`, `WakeWordModel.version`, `WakeWordModel.sha256`, `WakeWordModel.weightsSize`, `WakeWordModel.slotIndex`, `WakeWordModel.stagedPending`.
 
 **Checkpoint**: Любое из пяти стартовых имён активации применяется на лету без перепрошивки и сохраняется между перезапусками.
 
@@ -78,7 +78,7 @@
 
 ### T006
 
-- [ ] T006 [US3] **Реализовать потоковый вывод `60 мс`, плавный *audio ducking*, сброс буфера динамика быстрее `80 мс` и отчёт `playedMs` при `Barge-in`.** Доработать `firmware/main/audio_player.h`, `firmware/main/audio_player.c`, `firmware/main/voice_presence.c` и `firmware/main/voice_stream_client.c`, добавить контрактные хост-тесты в `tests/firmware/test_voice_stream_wire.c` согласно `data-model.md` для `PresenceStateMachine.duckGainPermille`, `VoiceTurnState.playedMs`, `VoiceTurnState.interruptedStreamId`, `VoiceTurnState.interruptedAtMs`.
+- [x] T006 [US3] **Реализовать потоковый вывод `60 мс`, плавный *audio ducking*, сброс буфера динамика быстрее `80 мс` и отчёт `playedMs` при `Barge-in`.** Доработать `firmware/main/audio_player.h`, `firmware/main/audio_player.c`, `firmware/main/voice_presence.c` и `firmware/main/voice_stream_client.c`, добавить контрактные хост-тесты в `tests/firmware/test_voice_stream_wire.c` согласно `data-model.md` для `PresenceStateMachine.duckGainPermille`, `VoiceTurnState.playedMs`, `VoiceTurnState.interruptedStreamId`, `VoiceTurnState.interruptedAtMs`.
 
 **Checkpoint**: Полный дуплекс различает короткое «угу» и встречную фразу с мгновенным прекращением звука и точным `playedMs`.
 
@@ -92,7 +92,7 @@
 
 ### T007
 
-- [ ] T007 [US4] **Встроить локальные клипы реакции ожидания по таймеру `700 мс` и синхронизировать 3D-персонажа, `VoiceBar` и индикацию `offline`.** Создать `firmware/main/voice_waiting_clips.h` и `firmware/main/voice_waiting_clips.c`, подключить таймер `700 мс` в `firmware/main/voice_presence.c` и синхронизацию поз/амплитуды/громкости в `firmware/main/hero_player.c`, `firmware/main/demo_ui.c` и `firmware/main/main.c` согласно `data-model.md` для `WaitingClip.clipId`, `WaitingClip.sampleRateHz`, `WaitingClip.durationMs`, `WaitingClip.loopable`, `PresenceStateMachine.waitCueDelayMs`.
+- [x] T007 [US4] **Встроить локальные клипы реакции ожидания по таймеру `700 мс` и синхронизировать 3D-персонажа, `VoiceBar` и индикацию `offline`.** Создать `firmware/main/voice_waiting_clips.h` и `firmware/main/voice_waiting_clips.c`, подключить таймер `700 мс` в `firmware/main/voice_presence.c` и синхронизацию поз/амплитуды/громкости в `firmware/main/hero_player.c`, `firmware/main/demo_ui.c` и `firmware/main/main.c` согласно `data-model.md` для `WaitingClip.clipId`, `WaitingClip.sampleRateHz`, `WaitingClip.durationMs`, `WaitingClip.loopable`, `PresenceStateMachine.waitCueDelayMs`.
 
 **Checkpoint**: Все 4 пользовательские истории работают совместно с 3D-героем в рамках бюджета PSRAM (`~3,2 МиБ / 16 МиБ`).
 

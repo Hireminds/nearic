@@ -12,6 +12,7 @@
 static const nearic_update_endpoint_t origin = { .access_token = "fixture-token" };
 static const char *response;
 static const nearic_volume_change_t *expected_volume_change;
+static const char *expected_wake_word_id;
 static int status = 200;
 static bool report_pending;
 static const char *rollback_reason;
@@ -63,6 +64,15 @@ esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoi
                expected_volume_change->value);
     } else {
         assert(volume == NULL);
+    }
+    const cJSON *active_wake = cJSON_GetObjectItemCaseSensitive(request, "activeWakeWord");
+    if (expected_wake_word_id != NULL) {
+        assert(cJSON_IsObject(active_wake));
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_wake, "wordId")),
+                      expected_wake_word_id) == 0);
+        assert(strlen(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_wake, "sha256"))) == 64);
+    } else {
+        assert(active_wake == NULL);
     }
     cJSON_Delete(request);
     *http_status = status;
@@ -206,5 +216,15 @@ int main(void)
     assert(!sync(&ota, &input, registered_offer, ESP_OK).reboot_ready);
     assert(sync(&ota, &input, registered_offer, ESP_OK).reboot_ready);
     assert(downloads == 2 && activations == 1 && !ota.staged);
+
+    nearic_active_wake_report_t wake = {
+        .word_id = "tamagent",
+        .version = "1.0.0",
+        .sha256 = {0xe4, 0xb2, 0xa6, 0xc7},
+    };
+    expected_wake_word_id = "tamagent";
+    nearic_service_sync_input_t wake_input = { .active_wake_word = &wake };
+    sync(&ota, &wake_input, "{\"registrationStatus\":\"registered\"}", ESP_OK);
+    expected_wake_word_id = NULL;
     return 0;
 }

@@ -1,0 +1,402 @@
+#include "voice_stream_wire.h"
+
+#include <string.h>
+
+#include "cJSON.h"
+
+const char *nearic_voice_activation_mode_str(nearic_voice_activation_mode_t mode)
+{
+    switch (mode) {
+    case NEARIC_VOICE_MODE_TAP_TO_TALK:
+        return "tap_to_talk";
+    case NEARIC_VOICE_MODE_LIVE_CALL:
+        return "live_call";
+    case NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP:
+    default:
+        return "spotter_followup";
+    }
+}
+
+bool nearic_voice_parse_activation_mode(const char *str, nearic_voice_activation_mode_t *out_mode)
+{
+    if (str == NULL || out_mode == NULL) {
+        return false;
+    }
+    if (strcmp(str, "spotter_followup") == 0) {
+        *out_mode = NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP;
+        return true;
+    }
+    if (strcmp(str, "tap_to_talk") == 0) {
+        *out_mode = NEARIC_VOICE_MODE_TAP_TO_TALK;
+        return true;
+    }
+    if (strcmp(str, "live_call") == 0) {
+        *out_mode = NEARIC_VOICE_MODE_LIVE_CALL;
+        return true;
+    }
+    return false;
+}
+
+const char *nearic_voice_trigger_str(nearic_voice_trigger_t trigger)
+{
+    switch (trigger) {
+    case NEARIC_VOICE_TRIGGER_FOLLOW_UP:
+        return "follow_up";
+    case NEARIC_VOICE_TRIGGER_TAP_TO_TALK:
+        return "tap_to_talk";
+    case NEARIC_VOICE_TRIGGER_BARGE_IN:
+        return "barge_in";
+    case NEARIC_VOICE_TRIGGER_WAKE_WORD:
+    default:
+        return "wake_word";
+    }
+}
+
+size_t nearic_voice_wire_encode_frame(uint8_t direction_flags,
+                                      uint8_t codec_id,
+                                      uint16_t turn_slot,
+                                      uint32_t seq,
+                                      const uint8_t *payload,
+                                      size_t payload_len,
+                                      uint8_t *out_buf,
+                                      size_t out_cap)
+{
+    if (out_buf == NULL || out_cap < NEARIC_VOICE_WIRE_HEADER_BYTES + payload_len ||
+        (payload_len > 0 && payload == NULL)) {
+        return 0;
+    }
+    out_buf[0] = direction_flags;
+    out_buf[1] = codec_id;
+    out_buf[2] = (uint8_t)(turn_slot & 0xFFU);
+    out_buf[3] = (uint8_t)((turn_slot >> 8) & 0xFFU);
+    out_buf[4] = (uint8_t)(seq & 0xFFU);
+    out_buf[5] = (uint8_t)((seq >> 8) & 0xFFU);
+    out_buf[6] = (uint8_t)((seq >> 16) & 0xFFU);
+    out_buf[7] = (uint8_t)((seq >> 24) & 0xFFU);
+    if (payload_len > 0) {
+        memcpy(out_buf + NEARIC_VOICE_WIRE_HEADER_BYTES, payload, payload_len);
+    }
+    return NEARIC_VOICE_WIRE_HEADER_BYTES + payload_len;
+}
+
+bool nearic_voice_wire_decode_frame(const uint8_t *raw,
+                                    size_t raw_len,
+                                    nearic_voice_wire_frame_t *out_frame)
+{
+    if (raw == NULL || out_frame == NULL || raw_len < NEARIC_VOICE_WIRE_HEADER_BYTES) {
+        return false;
+    }
+    const uint8_t codec_id = raw[1];
+    const size_t payload_len = raw_len - NEARIC_VOICE_WIRE_HEADER_BYTES;
+    if (codec_id != NEARIC_VOICE_CODEC_PCM_S16LE_16K && codec_id != NEARIC_VOICE_CODEC_OPUS_16K) {
+        return false;
+    }
+    if (codec_id == NEARIC_VOICE_CODEC_PCM_S16LE_16K &&
+        payload_len != 0 && payload_len != NEARIC_VOICE_WIRE_PCM_FRAME_BYTES) {
+        return false;
+    }
+    out_frame->direction_flags = raw[0];
+    out_frame->codec_id = codec_id;
+    out_frame->turn_slot = (uint16_t)raw[2] | ((uint16_t)raw[3] << 8);
+    out_frame->seq = (uint32_t)raw[4] |
+                     ((uint32_t)raw[5] << 8) |
+                     ((uint32_t)raw[6] << 16) |
+                     ((uint32_t)raw[7] << 24);
+    out_frame->payload = payload_len > 0 ? (raw + NEARIC_VOICE_WIRE_HEADER_BYTES) : NULL;
+    out_frame->payload_len = payload_len;
+    return true;
+}
+
+char *nearic_voice_wire_encode_hello(const nearic_wake_word_model_t *active_wake,
+                                     nearic_voice_activation_mode_t mode,
+                                     uint8_t volume_percent)
+{
+    if (active_wake == NULL) {
+        return NULL;
+    }
+    static const char *const caps[] = {
+        "voice_duplex_v1",
+        "afe_aec_2mic_es7210",
+        "wake_word_hotswap_tflite_v1",
+        "barge_in_80ms",
+        "local_wait_cues_v1",
+    };
+    static const char *const codecs[] = {"pcm_s16le_16k"};
+    char sha_hex[65];
+    nearic_wake_word_encode_sha256_hex(active_wake->sha256, sha_hex);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *wake = cJSON_CreateObject();
+    cJSON *caps_arr = cJSON_CreateStringArray(caps, 5);
+    cJSON *codecs_arr = cJSON_CreateStringArray(codecs, 1);
+    if (root == NULL || wake == NULL || caps_arr == NULL || codecs_arr == NULL) {
+        cJSON_Delete(root);
+        cJSON_Delete(wake);
+        cJSON_Delete(caps_arr);
+        cJSON_Delete(codecs_arr);
+        return NULL;
+    }
+    if (cJSON_AddStringToObject(wake, "wordId", active_wake->word_id) == NULL ||
+        cJSON_AddStringToObject(wake, "version", active_wake->version) == NULL ||
+        cJSON_AddStringToObject(wake, "sha256", sha_hex) == NULL ||
+        cJSON_AddStringToObject(root, "type", "voice.hello") == NULL ||
+        cJSON_AddNumberToObject(root, "protocolVersion", 1) == NULL ||
+        !cJSON_AddItemToObject(root, "capabilities", caps_arr) ||
+        !cJSON_AddItemToObject(root, "codecs", codecs_arr) ||
+        !cJSON_AddItemToObject(root, "activeWakeWord", wake) ||
+        cJSON_AddStringToObject(root, "activationMode", nearic_voice_activation_mode_str(mode)) == NULL ||
+        cJSON_AddNumberToObject(root, "volumePercent", volume_percent) == NULL) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+char *nearic_voice_wire_encode_turn_start(const char *turn_id,
+                                          uint16_t turn_slot,
+                                          nearic_voice_trigger_t trigger,
+                                          uint16_t preroll_ms,
+                                          const char *wake_word_id,
+                                          uint32_t interrupted_stream_id,
+                                          uint32_t interrupted_played_ms)
+{
+    if (turn_id == NULL || turn_id[0] == '\0') {
+        return NULL;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "type", "voice.turn.start");
+    cJSON_AddStringToObject(root, "turnId", turn_id);
+    cJSON_AddNumberToObject(root, "turnSlot", turn_slot);
+    cJSON_AddStringToObject(root, "trigger", nearic_voice_trigger_str(trigger));
+    cJSON_AddNumberToObject(root, "prerollMs", preroll_ms);
+    if (wake_word_id != NULL && wake_word_id[0] != '\0') {
+        cJSON_AddStringToObject(root, "wakeWordId", wake_word_id);
+    }
+    if (interrupted_stream_id > 0) {
+        cJSON *intr = cJSON_CreateObject();
+        if (intr == NULL ||
+            cJSON_AddNumberToObject(intr, "playbackStreamId", (double)interrupted_stream_id) == NULL ||
+            cJSON_AddNumberToObject(intr, "playedMs", (double)interrupted_played_ms) == NULL ||
+            !cJSON_AddItemToObject(root, "interrupted", intr)) {
+            cJSON_Delete(intr);
+            cJSON_Delete(root);
+            return NULL;
+        }
+    } else {
+        cJSON_AddNullToObject(root, "interrupted");
+    }
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+char *nearic_voice_wire_encode_turn_audio_end(const char *turn_id)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "type", "voice.turn.audio_end");
+    if (turn_id != NULL && turn_id[0] != '\0') {
+        cJSON_AddStringToObject(root, "turnId", turn_id);
+    }
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+char *nearic_voice_wire_encode_turn_cancel(const char *turn_id)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "type", "voice.turn.cancel");
+    if (turn_id != NULL && turn_id[0] != '\0') {
+        cJSON_AddStringToObject(root, "turnId", turn_id);
+    }
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+char *nearic_voice_wire_encode_playback_progress(uint32_t playback_stream_id,
+                                                 uint32_t played_ms,
+                                                 bool finished)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "type", "voice.playback.progress");
+    cJSON_AddNumberToObject(root, "playbackStreamId", (double)playback_stream_id);
+    cJSON_AddNumberToObject(root, "playedMs", (double)played_ms);
+    cJSON_AddBoolToObject(root, "finished", finished);
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+char *nearic_voice_wire_encode_wake_word_activated(const nearic_wake_word_model_t *active_wake)
+{
+    if (active_wake == NULL) {
+        return NULL;
+    }
+    char sha_hex[65];
+    nearic_wake_word_encode_sha256_hex(active_wake->sha256, sha_hex);
+
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "type", "voice.wake_word.activated");
+    cJSON_AddStringToObject(root, "wordId", active_wake->word_id);
+    cJSON_AddStringToObject(root, "version", active_wake->version);
+    cJSON_AddStringToObject(root, "sha256", sha_hex);
+    cJSON_AddNumberToObject(root, "slotIndex", active_wake->slot_index);
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+static void copy_json_str(const cJSON *obj, const char *key, char *dst, size_t cap)
+{
+    if (dst == NULL || cap == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    const char *val = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, key));
+    if (val != NULL) {
+        strncpy(dst, val, cap - 1U);
+        dst[cap - 1U] = '\0';
+    }
+}
+
+static void parse_desired_wake(const cJSON *obj, nearic_voice_desired_wake_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!cJSON_IsObject(obj)) {
+        return;
+    }
+    copy_json_str(obj, "wordId", out->word_id, sizeof(out->word_id));
+    copy_json_str(obj, "displayName", out->display_name, sizeof(out->display_name));
+    copy_json_str(obj, "version", out->version, sizeof(out->version));
+    copy_json_str(obj, "downloadPath", out->download_path, sizeof(out->download_path));
+    const char *sha_str = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, "sha256"));
+    const cJSON *sz = cJSON_GetObjectItemCaseSensitive(obj, "sizeBytes");
+    const cJSON *thr = cJSON_GetObjectItemCaseSensitive(obj, "thresholdScaled");
+    if (!nearic_wake_word_valid_id(out->word_id) ||
+        out->version[0] == '\0' ||
+        out->download_path[0] != '/' ||
+        !nearic_wake_word_decode_sha256_hex(sha_str, out->sha256) ||
+        !cJSON_IsNumber(sz) ||
+        sz->valuedouble < NEARIC_WAKE_MIN_WEIGHTS_BYTES ||
+        sz->valuedouble > NEARIC_WAKE_MAX_WEIGHTS_BYTES) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    out->size_bytes = (uint32_t)sz->valuedouble;
+    if (cJSON_IsNumber(thr) && thr->valuedouble >= NEARIC_WAKE_THRESHOLD_MIN &&
+        thr->valuedouble <= NEARIC_WAKE_THRESHOLD_MAX) {
+        out->threshold_scaled = (uint8_t)thr->valuedouble;
+    } else {
+        out->threshold_scaled = NEARIC_WAKE_THRESHOLD_DEFAULT;
+    }
+    out->present = true;
+}
+
+bool nearic_voice_wire_parse_server_event(const char *json_text,
+                                          nearic_voice_server_event_t *out_event)
+{
+    if (json_text == NULL || out_event == NULL) {
+        return false;
+    }
+    memset(out_event, 0, sizeof(*out_event));
+    cJSON *root = cJSON_Parse(json_text);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "type"));
+    if (type == NULL) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    copy_json_str(root, "turnId", out_event->turn_id, sizeof(out_event->turn_id));
+    const cJSON *stream_id = cJSON_GetObjectItemCaseSensitive(root, "playbackStreamId");
+    if (cJSON_IsNumber(stream_id) && stream_id->valuedouble >= 0 && stream_id->valuedouble <= UINT32_MAX) {
+        out_event->playback_stream_id = (uint32_t)stream_id->valuedouble;
+    }
+
+    const cJSON *fuw = cJSON_GetObjectItemCaseSensitive(root, "followUpWindowMs");
+    if (cJSON_IsNumber(fuw) && fuw->valuedouble >= 7000 && fuw->valuedouble <= 10000) {
+        out_event->follow_up_window_ms = (uint16_t)fuw->valuedouble;
+        out_event->has_follow_up_window = true;
+    }
+    const cJSON *wcd = cJSON_GetObjectItemCaseSensitive(root, "waitCueDelayMs");
+    if (cJSON_IsNumber(wcd) && wcd->valuedouble >= 500 && wcd->valuedouble <= 1500) {
+        out_event->wait_cue_delay_ms = (uint16_t)wcd->valuedouble;
+        out_event->has_wait_cue_delay = true;
+    }
+    const char *mode_str = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "activationMode"));
+    if (nearic_voice_parse_activation_mode(mode_str, &out_event->activation_mode)) {
+        out_event->has_activation_mode = true;
+    }
+
+    out_event->is_final_playback = true;
+    const cJSON *final_item = cJSON_GetObjectItemCaseSensitive(root, "final");
+    if (cJSON_IsBool(final_item)) {
+        out_event->is_final_playback = cJSON_IsTrue(final_item);
+        out_event->has_final_playback = true;
+    }
+
+    if (strcmp(type, "voice.ready") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_READY;
+        parse_desired_wake(cJSON_GetObjectItemCaseSensitive(root, "desiredWakeWord"), &out_event->desired_wake);
+    } else if (strcmp(type, "voice.wake_word.assign") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_WAKE_ASSIGN;
+        parse_desired_wake(cJSON_GetObjectItemCaseSensitive(root, "desiredWakeWord"), &out_event->desired_wake);
+    } else if (strcmp(type, "voice.turn.eou") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_TURN_EOU;
+    } else if (strcmp(type, "voice.turn.wait_cue") == 0 || strcmp(type, "voice.wait.cue") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_TURN_WAIT_CUE;
+        copy_json_str(root, "clipId", out_event->clip_id, sizeof(out_event->clip_id));
+    } else if (strcmp(type, "voice.turn.document_work") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_TURN_DOCUMENT_WORK;
+    } else if (strcmp(type, "voice.turn.cancelled") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_TURN_CANCELLED;
+        copy_json_str(root, "reason", out_event->reason, sizeof(out_event->reason));
+    } else if (strcmp(type, "voice.playback.start") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_PLAYBACK_START;
+    } else if (strcmp(type, "voice.playback.end") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_PLAYBACK_END;
+    } else if (strcmp(type, "voice.playback.duck") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_PLAYBACK_DUCK;
+        const cJSON *gain = cJSON_GetObjectItemCaseSensitive(root, "gainPermille");
+        const cJSON *hold = cJSON_GetObjectItemCaseSensitive(root, "holdMs");
+        out_event->gain_permille = (cJSON_IsNumber(gain) && gain->valuedouble >= 200 && gain->valuedouble <= 1000)
+            ? (uint16_t)gain->valuedouble : 280U;
+        out_event->hold_ms = (cJSON_IsNumber(hold) && hold->valuedouble >= 100 && hold->valuedouble <= 3000)
+            ? (uint16_t)hold->valuedouble : 450U;
+    } else if (strcmp(type, "voice.playback.stop") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_PLAYBACK_STOP;
+        copy_json_str(root, "reason", out_event->reason, sizeof(out_event->reason));
+    } else if (strcmp(type, "voice.error") == 0 || strcmp(type, "voice.turn.error") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_ERROR;
+        copy_json_str(root, "code", out_event->reason, sizeof(out_event->reason));
+    } else {
+        out_event->kind = NEARIC_VOICE_SERVER_UNKNOWN;
+    }
+
+    cJSON_Delete(root);
+    return out_event->kind != NEARIC_VOICE_SERVER_UNKNOWN;
+}
