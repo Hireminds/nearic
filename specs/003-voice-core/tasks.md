@@ -52,6 +52,10 @@
 
 - [x] T004 [US1] **Реализовать режимы активации со споттером, окном `follow-up` (`7–10 с`) и касанием `Tap-to-Talk`.** Расширить `firmware/main/voice_presence.c`, привязать жест `Tap-to-Talk` на экране персонажа в `firmware/main/demo_ui.c` (сохраняя текстовые экраны чатов и сессий на демонстрационных моках в Итерации 1) и покрыть переходы хост-тестами в `tests/firmware/test_voice_presence.c` согласно `data-model.md` для `PresenceStateMachine.activationMode`, `PresenceStateMachine.followUpWindowMs`, `VoiceTurnState.triggerSource`.
 
+### T009
+
+- [x] T009 [US1] **Изолировать бюджет внутренней памяти `DIRAM` в PSRAM, сделать споттер `TFLite Micro` нефатальным и публиковать диагностику старта `voiceInitStatus`.** Обновить `firmware/sdkconfig.defaults` и `firmware/sdkconfig` (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096`, `CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y`), перенести кольцевой референс `ref_ring` и структуры споттера во внешнюю PSRAM в `firmware/main/audio_duplex.c`, `firmware/main/wake_spotter.c` и `firmware/main/voice_stream_client.c`, обеспечить резервный старт микрофонного тракта `ESP-AFE` и независимую работу `Tap-to-Talk` / `Follow-up` / `WSS` при деградации споттера, раздельно рекламировать `voice_duplex_v1` и `wake_word_hotswap_tflite_v1` и передавать `voiceInitStatus` (`state`, `stage`, `errCode`, `freeInternalBytes`) в `firmware/main/service_runtime.c` и `firmware/main/service_sync.c` с покрытием хост-тестами в `tests/firmware/`.
+
 **Checkpoint**: Устройство пробуждается голосом и касанием без потери первых слогов и поддерживает живое продолжение беседы `7–10 с`.
 
 ---

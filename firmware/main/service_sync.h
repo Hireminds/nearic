@@ -20,6 +20,13 @@ typedef struct {
 } nearic_active_wake_report_t;
 
 typedef struct {
+    const char *state;
+    const char *stage;
+    int32_t err_code;
+    uint32_t free_internal_bytes;
+} nearic_voice_sync_status_t;
+
+typedef struct {
     const char *const *capabilities;
     int capability_count;
     const cJSON *operation_result;
@@ -27,6 +34,7 @@ typedef struct {
     const nearic_volume_change_t *volume_change;
     const nearic_demo_answer_t *demo_answer;
     const nearic_active_wake_report_t *active_wake_word;
+    const nearic_voice_sync_status_t *voice_init_status;
     uint32_t demo_revision;
     uint32_t demo_wait_ms;
     bool (*can_update)(void *context);

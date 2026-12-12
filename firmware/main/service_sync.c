@@ -66,7 +66,25 @@ static cJSON *make_active_wake(const nearic_active_wake_report_t *wake)
     return json;
 }
 
-static char *make_request(const nearic_service_sync_input_t *input, const rollback_report_t *report)
+static cJSON *make_voice_init_status(const nearic_voice_sync_status_t *st)
+{
+    if (st == NULL || st->state == NULL || st->state[0] == '\0' ||
+        st->stage == NULL || st->stage[0] == '\0') {
+        return NULL;
+    }
+    cJSON *json = cJSON_CreateObject();
+    if (!cJSON_AddStringToObject(json, "state", st->state) ||
+        !cJSON_AddStringToObject(json, "stage", st->stage) ||
+        !cJSON_AddNumberToObject(json, "errCode", (double)st->err_code) ||
+        !cJSON_AddNumberToObject(json, "freeInternalBytes", (double)st->free_internal_bytes)) {
+        cJSON_Delete(json);
+        return NULL;
+    }
+    return json;
+}
+
+static char *make_request(const nearic_service_sync_input_t *input, const rollback_report_t *report,
+                          bool include_voice_init_status)
 {
     cJSON *json = cJSON_CreateObject();
     char *body = NULL;
@@ -85,6 +103,8 @@ static char *make_request(const nearic_service_sync_input_t *input, const rollba
          add_json(json, "demoAnswer", nearic_demo_encode_answer(input->demo_answer))) &&
         (input->active_wake_word == NULL ||
          add_json(json, "activeWakeWord", make_active_wake(input->active_wake_word))) &&
+        (!include_voice_init_status || input->voice_init_status == NULL ||
+         add_json(json, "voiceInitStatus", make_voice_init_status(input->voice_init_status))) &&
         (input->demo_wait_ms == 0 ||
          (cJSON_AddNumberToObject(json, "demoRevision", input->demo_revision) &&
           cJSON_AddNumberToObject(json, "demoWaitMs", input->demo_wait_ms)))) {
@@ -244,12 +264,20 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
     if (journal != ESP_ERR_NOT_FOUND && journal != ESP_OK) {
         output->ota_error = journal;
     }
-    char *body = make_request(input, &report);
+    char *body = make_request(input, &report, true);
     if (body == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    const esp_err_t error = post_sync(endpoint, body, report.pending ? report.reason : NULL, output);
+    esp_err_t error = post_sync(endpoint, body, report.pending ? report.reason : NULL, output);
     cJSON_free(body);
+    if (output->http_status == 400 && input->voice_init_status != NULL) {
+        char *fallback_body = make_request(input, &report, false);
+        if (fallback_body != NULL) {
+            *output = (nearic_service_sync_output_t){0};
+            error = post_sync(endpoint, fallback_body, report.pending ? report.reason : NULL, output);
+            cJSON_free(fallback_body);
+        }
+    }
     if (output->http_status == 401 || output->http_status == 403) {
         output->ota_error = discard_offer(ota);
     } else if (error == ESP_OK && output->ota_error == ESP_OK) {

@@ -15,13 +15,15 @@
 #define SPOTTER_FFT_BINS (NEARIC_SPOTTER_FFT_N / 2U + 1U) /* 257 */
 
 static bool g_mel_tables_ready = false;
-static float g_hann_480[480];
-static float g_twiddle_cos[NEARIC_SPOTTER_FFT_N / 2U];
-static float g_twiddle_sin[NEARIC_SPOTTER_FFT_N / 2U];
-static uint16_t g_bitrev[NEARIC_SPOTTER_FFT_N];
+static float *g_hann_480;
+static float *g_twiddle_cos;
+static float *g_twiddle_sin;
+static uint16_t *g_bitrev;
 static uint16_t g_mel_left[NEARIC_SPOTTER_MEL_BINS];
 static uint16_t g_mel_center[NEARIC_SPOTTER_MEL_BINS];
 static uint16_t g_mel_right[NEARIC_SPOTTER_MEL_BINS];
+
+static uint8_t *spotter_alloc_aligned16(size_t bytes);
 
 static float hz_to_mel(float hz)
 {
@@ -33,10 +35,25 @@ static float mel_to_hz(float mel)
     return 700.0f * (powf(10.0f, mel / 2595.0f) - 1.0f);
 }
 
-static void ensure_mel_tables(void)
+static bool ensure_mel_tables(void)
 {
     if (g_mel_tables_ready) {
-        return;
+        return true;
+    }
+    if (g_hann_480 == NULL) {
+        g_hann_480 = (float *)spotter_alloc_aligned16(480U * sizeof(float));
+    }
+    if (g_twiddle_cos == NULL) {
+        g_twiddle_cos = (float *)spotter_alloc_aligned16((NEARIC_SPOTTER_FFT_N / 2U) * sizeof(float));
+    }
+    if (g_twiddle_sin == NULL) {
+        g_twiddle_sin = (float *)spotter_alloc_aligned16((NEARIC_SPOTTER_FFT_N / 2U) * sizeof(float));
+    }
+    if (g_bitrev == NULL) {
+        g_bitrev = (uint16_t *)spotter_alloc_aligned16(NEARIC_SPOTTER_FFT_N * sizeof(uint16_t));
+    }
+    if (g_hann_480 == NULL || g_twiddle_cos == NULL || g_twiddle_sin == NULL || g_bitrev == NULL) {
+        return false;
     }
     for (size_t i = 0; i < 480U; ++i) {
         g_hann_480[i] = 0.5f - 0.5f * cosf((2.0f * (float)M_PI * (float)i) / 479.0f);
@@ -79,6 +96,7 @@ static void ensure_mel_tables(void)
         g_mel_right[m] = r;
     }
     g_mel_tables_ready = true;
+    return true;
 }
 
 static void fft_512(float re[NEARIC_SPOTTER_FFT_N], float im[NEARIC_SPOTTER_FFT_N])
@@ -225,7 +243,9 @@ esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_w
     if (spotter == NULL || store == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    ensure_mel_tables();
+    if (!ensure_mel_tables()) {
+        return ESP_ERR_NO_MEM;
+    }
     memset(spotter, 0, sizeof(*spotter));
     spotter->store = store;
     spotter->weights_buf = spotter_alloc_aligned16(NEARIC_WAKE_MAX_WEIGHTS_BYTES);

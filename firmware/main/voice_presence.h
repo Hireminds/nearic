@@ -179,5 +179,14 @@ void nearic_presence_tick(nearic_presence_sm_t *sm,
 nearic_demo_mode_t nearic_presence_to_hero_mode(const nearic_presence_sm_t *sm);
 
 /* Global runtime hooks queried by service_runtime.c and demo_ui.c (weak/stubbable in host tests). */
+typedef struct {
+    const char *state;
+    const char *stage;
+    int32_t err_code;
+    uint32_t free_internal_bytes;
+} nearic_voice_init_status_t;
+
 bool nearic_voice_core_available(void);
+bool nearic_voice_spotter_available(void);
+void nearic_voice_get_init_status(nearic_voice_init_status_t *out_status);
 bool nearic_voice_presence_ota_locked(void);

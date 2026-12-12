@@ -13,6 +13,8 @@ static const nearic_update_endpoint_t origin = { .access_token = "fixture-token"
 static const char *response;
 static const nearic_volume_change_t *expected_volume_change;
 static const char *expected_wake_word_id;
+static const char *expected_voice_init_state;
+static bool reject_voice_init_once;
 static int status = 200;
 static bool report_pending;
 static const char *rollback_reason;
@@ -73,6 +75,21 @@ esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoi
         assert(strlen(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_wake, "sha256"))) == 64);
     } else {
         assert(active_wake == NULL);
+    }
+    const cJSON *voice_init = cJSON_GetObjectItemCaseSensitive(request, "voiceInitStatus");
+    if (reject_voice_init_once && voice_init != NULL) {
+        reject_voice_init_once = false;
+        cJSON_Delete(request);
+        *http_status = 400;
+        *reply = NULL;
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (expected_voice_init_state != NULL) {
+        assert(cJSON_IsObject(voice_init));
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(voice_init, "state")),
+                      expected_voice_init_state) == 0);
+    } else {
+        assert(voice_init == NULL);
     }
     cJSON_Delete(request);
     *http_status = status;
@@ -222,9 +239,22 @@ int main(void)
         .version = "1.0.0",
         .sha256 = {0xe4, 0xb2, 0xa6, 0xc7},
     };
+    nearic_voice_sync_status_t voice_st = {
+        .state = "spotter_degraded",
+        .stage = "wake_spotter",
+        .err_code = 259,
+        .free_internal_bytes = 120000,
+    };
     expected_wake_word_id = "tamagent";
-    nearic_service_sync_input_t wake_input = { .active_wake_word = &wake };
+    expected_voice_init_state = "spotter_degraded";
+    nearic_service_sync_input_t wake_input = { .active_wake_word = &wake, .voice_init_status = &voice_st };
     sync(&ota, &wake_input, "{\"registrationStatus\":\"registered\"}", ESP_OK);
+
+    /* Verify automatic backward-compatible retry if an older server returns 400 on voiceInitStatus. */
+    expected_voice_init_state = NULL;
+    reject_voice_init_once = true;
+    sync(&ota, &wake_input, "{\"registrationStatus\":\"registered\"}", ESP_OK);
+    assert(!reject_voice_init_once);
     expected_wake_word_id = NULL;
     return 0;
 }

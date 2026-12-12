@@ -167,16 +167,7 @@ static void publish_registration(uint32_t generation, const nearic_registration_
 
 static void poll_service(void *context)
 {
-    static const char *const capabilities[] = {
-        "status", "pairing_display", "ota", "channel_status", "volume",
-        "voice_duplex_v1", "wake_word_hotswap_tflite_v1"
-    };
-    static const char *const capabilities_no_vol[] = {
-        "status", "pairing_display", "ota", "channel_status",
-        "voice_duplex_v1", "wake_word_hotswap_tflite_v1"
-    };
     const bool volume_available = nearic_audio_volume_available();
-    const bool voice_available = nearic_voice_core_available();
     const nearic_pilot_profile_t *profile = context;
     nearic_update_endpoint_t endpoint = profile->origin;
     nearic_device_grant_t grant = {0};
@@ -234,23 +225,51 @@ static void poll_service(void *context)
             const bool allow_long_poll = registered_once && !sending_volume && !sending_demo_answer &&
                 result == NULL && current.renewal[0] == '\0';
             update_context_t update = { .generation = current.generation, .ota = &ota };
+            const bool voice_available = nearic_voice_core_available();
+            const bool spotter_available = nearic_voice_spotter_available();
+            nearic_voice_init_status_t init_snapshot = {0};
+            nearic_voice_get_init_status(&init_snapshot);
+            nearic_voice_sync_status_t voice_sync_status = {
+                .state = init_snapshot.state,
+                .stage = init_snapshot.stage,
+                .err_code = init_snapshot.err_code,
+                .free_internal_bytes = init_snapshot.free_internal_bytes,
+            };
+            const bool has_voice_status = voice_sync_status.state != NULL && voice_sync_status.state[0] != '\0' &&
+                voice_sync_status.stage != NULL && voice_sync_status.stage[0] != '\0';
+
             nearic_wake_word_model_t wake_snapshot = {0};
             nearic_active_wake_report_t wake_report = {0};
-            const bool has_wake = voice_available && nearic_voice_stream_client_get_active_wake(&wake_snapshot);
+            const bool has_wake = spotter_available && nearic_voice_stream_client_get_active_wake(&wake_snapshot);
             if (has_wake) {
                 wake_report.word_id = wake_snapshot.word_id;
                 wake_report.version = wake_snapshot.version;
                 memcpy(wake_report.sha256, wake_snapshot.sha256, sizeof(wake_report.sha256));
             }
-            const int base_cap_count = volume_available ? 5 : 4;
+            const char *cap_list[8];
+            int cap_count = 0;
+            cap_list[cap_count++] = "status";
+            cap_list[cap_count++] = "pairing_display";
+            cap_list[cap_count++] = "ota";
+            cap_list[cap_count++] = "channel_status";
+            if (volume_available) {
+                cap_list[cap_count++] = "volume";
+            }
+            if (voice_available) {
+                cap_list[cap_count++] = "voice_duplex_v1";
+            }
+            if (spotter_available) {
+                cap_list[cap_count++] = "wake_word_hotswap_tflite_v1";
+            }
             nearic_service_sync_input_t input = {
-                .capabilities = volume_available ? capabilities : capabilities_no_vol,
-                .capability_count = voice_available ? (base_cap_count + 2) : base_cap_count,
+                .capabilities = cap_list,
+                .capability_count = cap_count,
                 .operation_result = result,
                 .renew_registration_code = current.renewal[0] != '\0' ? current.renewal : NULL,
                 .volume_change = sending_volume ? &volume_change : NULL,
                 .demo_answer = sending_demo_answer ? &demo_answer : NULL,
                 .active_wake_word = has_wake ? &wake_report : NULL,
+                .voice_init_status = has_voice_status ? &voice_sync_status : NULL,
                 .demo_revision = last_demo_revision,
                 .demo_wait_ms = allow_long_poll ? SERVICE_DEMO_LONG_POLL_MS : 0,
                 .can_update = can_update,

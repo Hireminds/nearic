@@ -109,4 +109,8 @@
 
 ## 4. Расширение синхронизации `/device/v1/sync`
 
-В периодическом HTTPS-обмене `service_sync` устройство дополнительно передаёт в `capabilities` маркеры голосового ядра и поле `activeWakeWord` (`wordId`, `version`, `sha256`), чтобы сервис и кабинет видели текущее слово активации даже при временно неактивном `WSS`, а колбэк `can_update` возвращает `false`, пока `PresenceStateMachine.otaLocked == true`.
+В периодическом HTTPS-обмене `service_sync` устройство:
+- раздельно рекламирует в `capabilities` готовность дуплексного голосового канала (`voice_duplex_v1` — доступен сразу при успешном старте `ESP-AFE` и `WSS`-клиента, включая `Tap-to-Talk` и `Follow-up`) и готовность локального споттера (`wake_word_hotswap_tflite_v1` — добавляется только при успешной привязке модели `TFLite Micro`);
+- передаёт `activeWakeWord` (`wordId`, `version`, `sha256`), когда споттер активен, чтобы сервис и кабинет видели текущее слово активации даже при временно неактивном `WSS`;
+- передаёт диагностическое поле старта голосового тракта `voiceInitStatus` (`state`: `"ready" | "spotter_degraded" | "failed"`, `stage`, `errCode`, `freeInternalBytes`), позволяя однозначно диагностировать аппаратный старт на физическом устройстве;
+- в колбэке `can_update` возвращает `false`, пока `PresenceStateMachine.otaLocked == true`.

@@ -15,8 +15,8 @@
 #include "freertos/task.h"
 
 #define DUPLEX_OUT_FRAME_SAMPLES 320 /* Exact 20 ms frame for spotter, pre-roll & WSS */
-#define REF_RING_SAMPLES 8192        /* 512 ms fallback playback reference ring */
-#define FEED_STACK_BYTES 8192
+#define REF_RING_SAMPLES 8192        /* 512 ms fallback playback reference ring (allocated in PSRAM) */
+#define FEED_STACK_BYTES 6144
 #define FETCH_STACK_BYTES 8192
 
 static const char tag[] = "nearic_duplex";
@@ -27,9 +27,10 @@ static esp_afe_sr_data_t *afe_data;
 static nearic_audio_duplex_frame_cb_t frame_cb;
 static void *frame_cb_ctx;
 static atomic_bool duplex_running;
+static int afe_input_channels = 4;
 
 static portMUX_TYPE ref_lock = portMUX_INITIALIZER_UNLOCKED;
-static int16_t ref_ring[REF_RING_SAMPLES];
+static int16_t *ref_ring;
 static size_t ref_read;
 static size_t ref_write;
 static size_t ref_used;
@@ -65,7 +66,7 @@ static void update_mic_levels(const int16_t samples[DUPLEX_OUT_FRAME_SAMPLES], u
 
 void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t sample_count)
 {
-    if (mono_samples == NULL || sample_count == 0 || !atomic_load(&duplex_running)) {
+    if (mono_samples == NULL || sample_count == 0 || !atomic_load(&duplex_running) || ref_ring == NULL) {
         return;
     }
     portENTER_CRITICAL(&ref_lock);
@@ -85,7 +86,7 @@ static void pop_playback_ref(int16_t *dst, size_t count)
 {
     portENTER_CRITICAL(&ref_lock);
     for (size_t i = 0; i < count; ++i) {
-        if (ref_used > 0) {
+        if (ref_ring != NULL && ref_used > 0) {
             dst[i] = ref_ring[ref_read];
             ref_read = (ref_read + 1U) % REF_RING_SAMPLES;
             --ref_used;
@@ -104,10 +105,14 @@ static void duplex_feed_task(void *arg)
     /* 4-channel TDM buffer from ES7210: [MIC1, MIC2, MIC3_HardwareAnalogRef, MIC4] ("MMRN"). */
     int16_t *rx_4ch = heap_caps_calloc(n * 4U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     int16_t *sw_ref = heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (rx_4ch == NULL || sw_ref == NULL) {
+    int16_t *mr_2ch = (afe_input_channels == 2)
+        ? heap_caps_calloc(n * 2U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+        : NULL;
+    if (rx_4ch == NULL || sw_ref == NULL || (afe_input_channels == 2 && mr_2ch == NULL)) {
         ESP_LOGE(tag, "Failed to allocate AFE 4ch feed buffers");
         free(rx_4ch);
         free(sw_ref);
+        free(mr_2ch);
         vTaskDelete(NULL);
         return;
     }
@@ -134,11 +139,20 @@ static void duplex_feed_task(void *arg)
                 rx_4ch[i * 4U + 2U] = sw_ref[i];
             }
         }
-        afe_iface->feed(afe_data, rx_4ch);
+        if (afe_input_channels == 2) {
+            for (size_t i = 0; i < n; ++i) {
+                mr_2ch[i * 2U] = rx_4ch[i * 4U];
+                mr_2ch[i * 2U + 1U] = rx_4ch[i * 4U + 2U];
+            }
+            afe_iface->feed(afe_data, mr_2ch);
+        } else {
+            afe_iface->feed(afe_data, rx_4ch);
+        }
     }
 
     free(rx_4ch);
     free(sw_ref);
+    free(mr_2ch);
     vTaskDelete(NULL);
 }
 
@@ -176,31 +190,14 @@ static void duplex_fetch_task(void *arg)
     vTaskDelete(NULL);
 }
 
-esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, void *user_ctx)
+static bool try_create_afe(const char *format, afe_mode_t mode, bool enable_se)
 {
-    if (atomic_load(&duplex_running)) {
-        return ESP_OK;
-    }
-
-    mic_dev = (esp_codec_dev_handle_t)nearic_audio_volume_microphone_handle();
-    if (mic_dev == NULL) {
-        ESP_LOGW(tag, "ES7210 4-channel microphone handle unavailable");
-        return ESP_FAIL;
-    }
-
-    /*
-     * Configure ESP-AFE in "MMRN" (MIC1, MIC2, MIC3 hardware analog ES8311 DAC feedback, MIC4 unused) on Core 1:
-     * - Zero-drift hardware AEC reference from ES7210 MIC3
-     * - 2-mic SE/MASE enabled (far-field 1.5-2 m speech focus)
-     * - Moderate WebRTC NS (AFE_NS_MODE_WEBRTC) preserving unvoiced English consonants ("mcp", "git", "branch")
-     * - WebRTC VAD (VAD_MODE_2) + PSRAM buffer allocation
-     */
-    afe_config_t *cfg = afe_config_init("MMRN", NULL, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
+    afe_config_t *cfg = afe_config_init(format, NULL, AFE_TYPE_SR, mode);
     if (cfg == NULL) {
-        return ESP_ERR_NO_MEM;
+        return false;
     }
     cfg->aec_init = true;
-    cfg->se_init = true;
+    cfg->se_init = enable_se;
     cfg->ns_init = true;
     cfg->afe_ns_mode = AFE_NS_MODE_WEBRTC;
     cfg->vad_init = true;
@@ -217,27 +214,72 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
     afe_iface = esp_afe_handle_from_config(cfg);
     afe_data = (afe_iface != NULL) ? afe_iface->create_from_config(cfg) : NULL;
     afe_config_free(cfg);
+    return afe_iface != NULL && afe_data != NULL;
+}
 
-    if (afe_iface == NULL || afe_data == NULL) {
-        ESP_LOGW(tag, "ESP-AFE MMRN initialization failed");
-        return ESP_FAIL;
+esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, void *user_ctx)
+{
+    if (atomic_load(&duplex_running)) {
+        return ESP_OK;
+    }
+
+    mic_dev = (esp_codec_dev_handle_t)nearic_audio_volume_microphone_handle();
+    if (mic_dev == NULL) {
+        ESP_LOGW(tag, "ES7210 4-channel microphone handle unavailable");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (ref_ring == NULL) {
+        ref_ring = heap_caps_calloc(REF_RING_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (ref_ring == NULL) {
+            ref_ring = calloc(REF_RING_SAMPLES, sizeof(int16_t));
+        }
+        if (ref_ring == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    /*
+     * Configure ESP-AFE in "MMRN" (MIC1, MIC2, MIC3 hardware analog ES8311 DAC feedback, MIC4 unused) on Core 1,
+     * falling back to LOW_COST / "MR" if internal SRAM is fragmented so voice duplex never fails to boot.
+     */
+    afe_input_channels = 4;
+    if (!try_create_afe("MMRN", AFE_MODE_HIGH_PERF, true) &&
+        !try_create_afe("MMRN", AFE_MODE_LOW_COST, false)) {
+        afe_input_channels = 2;
+        if (!try_create_afe("MR", AFE_MODE_LOW_COST, false)) {
+            ESP_LOGW(tag, "ESP-AFE initialization failed (free_int=%u)",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     frame_cb = on_frame;
     frame_cb_ctx = user_ctx;
     atomic_store(&duplex_running, true);
 
-    if (xTaskCreatePinnedToCore(duplex_feed_task, "nearic_afe_in", FEED_STACK_BYTES,
-                                NULL, tskIDLE_PRIORITY + 6, NULL, 1) != pdPASS ||
-        xTaskCreatePinnedToCore(duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES,
-                                NULL, tskIDLE_PRIORITY + 5, NULL, 1) != pdPASS) {
+    TaskHandle_t feed_handle = NULL;
+    TaskHandle_t fetch_handle = NULL;
+    const BaseType_t feed_ok = xTaskCreatePinnedToCore(
+        duplex_feed_task, "nearic_afe_in", FEED_STACK_BYTES, NULL, tskIDLE_PRIORITY + 6, &feed_handle, 1);
+    BaseType_t fetch_ok = xTaskCreatePinnedToCoreWithCaps(
+        duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, &fetch_handle, 1,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (fetch_ok != pdPASS) {
+        fetch_ok = xTaskCreatePinnedToCore(
+            duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, &fetch_handle, 1);
+    }
+    if (feed_ok != pdPASS || fetch_ok != pdPASS) {
         atomic_store(&duplex_running, false);
+        if (feed_handle != NULL) vTaskDelete(feed_handle);
+        if (fetch_handle != NULL) vTaskDelete(fetch_handle);
         afe_iface->destroy(afe_data);
         afe_data = NULL;
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(tag, "Full-duplex 16 kHz ES7210(MMRN)+ES8311 ESP-AFE active on Core 1");
+    ESP_LOGI(tag, "Full-duplex 16 kHz ES7210(%dch)+ES8311 ESP-AFE active on Core 1 (free_int=%u)",
+             afe_input_channels, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     return ESP_OK;
 }
 
