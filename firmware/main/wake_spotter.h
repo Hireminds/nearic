@@ -25,6 +25,10 @@ typedef struct {
     int8_t mel_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     uint8_t rel_q2_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
+    float fft_re[NEARIC_SPOTTER_FFT_N];
+    float fft_im[NEARIC_SPOTTER_FFT_N];
+    float fft_power[NEARIC_SPOTTER_FFT_N / 2U + 1U];
+    int16_t fft_win480[480];
     int16_t prev_pcm[160];
     bool noise_floor_seeded;
     bool prev_pcm_valid;
