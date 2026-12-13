@@ -87,7 +87,7 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
         feed_buffer = ctx;
         *task = &feed_task;
     } else {
-        assert(!strcmp(name, "nearic_afe_out") && bytes == 8192 && priority == 5 && !ctx && !task);
+        assert(!strcmp(name, "nearic_afe_out") && bytes == 16384 && priority == 5 && !ctx && !task);
         assert(fail_psram && psram_attempts == 1 && !internal_attempts);
         ++internal_attempts;
     }
@@ -98,7 +98,7 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
                                     unsigned priority, TaskHandle_t *task, int core, unsigned caps)
 {
     assert(feed_task && !strcmp(name, "nearic_afe_out") && !psram_attempts && !internal_attempts);
-    assert(fn && !ctx && !task && core == 1 && bytes == 8192 && priority == 5);
+    assert(fn && !ctx && !task && core == 1 && bytes == 16384 && priority == 5);
     assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     ++psram_attempts;
     return fail_psram ? pdFAIL : pdPASS;
