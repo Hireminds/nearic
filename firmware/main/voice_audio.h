@@ -5,8 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VOICE_STREAM_PREBUFFER_BYTES 7680U /* Twelve 20 ms frames (240 ms) absorb TTS proxy gaps */
-#define VOICE_STREAM_REBUFFER_BYTES 1920U  /* Three 20 ms frames */
+#define VOICE_STREAM_PREBUFFER_BYTES 9600U /* Fifteen 20 ms frames (300 ms) absorb TTS proxy/Wi-Fi jitter */
+#define VOICE_STREAM_REBUFFER_BYTES 12800U /* Twenty 20 ms frames (400 ms) prevent underrun stutter loops */
 #define VOICE_FOLLOWUP_ECHO_HOLDOFF_MS 500U
 
 typedef struct {

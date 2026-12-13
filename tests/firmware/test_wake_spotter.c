@@ -13,6 +13,7 @@ static bool g_stub_bound = false;
 static const uint8_t *g_bound_last_byte;
 static uint8_t g_bound_tail;
 static uint8_t g_stub_next_prob = 0;
+static unsigned g_eval_calls = 0;
 static int8_t g_last_window[NEARIC_SPOTTER_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS];
 
 bool nearic_tflm_bind_model(const uint8_t *weights, size_t weights_len, uint8_t *arena, size_t arena_len)
@@ -36,6 +37,7 @@ bool nearic_tflm_eval_window(const int8_t *mel_flat, size_t elem_count, uint8_t 
         return false;
     }
     memcpy(g_last_window, mel_flat, sizeof(g_last_window));
+    ++g_eval_calls;
     if (out_prob_scaled != NULL) {
         *out_prob_scaled = g_stub_next_prob;
     }
@@ -63,7 +65,7 @@ int main(void)
 {
     FILE *fp = fopen("firmware/main/models/wake_nearic_default.tflite", "rb");
     assert(fp != NULL);
-    static uint8_t builtin_nearic[60536];
+    static uint8_t builtin_nearic[58768];
     assert(fread(builtin_nearic, 1, sizeof(builtin_nearic), fp) == sizeof(builtin_nearic));
     fclose(fp);
 
@@ -87,10 +89,13 @@ int main(void)
     int16_t tone[320];
     float phase = 0.0f;
     g_stub_next_prob = 10;
+    const unsigned eval_before_low = g_eval_calls;
     for (int i = 0; i < 6; ++i) {
         fill_sine_pcm(tone, 420.0f, 12000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     }
+    /* Steady-state (hit_streak == 0) evaluates TFLM at 40 ms stride (3 of 6 frames). */
+    assert(g_eval_calls - eval_before_low == 3);
     const int8_t *last_mel = &g_last_window[(NEARIC_SPOTTER_WINDOW_FRAMES - 1U) * NEARIC_SPOTTER_MEL_BINS];
     int low_peak = -128, high_peak = -128;
     for (size_t b = 2; b <= 8; ++b) {
@@ -115,17 +120,71 @@ int main(void)
     }
     assert(high_peak > low_peak + 80);
 
-    /* 2. Verify 2-frame hit streak & 45-frame refractory cooldown! */
+    /* 2. Verify 2-frame hit streak (immediate 20 ms confirmation on frame 2!) & 45-frame refractory cooldown! */
     g_stub_next_prob = 90;
     uint8_t score = 0;
+    const unsigned eval_before_hit = g_eval_calls;
     assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, &score) && score == 90);
     assert(nearic_wake_spotter_process_frame(&spotter, tone, true, &score) && score == 90);
+    assert(g_eval_calls - eval_before_hit == 2);
     /* Cooldown suppresses immediate re-triggers for 45 frames (900 ms). */
     for (size_t c = 0; c < NEARIC_SPOTTER_COOLDOWN_FRAMES; ++c) {
         assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     }
+    /* Trailing unvoiced consonant hangover: frame 1 has vad=true, frame 2 has vad=false -> still confirms! */
     assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
-    assert(nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
+    assert(nearic_wake_spotter_process_frame(&spotter, tone, false, NULL));
+
+    /* 3. Verify broadband room-hiss gate, speaker-echo noise-floor freeze & far-field normalization! */
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    uint32_t lcg = 0x12345678U;
+    for (int i = 0; i < 30; ++i) {
+        for (size_t s = 0; s < 320U; ++s) {
+            lcg = lcg * 1664525U + 1013904223U;
+            tone[s] = (int16_t)(((int32_t)(lcg >> 16) % 49) - 24);
+        }
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, false, false, NULL));
+    }
+    /* Stationary broadband room hiss below +5.5 dB vocal gate skips TFLM completely even if VAD flickers. */
+    const unsigned eval_before_hiss = g_eval_calls;
+    for (int i = 0; i < 6; ++i) {
+        for (size_t s = 0; s < 320U; ++s) {
+            lcg = lcg * 1664525U + 1013904223U;
+            tone[s] = (int16_t)(((int32_t)(lcg >> 16) % 49) - 24);
+        }
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    }
+    assert(g_eval_calls == eval_before_hiss);
+
+    float floor_before_echo[NEARIC_SPOTTER_MEL_BINS];
+    memcpy(floor_before_echo, spotter.noise_floor_db, sizeof(floor_before_echo));
+    g_stub_next_prob = 10;
+    for (int i = 0; i < 24; ++i) {
+        fill_sine_pcm(tone, 900.0f, 6000.0f, &phase);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    }
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        assert(spotter.noise_floor_db[m] <= floor_before_echo[m] + 1e-4f);
+    }
+
+    /* Far-field low-amplitude speech (amp = 150 over settled room floor) still produces full formant contrast. */
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    for (int i = 0; i < 20; ++i) {
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, silence, false, false, NULL));
+    }
+    for (int i = 0; i < 16; ++i) {
+        fill_sine_pcm(tone, 420.0f, 150.0f, &phase);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    }
+    low_peak = -128;
+    high_peak = -128;
+    for (size_t b = 2; b <= 8; ++b) {
+        if ((int)last_mel[b] > low_peak) low_peak = (int)last_mel[b];
+    }
+    for (size_t b = 26; b <= 35; ++b) {
+        if ((int)last_mel[b] > high_peak) high_peak = (int)last_mel[b];
+    }
+    assert(low_peak > high_peak + 80);
 
     /* The previous interpreter must be released with its original bytes intact. */
     builtin_nearic[sizeof(builtin_nearic) - 1U] ^= 1;

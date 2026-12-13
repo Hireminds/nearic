@@ -133,11 +133,12 @@ static void test_mic_recovery(void)
 
 static void test_playback(void)
 {
-    assert(VOICE_STREAM_PREBUFFER_BYTES == 12 * 640);
+    assert(VOICE_STREAM_PREBUFFER_BYTES == 15 * 640);
+    assert(VOICE_STREAM_REBUFFER_BYTES == 20 * 640);
     assert(nearic_voice_can_resume(false, 640, false));
     assert(!nearic_voice_can_resume(true, 640, false));
-    assert(!nearic_voice_can_resume(true, 1919, false));
-    assert(nearic_voice_can_resume(true, 1920, false));
+    assert(!nearic_voice_can_resume(true, 12799, false));
+    assert(nearic_voice_can_resume(true, 12800, false));
     assert(nearic_voice_can_resume(true, 640, true));
 }
 
