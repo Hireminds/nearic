@@ -241,7 +241,7 @@ int main(void)
     nearic_audio_player_stats_t stats = nearic_audio_player_take_diag_stats(false);
     assert(!stats.ring_underruns && !stats.inserted_silence_ms && !stats.dac_write_errors);
     uint32_t id = 0;
-    assert(nearic_audio_player_get_played_ms(&id) == 240 && id == 10);
+    assert(nearic_audio_player_get_played_ms(&id) == VOICE_STREAM_PREBUFFER_BYTES / 32U && id == 10);
 
     /* A second stream in this turn (e.g. acknowledgement then final answer). */
     play_short_stream(11, 1, FRAME);

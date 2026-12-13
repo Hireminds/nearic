@@ -23,12 +23,17 @@ typedef struct {
     size_t weights_len;
     uint8_t *tensor_arena;
     int8_t mel_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
+    uint8_t rel_q2_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
+    float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
     int16_t prev_pcm[160];
-    float noise_floor_db;
+    bool noise_floor_seeded;
     bool prev_pcm_valid;
     uint16_t frames_filled;
     uint16_t cooldown_remaining;
     uint8_t hit_streak;
+    uint8_t eval_phase;
+    uint8_t vad_hangover;
+    uint8_t active_threshold_scaled;
     bool tflm_graph_ready;
     bool initialized;
 } nearic_wake_spotter_t;
@@ -41,9 +46,16 @@ esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter);
 
 /*
  * Feed one 20 ms (320-sample) 16 kHz clean AEC+NS mono PCM frame.
- * Computes 512-pt Hann FFT -> 40-bin int8 log-mel features (80..7600 Hz), evaluates
- * active TFLite Micro int8 model, and returns true when probability >= active.threshold_scaled / 100.
+ * Freezes upward noise-floor drift while speaker playback or speech VAD is active, normalizes
+ * window contrast across near/far microphone distances, evaluates TFLite Micro int8 with
+ * adaptive 40 ms -> 20 ms confirmation stride, and returns true on 2-frame hit streak.
  */
+bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
+                                          const int16_t pcm_frame[320],
+                                          bool vad_speech,
+                                          bool speaker_active,
+                                          uint8_t *out_score_scaled);
+
 bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
                                        const int16_t pcm_frame[320],
                                        bool vad_speech,

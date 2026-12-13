@@ -1,3 +1,4 @@
+#define NEARIC_CUSTOM_SEMPHR_STUB
 #include <assert.h>
 #include <setjmp.h>
 #include <string.h>
@@ -13,10 +14,39 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "voice_earcon.h"
 #include "voice_stream_client.h"
 #include "wake_spotter.h"
+
+static int g_mutex_locked[16];
+static unsigned g_mutex_count;
+
+SemaphoreHandle_t xSemaphoreCreateMutex(void)
+{
+    assert(g_mutex_count < 16);
+    g_mutex_locked[g_mutex_count] = 0;
+    return &g_mutex_locked[g_mutex_count++];
+}
+
+int xSemaphoreTake(SemaphoreHandle_t lock, TickType_t ticks)
+{
+    (void)ticks;
+    int *flag = (int *)lock;
+    assert(flag != NULL && *flag == 0);
+    *flag = 1;
+    return pdTRUE;
+}
+
+void xSemaphoreGive(SemaphoreHandle_t lock)
+{
+    int *flag = (int *)lock;
+    assert(flag != NULL && *flag == 1);
+    *flag = 0;
+}
+
+void vSemaphoreDelete(SemaphoreHandle_t lock) { (void)lock; }
 
 /* Drive the real WSS callback, control task and player one scheduling step at a time. */
 esp_event_handler_t ws_handler;
@@ -26,6 +56,8 @@ static jmp_buf idle;
 static bool notified, tx_notified, fail_psram, hw_muted = true;
 static unsigned boot_count, turn_end_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
 static bool spotter_matches = true;
+static bool last_spotter_speaker_active;
+static void (*spotter_hook)(void);
 static uint32_t mic_recoveries;
 static uint8_t volume_level = 65;
 static bool in_audio_worker;
@@ -155,11 +187,23 @@ esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_w
     return ESP_OK;
 }
 esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter) { (void)spotter; return ESP_OK; }
+bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
+                                          bool vad, bool speaker_active, uint8_t *score)
+{
+    (void)spotter; (void)pcm; (void)score;
+    last_spotter_speaker_active = speaker_active;
+    if (spotter_hook != NULL) {
+        void (*fn)(void) = spotter_hook;
+        spotter_hook = NULL;
+        fn();
+    }
+    return spotter_matches && vad;
+}
+
 bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
                                        bool vad, uint8_t *score)
 {
-    (void)spotter; (void)pcm; (void)score;
-    return spotter_matches && vad;
+    return nearic_wake_spotter_process_frame_ex(spotter, pcm, vad, false, score);
 }
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
@@ -243,6 +287,12 @@ static void frame(uint16_t stream, uint8_t value, bool eof)
         NEARIC_VOICE_CODEC_PCM_S16LE_16K, stream, value, pcm, sizeof(pcm), packet, sizeof(packet));
     assert(len == sizeof(packet));
     receive(2, packet, len);
+}
+
+static void inject_concurrent_downlink_during_spotter(void)
+{
+    /* Must succeed without deadlocking on voice_lock while spotter_lock is held! */
+    frame(12, 7, true);
 }
 
 static nearic_presence_state_t state(void)
@@ -376,10 +426,12 @@ int main(int argc, char **argv)
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
     tick();
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":12}");
-    frame(12, 6, true);
+    frame(12, 6, false);
     const unsigned bin_before = bin_sent_count;
     spotter_matches = false;
+    spotter_hook = inject_concurrent_downlink_during_spotter;
     on_frame((int16_t[320]){0}, true, 1200, NULL);
+    assert(last_spotter_speaker_active);
     spotter_matches = true;
     tick();
     assert(bin_sent_count == bin_before && state() == NEARIC_PRESENCE_SPEAK);
