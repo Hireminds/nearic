@@ -133,11 +133,17 @@ static bool can_update(void *context)
     update_context_t *update = context;
     portENTER_CRITICAL(&service_lock);
     const bool allowed = service_link.online && service_link.generation == update->generation;
+    const bool downloading = allowed && !update->ota->staged;
     if (allowed && update->ota->staged) {
         service_link.activating = true;
         update->reserved_activation = true;
     }
     portEXIT_CRITICAL(&service_lock);
+    if (downloading) {
+        // Close the voice TLS session before the image download opens its own,
+        // so two TLS sessions never compete for internal RAM and no turn starts mid-update.
+        nearic_voice_stream_client_disconnect();
+    }
     return allowed;
 }
 
@@ -222,8 +228,9 @@ static void poll_service(void *context)
             const bool sending_volume = volume_negotiated && nearic_audio_volume_prepare(&volume_change);
             nearic_demo_answer_t demo_answer = {0};
             const bool sending_demo_answer = nearic_demo_runtime_prepare_answer(&demo_answer);
-            const bool allow_long_poll = registered_once && !sending_volume && !sending_demo_answer &&
-                result == NULL && current.renewal[0] == '\0';
+            // A staged image is activated on the next sync without waiting for demo changes.
+            const bool allow_long_poll = registered_once && !ota.staged && !sending_volume &&
+                !sending_demo_answer && result == NULL && current.renewal[0] == '\0';
             update_context_t update = { .generation = current.generation, .ota = &ota };
             const bool voice_available = nearic_voice_core_available();
             const bool spotter_available = nearic_voice_spotter_available();
@@ -300,8 +307,11 @@ static void poll_service(void *context)
                     last_demo_revision = next_demo_rev;
                     nearic_demo_runtime_receive(&output.demo_state, &endpoint);
                     nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
-                    nearic_voice_stream_client_configure(
-                        &endpoint, registration.phase >= NEARIC_REGISTRATION_REGISTERED);
+                    // Do not reopen the voice link just before a staged image restarts the device.
+                    if (!ota.staged || nearic_voice_presence_ota_locked()) {
+                        nearic_voice_stream_client_configure(
+                            &endpoint, registration.phase >= NEARIC_REGISTRATION_REGISTERED);
+                    }
                 }
             }
             cJSON_Delete(output.snapshot);

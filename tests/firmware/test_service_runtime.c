@@ -26,6 +26,10 @@ static unsigned clear_calls;
 static unsigned first_uptime_ms;
 static unsigned second_uptime_ms;
 static unsigned volume_snapshots;
+static unsigned disconnect_calls;
+static unsigned configure_calls;
+static unsigned configure_before_staged;
+static bool mock_ota_locked;
 
 const esp_app_desc_t *esp_app_get_description(void)
 {
@@ -158,7 +162,7 @@ void nearic_voice_get_init_status(nearic_voice_init_status_t *out_status)
 
 bool nearic_voice_presence_ota_locked(void)
 {
-    return false;
+    return mock_ota_locked;
 }
 
 bool nearic_voice_stream_client_get_active_wake(nearic_wake_word_model_t *out_model)
@@ -171,10 +175,12 @@ void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoi
 {
     (void)endpoint;
     (void)registered_online;
+    ++configure_calls;
 }
 
 void nearic_voice_stream_client_disconnect(void)
 {
+    ++disconnect_calls;
 }
 
 static void expect_result(const cJSON *result, const char *operation, const char *binding, unsigned uptime_ms)
@@ -196,7 +202,8 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
                               nearic_service_sync_output_t *output)
 {
     assert(clock_calls == 2 && access_calls == 1);
-    assert(input->can_update != NULL && !ota->staged);
+    // The seventh response stages an image; the eighth sync must activate it.
+    assert(input->can_update != NULL && ota->staged == (sync_calls == 7));
     assert(input->voice_init_status != NULL && input->voice_init_status->free_internal_bytes == 131072);
     if (sync_calls == 6) {
         assert(input->capability_count == 6 && strcmp(input->capabilities[5], "voice_duplex_v1") == 0);
@@ -225,7 +232,9 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         // Reconfigure the radio before this response is delivered.
         nearic_service_runtime_set_online(false);
         nearic_service_runtime_set_online(true);
+        unsigned disconnects = disconnect_calls;
         assert(!input->can_update(input->context));
+        assert(disconnect_calls == disconnects);
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"stale\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-stale\",\"bindingId\":\"stale\"}}");
         output->volume_available = true;
@@ -233,7 +242,15 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         break;
     case 3:
         assert(input->renew_registration_code == NULL && input->operation_result == NULL);
+        // An active voice turn blocks the download and keeps its connection.
+        mock_ota_locked = true;
+        unsigned before_download = disconnect_calls;
+        assert(!input->can_update(input->context));
+        assert(disconnect_calls == before_download);
+        mock_ota_locked = false;
+        // An approved download closes the voice connection first.
         assert(input->can_update(input->context));
+        assert(disconnect_calls == before_download + 1);
         first_uptime_ms = now / 1000;
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"a\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"a\"}}");
@@ -263,14 +280,21 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
     case 7:
         mock_voice_core_available = false;
         assert(input->operation_result == NULL);
+        assert(input->demo_wait_ms == 3500);
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"a\"}}");
+        // A completed download must not reopen the voice connection before activation.
+        ota->staged = true;
+        configure_before_staged = configure_calls;
         break;
     case 8:
         assert(input->operation_result == NULL);
+        assert(input->demo_wait_ms == 0);
+        assert(configure_calls == configure_before_staged);
         // A failed activation must release the reservation for future setup.
-        ota->staged = true;
+        unsigned before_activation = disconnect_calls;
         assert(input->can_update(input->context));
+        assert(disconnect_calls == before_activation);
         assert(!nearic_service_runtime_begin_setup());
         ota->staged = false;
         second_uptime_ms = now / 1000;
@@ -279,6 +303,8 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         break;
     case 9:
         assert(second_uptime_ms > first_uptime_ms);
+        // The voice connection resumes once no image waits for activation.
+        assert(configure_calls == configure_before_staged + 1);
         expect_result(input->operation_result, "op-2", "b", second_uptime_ms);
         // Setup may take the link offline while the server rejects the grant.
         assert(nearic_service_runtime_begin_setup());
