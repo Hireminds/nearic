@@ -145,6 +145,12 @@ bool nearic_presence_allow_uplink(const nearic_presence_sm_t *sm)
     return sm->state == NEARIC_PRESENCE_LISTEN || sm->state == NEARIC_PRESENCE_SPEAK;
 }
 
+bool nearic_presence_cue_listen(const nearic_presence_sm_t *sm, bool spotter_hit)
+{
+    return sm != NULL && sm->state == NEARIC_PRESENCE_LISTEN &&
+           (spotter_hit || sm->turn.trigger_source == NEARIC_VOICE_TRIGGER_TAP_TO_TALK);
+}
+
 bool nearic_presence_on_wake_word(nearic_presence_sm_t *sm,
                                   const char *turn_id,
                                   uint16_t preroll_ms)

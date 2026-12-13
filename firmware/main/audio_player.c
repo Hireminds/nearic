@@ -15,6 +15,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "voice_audio.h"
+#include "voice_earcon.h"
 
 #define SAMPLE_RATE_HZ 16000
 #define CHUNK_SAMPLES 320 /* 20 ms at 16 kHz */
@@ -25,14 +26,18 @@
 #define STREAM_PREBUFFER_BYTES 22400         /* 700 ms jitter cushion for legacy HTTP demo streams */
 #define TAIL_SILENCE_CHUNKS 2                /* 40 ms clean tail on normal EOF */
 
+typedef enum { CLIP_NONE, CLIP_SPEECH, CLIP_LOCAL, CLIP_LISTEN } clip_kind_t;
+
 static const char tag[] = "nearic_audio";
 static const int16_t silence_mono[CHUNK_SAMPLES] = {0};
 static SemaphoreHandle_t queue_lock;
 static TaskHandle_t audio_task;
 static uint8_t *pending_pcm;
 static size_t pending_bytes;
-static bool pending_is_speech;
+static clip_kind_t pending_clip;
 static bool pending_loop;
+/* Only the audio worker writes to this scratch buffer, for both clips and streams. */
+static int16_t out_mono[CHUNK_SAMPLES];
 static uint8_t *stream_ring;
 static size_t ring_capacity;
 static TickType_t voice_wait_left;
@@ -41,6 +46,7 @@ static size_t ring_write;
 static size_t ring_used;
 static uint32_t stream_generation;
 static uint32_t active_voice_stream_id;
+static uint32_t active_voice_turn;
 static size_t stream_prebuffer_target = STREAM_PREBUFFER_BYTES;
 static bool stream_active;
 static bool stream_eof;
@@ -63,12 +69,12 @@ nearic_audio_player_stats_t nearic_audio_player_take_diag_stats(bool reset)
     return snapshot;
 }
 
-static bool write_mono(esp_codec_dev_handle_t speaker, const int16_t *mono, size_t samples)
+static bool write_mono(esp_codec_dev_handle_t speaker, const int16_t *mono, size_t samples, bool earcon)
 {
     /* Serialize reference insertion with flush, never hold the queue mutex across DAC I/O. */
     xSemaphoreTake(queue_lock, portMAX_DELAY);
     const bool stopped = atomic_load(&stop_requested);
-    if (!stopped) nearic_audio_duplex_push_playback_ref(mono, samples);
+    if (!stopped) nearic_audio_duplex_push_playback_ref(mono, samples, earcon);
     xSemaphoreGive(queue_lock);
     if (stopped && mono != silence_mono) return false;
     if (esp_codec_dev_write(speaker, (void *)mono, (int)(samples * sizeof(*mono))) == ESP_CODEC_DEV_OK) {
@@ -172,13 +178,28 @@ static int16_t apply_duck_sample(int16_t s, uint32_t *cur_permille, uint32_t goa
     return (int16_t)scaled;
 }
 
+static bool play_earcon(esp_codec_dev_handle_t speaker, nearic_earcon_t cue, uint32_t *cur_duck)
+{
+    size_t offset = 0;
+    while (!atomic_load(&stop_requested)) {
+        const size_t n = nearic_earcon_render(cue, offset, out_mono, CHUNK_SAMPLES);
+        if (n == 0) return true;
+        const uint32_t goal = atomic_load(&target_duck_permille);
+        for (size_t i = 0; i < n; ++i) {
+            out_mono[i] = apply_duck_sample(out_mono[i], cur_duck, goal);
+        }
+        if (!write_mono(speaker, out_mono, n, true)) return false;
+        offset += n;
+    }
+    return false;
+}
+
 static void play_buffer(esp_codec_dev_handle_t speaker,
                         const int16_t *samples,
                         size_t sample_count,
                         bool is_speech,
                         bool loop_until_stopped)
 {
-    static int16_t out_mono[CHUNK_SAMPLES];
     esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
 
     uint32_t cur_duck = atomic_load(&target_duck_permille);
@@ -198,7 +219,7 @@ static void play_buffer(esp_codec_dev_handle_t speaker,
             if (is_speech && visual_started && !atomic_load(&stop_requested)) {
                 update_levels_from_chunk(out_mono, chunk);
             }
-            if (!write_mono(speaker, out_mono, chunk)) {
+            if (!write_mono(speaker, out_mono, chunk, false)) {
                 if (!atomic_load(&stop_requested)) ESP_LOGW(tag, "Speaker write interrupted");
                 loop_until_stopped = false;
                 break;
@@ -218,7 +239,7 @@ static void play_buffer(esp_codec_dev_handle_t speaker,
     }
     const int tail_chunks = atomic_load(&fast_barge_flush) ? 1 : TAIL_SILENCE_CHUNKS;
     for (int t = 0; t < tail_chunks; ++t) {
-        (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES);
+        (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES, false);
     }
 }
 
@@ -253,8 +274,10 @@ static void mark_stream_inactive(uint32_t token)
 static void play_stream(esp_codec_dev_handle_t speaker,
                         uint32_t token,
                         size_t prebuffer_bytes,
-                        uint32_t voice_stream_id)
+                        uint32_t voice_stream_id,
+                        uint32_t voice_turn)
 {
+    static uint32_t last_cued_turn;
     const bool count_voice_samples = (voice_stream_id != 0);
     const int64_t deadline_us = esp_timer_get_time() + 2000000;
     const TickType_t delay = pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1;
@@ -277,7 +300,6 @@ static void play_stream(esp_codec_dev_handle_t speaker,
     esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
 
     static int16_t mono[CHUNK_SAMPLES];
-    static int16_t out_mono[CHUNK_SAMPLES];
 
     /* Never trim leading samples on WSS voice streams: preserves initial unvoiced consonants
      * and keeps DAC playedMs 1:1 aligned with server audioOffsetMs timeline! */
@@ -311,7 +333,7 @@ static void play_stream(esp_codec_dev_handle_t speaker,
                 portEXIT_CRITICAL(&progress_lock);
                 rebuffering = count_voice_samples;
             }
-            if (!write_mono(speaker, silence_mono, CHUNK_SAMPLES)) break;
+            if (!write_mono(speaker, silence_mono, CHUNK_SAMPLES, false)) break;
             portENTER_CRITICAL(&progress_lock);
             stats.inserted_silence_ms += 20;
             portEXIT_CRITICAL(&progress_lock);
@@ -319,6 +341,14 @@ static void play_stream(esp_codec_dev_handle_t speaker,
         }
         rebuffering = false;
         stall_count = 0;
+
+        /* Wait for real downlink data, even on a short EOF or prebuffer timeout.
+         * Keep the first PCM chunk intact in mono. Only its subsequent DAC write
+         * advances playedMs, so an interruption during the prefix reports zero. */
+        if (count_voice_samples && voice_turn != last_cued_turn) {
+            last_cued_turn = voice_turn;
+            if (!play_earcon(speaker, NEARIC_EARCON_REPLY, &cur_duck)) break;
+        }
 
         size_t samples = got_bytes / 2;
         size_t start = 0;
@@ -349,7 +379,7 @@ static void play_stream(esp_codec_dev_handle_t speaker,
         if (visual_started && !atomic_load(&stop_requested)) {
             update_levels_from_chunk(out_mono, play_n);
         }
-        if (!write_mono(speaker, out_mono, play_n)) {
+        if (!write_mono(speaker, out_mono, play_n, false)) {
             if (!atomic_load(&stop_requested)) ESP_LOGW(tag, "Speaker stream write interrupted");
             break;
         }
@@ -369,7 +399,7 @@ static void play_stream(esp_codec_dev_handle_t speaker,
      * auto_clear keeps the output silent afterwards. */
     const int tail_chunks = atomic_load(&fast_barge_flush) ? 1 : TAIL_SILENCE_CHUNKS;
     for (int t = 0; t < tail_chunks; ++t) {
-        (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES);
+        (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES, false);
     }
     mark_stream_inactive(token);
 }
@@ -383,11 +413,12 @@ static void audio_worker(void *arg)
         while (true) {
             uint8_t *buf = NULL;
             size_t len = 0;
-            bool is_speech = false;
+            clip_kind_t clip = CLIP_NONE;
             bool loop_clip = false;
             uint32_t next_stream = 0;
             size_t prebuf = STREAM_PREBUFFER_BYTES;
             uint32_t voice_stream_id = 0;
+            uint32_t voice_turn = 0;
 
             xSemaphoreTake(queue_lock, portMAX_DELAY);
             if (stream_active && stream_generation != handled_stream_gen) {
@@ -395,41 +426,47 @@ static void audio_worker(void *arg)
                 handled_stream_gen = next_stream;
                 prebuf = stream_prebuffer_target;
                 voice_stream_id = active_voice_stream_id;
-            } else if (pending_pcm != NULL) {
+                voice_turn = active_voice_turn;
+            } else if (pending_clip != CLIP_NONE) {
                 buf = pending_pcm;
                 len = pending_bytes;
-                is_speech = pending_is_speech;
+                clip = pending_clip;
                 loop_clip = pending_loop;
                 pending_pcm = NULL;
                 pending_bytes = 0;
-                pending_is_speech = false;
+                pending_clip = CLIP_NONE;
                 pending_loop = false;
+            }
+            if (next_stream || clip != CLIP_NONE) {
+                /* A concurrent flush after dequeue must not be undone by this worker. */
+                atomic_store(&stop_requested, false);
+                atomic_store(&fast_barge_flush, false);
             }
             xSemaphoreGive(queue_lock);
 
             esp_codec_dev_handle_t speaker = (esp_codec_dev_handle_t)nearic_audio_volume_speaker_handle();
             if (next_stream != 0) {
                 if (speaker != NULL) {
-                    atomic_store(&stop_requested, false);
-                    atomic_store(&fast_barge_flush, false);
-                    play_stream(speaker, next_stream, prebuf, voice_stream_id);
+                    play_stream(speaker, next_stream, prebuf, voice_stream_id, voice_turn);
                     atomic_store(&playing_now, false);
                 } else {
                     mark_stream_inactive(next_stream);
                 }
                 continue;
             }
-            if (buf == NULL || len < 2) {
-                free(buf);
-                break;
-            }
+            if (clip == CLIP_NONE) break;
             if (speaker == NULL) {
                 free(buf);
                 break;
             }
-            atomic_store(&stop_requested, false);
-            atomic_store(&fast_barge_flush, false);
-            play_buffer(speaker, (const int16_t *)buf, len / 2, is_speech, loop_clip);
+            if (clip == CLIP_LISTEN) {
+                esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
+                uint32_t cur_duck = atomic_load(&target_duck_permille);
+                (void)play_earcon(speaker, NEARIC_EARCON_LISTEN, &cur_duck);
+                (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES, false);
+            } else {
+                play_buffer(speaker, (const int16_t *)buf, len / 2, clip == CLIP_SPEECH, loop_clip);
+            }
             atomic_store(&playing_now, false);
             free(buf);
         }
@@ -466,9 +503,10 @@ esp_err_t nearic_audio_player_init(void)
     return ESP_OK;
 }
 
-static void enqueue_pcm(uint8_t *pcm_bytes, size_t byte_len, bool is_speech, bool loop_until_stopped)
+static void enqueue_pcm(uint8_t *pcm_bytes, size_t byte_len, clip_kind_t clip, bool loop_until_stopped)
 {
-    if (pcm_bytes == NULL || byte_len < 2 || queue_lock == NULL || audio_task == NULL) {
+    if ((clip != CLIP_LISTEN && (pcm_bytes == NULL || byte_len < 2)) ||
+        queue_lock == NULL || audio_task == NULL) {
         free(pcm_bytes);
         return;
     }
@@ -483,11 +521,11 @@ static void enqueue_pcm(uint8_t *pcm_bytes, size_t byte_len, bool is_speech, boo
     free(pending_pcm);
     pending_pcm = pcm_bytes;
     pending_bytes = byte_len & ~(size_t)1;
-    pending_is_speech = is_speech;
+    pending_clip = clip;
     pending_loop = loop_until_stopped;
     atomic_store(&target_duck_permille, 1000);
     atomic_store(&stop_requested, true);
-    if (!is_speech) {
+    if (clip != CLIP_SPEECH) {
         atomic_store(&playing_now, false);
         clear_levels();
     }
@@ -497,15 +535,20 @@ static void enqueue_pcm(uint8_t *pcm_bytes, size_t byte_len, bool is_speech, boo
 
 void nearic_audio_player_play_pcm(uint8_t *pcm_bytes, size_t byte_len)
 {
-    enqueue_pcm(pcm_bytes, byte_len, true, false);
+    enqueue_pcm(pcm_bytes, byte_len, CLIP_SPEECH, false);
 }
 
 void nearic_audio_player_play_wait_clip(uint8_t *pcm_bytes, size_t byte_len, bool loop_until_stopped)
 {
-    enqueue_pcm(pcm_bytes, byte_len, false, loop_until_stopped);
+    enqueue_pcm(pcm_bytes, byte_len, CLIP_LOCAL, loop_until_stopped);
 }
 
-static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_stream_id)
+void nearic_audio_player_play_listen_earcon(void)
+{
+    enqueue_pcm(NULL, 0, CLIP_LISTEN, false);
+}
+
+static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_stream_id, uint32_t voice_turn)
 {
     if (queue_lock == NULL || audio_task == NULL || stream_ring == NULL) {
         return 0;
@@ -514,7 +557,7 @@ static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_
     free(pending_pcm);
     pending_pcm = NULL;
     pending_bytes = 0;
-    pending_is_speech = false;
+    pending_clip = CLIP_NONE;
     pending_loop = false;
     ++stream_generation;
     if (stream_generation == 0) {
@@ -522,6 +565,7 @@ static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_
     }
     const uint32_t token = stream_generation;
     active_voice_stream_id = playback_stream_id;
+    active_voice_turn = voice_turn;
     voice_wait_left = STREAM_WRITE_WAIT_TICKS;
     stream_prebuffer_target = prebuffer_bytes;
     ring_read = 0;
@@ -543,13 +587,13 @@ static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_
 
 uint32_t nearic_audio_player_stream_begin(void)
 {
-    return begin_stream_internal(STREAM_PREBUFFER_BYTES, 0);
+    return begin_stream_internal(STREAM_PREBUFFER_BYTES, 0, 0);
 }
 
-uint32_t nearic_audio_player_voice_stream_begin(uint32_t playback_stream_id)
+uint32_t nearic_audio_player_voice_stream_begin(uint32_t playback_stream_id, uint32_t turn_generation)
 {
     return begin_stream_internal(VOICE_STREAM_PREBUFFER_BYTES,
-                                 playback_stream_id == 0 ? 1U : playback_stream_id);
+                                 playback_stream_id == 0 ? 1U : playback_stream_id, turn_generation);
 }
 
 bool nearic_audio_player_stream_write(uint32_t token, const uint8_t *pcm_bytes, size_t byte_len)
@@ -661,7 +705,7 @@ uint32_t nearic_audio_player_flush_barge_in(uint32_t *out_playback_stream_id)
     free(pending_pcm);
     pending_pcm = NULL;
     pending_bytes = 0;
-    pending_is_speech = false;
+    pending_clip = CLIP_NONE;
     pending_loop = false;
     atomic_store(&stop_requested, true);
     atomic_store(&playing_now, false);
@@ -717,7 +761,7 @@ void nearic_audio_player_play_chime(nearic_chime_t chime)
         add_tone(pcm, samples, samples / 2, samples / 2, 587.33f, 0.55f);
         break;
     }
-    enqueue_pcm((uint8_t *)pcm, bytes, false, false);
+    enqueue_pcm((uint8_t *)pcm, bytes, CLIP_LOCAL, false);
 }
 
 void nearic_audio_player_stop(void)

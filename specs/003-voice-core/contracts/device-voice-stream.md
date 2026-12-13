@@ -105,6 +105,10 @@
 - **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
 - **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 700 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `700 мс` до `WaitingClip`.
 
+Локальные сигналы диктовки и ответа не требуют сообщений WSS. В `playedMs` и
+`interrupted.playedMs` входят только отсчёты ответа. До начала речи, включая
+сигнал и паузу, позиция равна нулю.
+
 ### 3.5. Завершение ввода и диагностика (`BOX -> Service`)
 
 При повторном касании в `listen` устройство ставит `voice.turn.audio_end` с `turnId`

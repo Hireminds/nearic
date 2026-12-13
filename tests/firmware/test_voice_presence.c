@@ -34,6 +34,7 @@ int main(void)
     assert(nearic_presence_allow_uplink(&sm));
     assert(sm.turn.trigger_source == NEARIC_VOICE_TRIGGER_WAKE_WORD);
     assert(sm.turn.preroll_ms == 500);
+    assert(nearic_presence_cue_listen(&sm, true));
     assert(nearic_presence_to_hero_mode(&sm) == NEARIC_DEMO_MODE_LISTEN);
 
     /* 4. Fast reply (< 700 ms): EOU at t=1000 ms, first downlink frame at t=1350 ms -> NO WaitingClip! */
@@ -67,10 +68,13 @@ int main(void)
     assert(sm.ota_locked);
     assert(!nearic_presence_allow_uplink(&sm));
 
+    assert(!nearic_presence_cue_listen(&sm, false));
     /* Follow-up speech at t=9000 ms (within 8000 ms window) starts new turn WITHOUT wake word! */
     assert(nearic_presence_on_followup_speech(&sm, "22222222-2222-4222-8222-222222222222", 500));
     assert(sm.state == NEARIC_PRESENCE_LISTEN);
     assert(sm.turn.trigger_source == NEARIC_VOICE_TRIGGER_FOLLOW_UP);
+    assert(!nearic_presence_cue_listen(&sm, false));
+    assert(nearic_presence_cue_listen(&sm, true)); /* Explicit spotter hit inside the same window. */
 
     /* 7. Slow agent reasoning (>= 700 ms): WaitingClip fires at exact 700 ms, then preempts on audio! */
     assert(nearic_presence_on_eou(&sm, 700, 10000));
@@ -92,6 +96,7 @@ int main(void)
     assert(nearic_presence_on_barge_in(&sm, "33333333-3333-4333-8333-333333333333", 2160, 500));
     assert(sm.state == NEARIC_PRESENCE_LISTEN);
     assert(sm.turn.trigger_source == NEARIC_VOICE_TRIGGER_BARGE_IN);
+    assert(nearic_presence_cue_listen(&sm, true));
     assert(sm.turn.interrupted_stream_id == 8);
     assert(sm.turn.interrupted_at_ms == 2160);
     /* Stale packets from old stream 8 must be rejected immediately! */
@@ -113,13 +118,18 @@ int main(void)
     bool started = false, ended = false, stopped = false;
     nearic_presence_on_tap(&sm, "44444444-4444-4444-8444-444444444444", 200, 30000, &started, &ended, &stopped);
     assert(started && sm.state == NEARIC_PRESENCE_LISTEN && sm.turn.trigger_source == NEARIC_VOICE_TRIGGER_TAP_TO_TALK);
+    assert(nearic_presence_cue_listen(&sm, false));
     nearic_presence_on_tap(&sm, NULL, 0, 31500, &started, &ended, &stopped);
     assert(ended && sm.state == NEARIC_PRESENCE_WORK);
+    assert(!nearic_presence_cue_listen(&sm, false));
 
     /* 11. Non-final voice_progress playback (final=false) returns SPEAK -> WORK instead of closing the turn! */
     assert(nearic_presence_set_activation_mode(&sm, NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP));
     assert(nearic_presence_on_playback_audio_start_ex(&sm, 21, false, &stop_wait));
     assert(sm.state == NEARIC_PRESENCE_SPEAK && !sm.turn.playback_is_final);
+    nearic_presence_sm_t tap_stop = sm;
+    nearic_presence_on_tap(&tap_stop, NULL, 0, 32000, &started, &ended, &stopped);
+    assert(stopped && !started && !nearic_presence_cue_listen(&tap_stop, false));
     assert(nearic_presence_on_playback_finished(&sm, 21, 900, 32500));
     assert(sm.state == NEARIC_PRESENCE_WORK && sm.ota_locked);
     assert(sm.turn.outcome == NEARIC_TURN_OUTCOME_IN_PROGRESS);
@@ -127,6 +137,7 @@ int main(void)
     /* 12. Mid-work wake word enters LISTEN with BARGE_IN trigger; VoiceBar cancel_turn returns cleanly to SLEEP! */
     assert(nearic_presence_on_midwork_wake(&sm, "55555555-5555-4555-8555-555555555555", 500));
     assert(sm.state == NEARIC_PRESENCE_LISTEN && sm.turn.trigger_source == NEARIC_VOICE_TRIGGER_BARGE_IN);
+    assert(nearic_presence_cue_listen(&sm, true));
     assert(nearic_presence_cancel_turn(&sm));
     assert(sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
 

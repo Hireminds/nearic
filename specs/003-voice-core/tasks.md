@@ -98,6 +98,10 @@
 
 - [x] T007 [US4] **Встроить локальные клипы реакции ожидания по таймеру `700 мс` и синхронизировать 3D-персонажа, `VoiceBar` и индикацию `offline`.** Создать `firmware/main/voice_waiting_clips.h` и `firmware/main/voice_waiting_clips.c`, подключить таймер `700 мс` в `firmware/main/voice_presence.c` и синхронизацию поз/амплитуды/громкости в `firmware/main/hero_player.c`, `firmware/main/demo_ui.c` и `firmware/main/main.c` согласно `data-model.md` для `WaitingClip.clipId`, `WaitingClip.sampleRateHz`, `WaitingClip.durationMs`, `WaitingClip.loopable`, `PresenceStateMachine.waitCueDelayMs`.
 
+### T010
+
+- [x] T010 [US1] [US4] **Добавить сигналы начала диктовки и ответа по FR-014.** После T004, T006 и T007 реализовать синтез в `firmware/main/voice_earcon.c`, запуск в `firmware/main/voice_stream_client.c` и вывод с опорой AEC в `firmware/main/audio_player.c` и `firmware/main/audio_duplex.c`. Сохранить правила `data-model.md` для `VoiceTurnState.triggerSource`, `VoiceTurnState.turnId` и `VoiceTurnState.playedMs`. Проверить форму сигналов, переходы и непрерывность PCM в `tests/firmware/`, описать проверку SC-006 в `quickstart.md`.
+
 **Checkpoint**: Все 4 пользовательские истории работают совместно с 3D-героем в рамках бюджета PSRAM (`~3,2 МиБ / 16 МиБ`).
 
 ---

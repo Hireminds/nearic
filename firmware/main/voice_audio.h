@@ -29,7 +29,8 @@ static inline uint32_t nearic_signal_rms(nearic_signal_energy_t energy, uint64_t
 /* BOX-3B ES7210 I2S STD DMA halfwords: MIC3 (ref), MIC1, MIC4 (unused), MIC2.
  * Measure the original slots before replacing a missing reference or packing MR. */
 static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_ref, int16_t *mr_2ch,
-                                            size_t n, unsigned *silent_blocks, nearic_signal_energy_t raw[4])
+                                            size_t n, bool earcon, unsigned *silent_blocks,
+                                            nearic_signal_energy_t raw[4])
 {
     uint32_t sw_peak = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -45,9 +46,12 @@ static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_r
     } else if (*silent_blocks < 5) {
         ++*silent_blocks;
     }
-    if (*silent_blocks == 5 || mr_2ch != NULL) {
+    /* Five feed blocks can outlast the entire earcon. Prefer a live MIC3,
+     * but supply the known local reference immediately on a silent slot. */
+    const bool use_sw = *silent_blocks == 5 || (earcon && raw[0].peak <= 32 && sw_peak > 0);
+    if (use_sw || mr_2ch != NULL) {
         for (size_t i = 0; i < n; ++i) {
-            if (*silent_blocks == 5) rx_4ch[i * 4U] = sw_ref[i];
+            if (use_sw) rx_4ch[i * 4U] = sw_ref[i];
             if (mr_2ch != NULL) {
                 mr_2ch[i * 2U] = rx_4ch[i * 4U + 1U];
                 mr_2ch[i * 2U + 1U] = rx_4ch[i * 4U];

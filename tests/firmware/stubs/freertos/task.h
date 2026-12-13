@@ -11,3 +11,8 @@ int xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void 
                 unsigned priority, TaskHandle_t *task);
 uint32_t ulTaskNotifyTake(int clear, TickType_t delay);
 void xTaskNotifyGive(TaskHandle_t task);
+
+TickType_t xTaskGetTickCount(void);
+void vTaskDelay(TickType_t ticks);
+int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
+                            unsigned priority, TaskHandle_t *task, int core);

@@ -86,11 +86,12 @@ static size_t ref_read;
 static size_t ref_write;
 static size_t ref_used;
 static unsigned ref_generation;
+static size_t ref_earcon_left; /* Distance from ref_read to the end of a queued earcon. */
 
 void nearic_audio_duplex_reset_playback_ref(void)
 {
     portENTER_CRITICAL(&ref_lock);
-    ref_read = ref_write = ref_used = 0;
+    ref_read = ref_write = ref_used = ref_earcon_left = 0;
     ++ref_generation;
     portEXIT_CRITICAL(&ref_lock);
 }
@@ -122,7 +123,7 @@ static void update_mic_levels(const int16_t samples[DUPLEX_OUT_FRAME_SAMPLES], n
     portEXIT_CRITICAL(&mic_level_lock);
 }
 
-void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t sample_count)
+void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t sample_count, bool earcon)
 {
     if (mono_samples == NULL || sample_count == 0 || !atomic_load(&duplex_running) || ref_ring == NULL) {
         return;
@@ -135,14 +136,18 @@ void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t s
             ++ref_used;
         } else {
             ref_read = (ref_read + 1U) % REF_RING_SAMPLES;
+            if (ref_earcon_left) --ref_earcon_left;
         }
     }
+    if (earcon) ref_earcon_left = ref_used;
     portEXIT_CRITICAL(&ref_lock);
 }
 
-static unsigned pop_playback_ref(int16_t *dst, size_t count)
+static unsigned pop_playback_ref(int16_t *dst, size_t count, bool *earcon)
 {
     portENTER_CRITICAL(&ref_lock);
+    *earcon = ref_earcon_left > 0;
+    ref_earcon_left = ref_earcon_left > count ? ref_earcon_left - count : 0;
     for (size_t i = 0; i < count; ++i) {
         if (ref_ring != NULL && ref_used > 0) {
             dst[i] = ref_ring[ref_read];
@@ -177,11 +182,12 @@ static void duplex_feed_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        const unsigned current = pop_playback_ref(sw_ref, n);
+        bool earcon;
+        const unsigned current = pop_playback_ref(sw_ref, n, &earcon);
         if (current != generation) silent_blocks = 0;
         generation = current;
         nearic_signal_energy_t raw[4] = {0};
-        nearic_prepare_afe_block(rx_4ch, sw_ref, mr_2ch, n, &silent_blocks, raw);
+        nearic_prepare_afe_block(rx_4ch, sw_ref, mr_2ch, n, earcon, &silent_blocks, raw);
         const int fed = afe_iface->feed(afe_data, mr_2ch != NULL ? mr_2ch : rx_4ch);
         portENTER_CRITICAL(&stats_lock);
         for (size_t i = 0; i < 4; ++i) merge_energy(&stats.raw[i], raw[i]);
