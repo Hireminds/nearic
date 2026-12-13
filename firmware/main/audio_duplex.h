@@ -22,7 +22,7 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
 bool nearic_audio_duplex_is_running(void);
 
 /* Push synchronous 16 kHz mono DAC reference samples from audio_player into AEC reference ring. */
-void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t sample_count);
+void nearic_audio_duplex_push_playback_ref(const int16_t *mono_samples, size_t sample_count, bool earcon);
 
 /* Latest 9-bar VoiceBar amplitude snapshot computed from clean user speech. */
 void nearic_audio_duplex_get_mic_levels(uint8_t out_levels[9]);

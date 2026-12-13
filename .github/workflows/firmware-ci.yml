@@ -71,6 +71,10 @@ jobs:
           "$RUNNER_TEMP/nearic-station-measurement-test"
           cc "${flags[@]}" tests/firmware/test_voice_audio.c -lm -o "$RUNNER_TEMP/nearic-voice-audio-test"
           "$RUNNER_TEMP/nearic-voice-audio-test"
+          cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_voice_earcons.c \
+            firmware/main/audio_player.c firmware/main/voice_earcon.c \
+            -lm -o "$RUNNER_TEMP/nearic-voice-earcons-test"
+          "$RUNNER_TEMP/nearic-voice-earcons-test"
           cc "${flags[@]}" -I tests/firmware/stubs \
             tests/firmware/test_voice_preroll.c firmware/main/voice_preroll.c \
             -o "$RUNNER_TEMP/nearic-voice-preroll-test"

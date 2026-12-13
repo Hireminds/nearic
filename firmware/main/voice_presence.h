@@ -96,6 +96,9 @@ void nearic_presence_set_wss_connected(nearic_presence_sm_t *sm, bool connected)
 /* Privacy guard (FR-001): returns true ONLY when mic frames are allowed onto WSS. */
 bool nearic_presence_allow_uplink(const nearic_presence_sm_t *sm);
 
+/* Called only on a successful turn start. A follow-up can also be an explicit wake. */
+bool nearic_presence_cue_listen(const nearic_presence_sm_t *sm, bool spotter_hit);
+
 /* Wake word spotter hit in sleep -> enters listen with >= 500 ms pre-roll. */
 bool nearic_presence_on_wake_word(nearic_presence_sm_t *sm,
                                   const char *turn_id,
