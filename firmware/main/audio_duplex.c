@@ -172,6 +172,9 @@ static void duplex_feed_task(void *arg)
     int16_t *mr_2ch = afe_input_channels == 2 ? sw_ref + n : NULL;
     unsigned silent_blocks = 0, generation = 0;
     bool mic3_proven = false;
+    nearic_mic_recovery_t recovery = {
+        .settle_blocks = nearic_audio_volume_mic_init_deferred() ? 2U : 0U,
+    };
     atomic_store(&feed_alive, true);
     while (atomic_load(&duplex_running)) {
         const int read_bytes = (int)(n * 4U * sizeof(int16_t));
@@ -183,6 +186,7 @@ static void duplex_feed_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        const bool hw_muted = nearic_audio_volume_is_hw_muted();
         bool earcon;
         const unsigned current = pop_playback_ref(sw_ref, n, &earcon);
         if (current != generation) silent_blocks = 0;
@@ -196,6 +200,13 @@ static void duplex_feed_task(void *arg)
         ++stats.rx_frames;
         if (fed <= 0) ++stats.afe_errors;
         portEXIT_CRITICAL(&stats_lock);
+
+        if (nearic_mic_recovery_step(&recovery, hw_muted, raw)) {
+            if (nearic_audio_volume_recover_microphone() == ESP_OK) {
+                mic3_proven = false;
+                silent_blocks = 0;
+            }
+        }
     }
 
     atomic_store(&feed_alive, false);
@@ -335,12 +346,12 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
         duplex_feed_task, "nearic_afe_in", FEED_STACK_BYTES, feed_buffer, tskIDLE_PRIORITY + 6, &feed_handle, 1);
     BaseType_t fetch_ok = pdFAIL;
     if (feed_ok == pdPASS) {
-        fetch_ok = xTaskCreatePinnedToCore(
-            duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1);
+        fetch_ok = xTaskCreatePinnedToCoreWithCaps(
+            duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (fetch_ok != pdPASS) {
-            fetch_ok = xTaskCreatePinnedToCoreWithCaps(
-                duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1,
-                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            fetch_ok = xTaskCreatePinnedToCore(
+                duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1);
         }
     }
     if (fetch_ok != pdPASS) {

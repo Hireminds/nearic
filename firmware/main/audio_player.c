@@ -452,6 +452,11 @@ static void audio_worker(void *arg)
             xSemaphoreGive(queue_lock);
 
             esp_codec_dev_handle_t speaker = (esp_codec_dev_handle_t)nearic_audio_volume_speaker_handle();
+            /* Restoring zero volume writes NVS. Keep it on this internal stack,
+             * outside queue_lock and off the PSRAM-backed AFE callback. */
+            if (speaker && (clip == CLIP_LISTEN || voice_stream_id != 0) && nearic_audio_volume_level() == 0U) {
+                (void)nearic_audio_volume_adjust(20);
+            }
             if (next_stream != 0) {
                 if (speaker != NULL) {
                     play_stream(speaker, next_stream, prebuf, voice_stream_id, voice_turn);

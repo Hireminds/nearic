@@ -71,6 +71,10 @@ jobs:
           "$RUNNER_TEMP/nearic-station-measurement-test"
           cc "${flags[@]}" tests/firmware/test_voice_audio.c -lm -o "$RUNNER_TEMP/nearic-voice-audio-test"
           "$RUNNER_TEMP/nearic-voice-audio-test"
+          cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_audio_duplex.c \
+            firmware/main/audio_duplex.c -lm -o "$RUNNER_TEMP/nearic-audio-duplex-test"
+          "$RUNNER_TEMP/nearic-audio-duplex-test"
+          "$RUNNER_TEMP/nearic-audio-duplex-test" --fail-psram
           cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_voice_earcons.c \
             firmware/main/audio_player.c firmware/main/voice_earcon.c \
             -lm -o "$RUNNER_TEMP/nearic-voice-earcons-test"
@@ -101,6 +105,7 @@ jobs:
             firmware/main/wake_word_store.c "$cjson_dir/cJSON.c" \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-client-test"
           "$RUNNER_TEMP/nearic-voice-stream-client-test"
+          "$RUNNER_TEMP/nearic-voice-stream-client-test" --fail-psram
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
             tests/firmware/test_wake_spotter.c firmware/main/wake_spotter.c \
             firmware/main/wake_word_store.c \

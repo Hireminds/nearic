@@ -248,6 +248,7 @@ static esp_err_t set_radio_mode(wifi_mode_t mode)
     esp_err_t error = esp_wifi_set_mode(mode);
     if (error == ESP_OK) {
         radio_mode = mode;
+        (void)esp_wifi_set_ps(WIFI_PS_NONE);
     }
     return error;
 }
@@ -301,6 +302,7 @@ static esp_err_t start_radio(void)
     if (error != ESP_OK) {
         return error;
     }
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
     radio_running = true;
     EventBits_t started = WIFI_STATION_STARTED;
     if (radio_mode == WIFI_MODE_APSTA) {
@@ -549,6 +551,7 @@ static esp_err_t init_wifi(wifi_config_t *config)
 
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_wifi_init(&init), "nearic_wifi", "Initialize Wi-Fi");
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
     ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), "nearic_wifi", "Set Wi-Fi storage");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START,
                                                    network_event, NULL),

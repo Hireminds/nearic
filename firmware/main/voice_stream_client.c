@@ -29,7 +29,7 @@
 #define VOICE_RECONNECT_MIN_MS 500
 #define VOICE_RECONNECT_MAX_MS 10000
 #define VOICE_PING_INTERVAL_SEC 15
-#define VOICE_PONG_TIMEOUT_SEC 5
+#define VOICE_PONG_TIMEOUT_SEC 12
 #define VOICE_PROGRESS_REPORT_MS 200
 #define VOICE_FOLLOWUP_SPEECH_FRAMES 3U  /* 60 ms post-AEC speech onset continues dialogue in follow-up */
 
@@ -91,6 +91,7 @@ static size_t g_tx_count;
 
 /* Producer side, protected by voice_lock. Diagnostics never count themselves. */
 static uint32_t turn_generation, tx_attempts, downlink_frames;
+static uint32_t ws_connects;
 /* A repeated playback.start may reopen diagnostics for the same turnId. */
 static uint32_t reply_turn;
 static bool turn_active;
@@ -153,13 +154,6 @@ static void generate_uuid_v4(char out_uuid[37])
              "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
              b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
-}
-
-static void ensure_audible_volume_on_turn_start(void)
-{
-    if (nearic_audio_volume_available() && nearic_audio_volume_level() == 0U) {
-        (void)nearic_audio_volume_adjust(20);
-    }
 }
 
 static void purge_unsent_tx_pcm(void)
@@ -333,6 +327,8 @@ static void report_turn_locked(nearic_voice_diag_event_t event, bool spotter_hit
     const nearic_audio_player_stats_t playback = nearic_audio_player_take_diag_stats(false);
     nearic_voice_diag_t diag = {
         .event = event,
+        .hw_muted = nearic_audio_volume_is_hw_muted(),
+        .mic_recoveries = nearic_audio_volume_mic_recoveries(),
         .trigger = g_presence.turn.trigger_source,
         .clean_rms = capture.clean_rms,
         .clean_peak = capture.clean_peak,
@@ -458,8 +454,7 @@ static uint32_t transmit_turn_start_and_preroll_locked(bool spotter_hit)
 static void cue_listen(uint32_t generation)
 {
     if (!generation) return;
-    ensure_audible_volume_on_turn_start();
-    /* Volume/NVS can take time. Never replace a newer turn or an incoming reply. */
+    /* Never replace a newer turn or an incoming reply. */
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     if (generation == turn_generation && g_presence.state == NEARIC_PRESENCE_LISTEN) {
         nearic_audio_player_play_listen_earcon();
@@ -789,7 +784,6 @@ static void apply_server_json_effects(const server_json_effects_t *fx)
         nearic_audio_player_stream_end(fx->end_stream_token, true);
     }
     if (fx->begin_voice_stream_id != 0) {
-        ensure_audible_volume_on_turn_start();
         xSemaphoreTake(voice_lock, portMAX_DELAY);
         if (active_downlink_stream_id == fx->begin_voice_stream_id) {
             active_player_token = nearic_audio_player_voice_stream_begin(fx->begin_voice_stream_id, reply_turn);
@@ -889,6 +883,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         active_frag_opcode = 0;
 
         xSemaphoreTake(voice_lock, portMAX_DELAY);
+        ++ws_connects;
         ws_backoff_ms = VOICE_RECONNECT_MIN_MS;
         if (ws_client != NULL) {
             (void)esp_websocket_client_set_reconnect_timeout(ws_client, ws_backoff_ms);
@@ -906,6 +901,9 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         const nearic_audio_duplex_metadata_t meta = nearic_audio_duplex_get_metadata();
         enqueue_diag_locked((nearic_voice_diag_t){
             .event = NEARIC_VOICE_DIAG_BOOT,
+            .hw_muted = nearic_audio_volume_is_hw_muted(),
+            .mic_recoveries = nearic_audio_volume_mic_recoveries(),
+            .ws_connects = ws_connects,
             .fw = esp_app_get_description()->version,
             .tick_hz = CONFIG_FREERTOS_HZ,
             .afe_format = meta.afe_format,
@@ -1168,7 +1166,7 @@ static void manage_ws_lifecycle(void)
             .transport = WEBSOCKET_TRANSPORT_OVER_SSL,
             .cert_pem = ca_snapshot,
             .headers = ws_auth_header,
-            .buffer_size = 2048,
+            .buffer_size = 4096,
             .task_stack = 8192,
             .task_prio = tskIDLE_PRIORITY + 4,
             .ping_interval_sec = VOICE_PING_INTERVAL_SEC,
@@ -1316,12 +1314,12 @@ esp_err_t nearic_voice_stream_client_init(void)
         }
     }
 
-    BaseType_t tx_ok = xTaskCreatePinnedToCore(
-        voice_ws_tx_worker, "nearic_voice_tx", 6144, NULL, tskIDLE_PRIORITY + 5, &ws_tx_task, 0);
+    BaseType_t tx_ok = xTaskCreatePinnedToCoreWithCaps(
+        voice_ws_tx_worker, "nearic_voice_tx", 6144, NULL, tskIDLE_PRIORITY + 5, &ws_tx_task, 0,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (tx_ok != pdPASS) {
-        tx_ok = xTaskCreatePinnedToCoreWithCaps(
-            voice_ws_tx_worker, "nearic_voice_tx", 6144, NULL, tskIDLE_PRIORITY + 5, &ws_tx_task, 0,
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        tx_ok = xTaskCreatePinnedToCore(
+            voice_ws_tx_worker, "nearic_voice_tx", 6144, NULL, tskIDLE_PRIORITY + 5, &ws_tx_task, 0);
     }
     if (tx_ok != pdPASS) {
         record_init_status("failed", "tx_task", ESP_ERR_NO_MEM);

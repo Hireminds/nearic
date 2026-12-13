@@ -6,7 +6,7 @@
 
 - **Endpoint**: `wss://<service-host>/device/v1/voice/stream`
 - **Аутентификация**: существующий отзываемый токен доступа устройства из `device_access` (`Authorization: Bearer <deviceAccessToken>`) с проверкой серверного TLS-сертификата и синхронизированных часов (`clock_sync`). Устройство никогда не хранит и не получает ключи провайдеров STT/TTS или токены агента.
-- **Keepalive и восстановление**: WebSocket `ping/pong` каждые `15 с`; при отсутствии `pong` более `5 с` соединение закрывается, автомат переходит в `offline` и запускает экспоненциальный переподъём `500 мс .. 10 с` с джиттером.
+- **Keepalive и восстановление**: WebSocket `ping/pong` каждые `15 с`; при отсутствии `pong` более `12 с` соединение закрывается, автомат переходит в `offline` и запускает экспоненциальный переподъём `500 мс .. 10 с` с джиттером.
 
 ---
 
@@ -120,19 +120,24 @@
 
 | `event` | Когда отправляется | Поля |
 |---|---|---|
-| `boot` | После `voice.hello` при каждом подключении | `fw`, `tickHz`, `afeFormat`, `afeChannels`, `freeInt`, `minFreeInt`, `resetReason`, `feedAlive`, `fetchAlive` |
-| `turn_end` | При окончании ввода и затем при завершении или отмене хода | `turnId`, `trigger`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `vadFrames`, `rxFrames`, `rxErrors`, `txSent`, `txDropped`, `txErrors`, `downlinkFrames`, `ringUnderruns`, `insertedSilenceMs`, `dacWriteErrors` |
+| `boot` | После `voice.hello` при каждом подключении | `fw`, `tickHz`, `afeFormat`, `afeChannels`, `freeInt`, `minFreeInt`, `resetReason`, `feedAlive`, `fetchAlive`, `hwMuted`, `micRecoveries`, `wsConnects` |
+| `turn_end` | При окончании ввода и затем при завершении или отмене хода | `turnId`, `trigger`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `vadFrames`, `rxFrames`, `rxErrors`, `txSent`, `txDropped`, `txErrors`, `downlinkFrames`, `ringUnderruns`, `insertedSilenceMs`, `dacWriteErrors`, `hwMuted`, `micRecoveries` |
 | `barge_in` | При локальном перебивании по споттеру, с идентификаторами прерванного хода и потока | `turnId`, `streamId`, `reason`, `playedMs`, `vadStreak`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `ringUnderruns` |
 
 `minFreeInt` — минимум свободной внутренней памяти в байтах с загрузки,
-`resetReason` — числовой код `esp_reset_reason()`.
+`resetReason` — числовой код `esp_reset_reason()`. Счётчик `wsConnects` равен 1
+при первом подключении после загрузки и растёт на единицу при каждом
+следующем подключении WSS. Поле `hwMuted` содержит текущее логическое
+состояние аппаратного Mute. Счётчик `micRecoveries` отражает число успешных
+повторных настроек ES7210 с момента загрузки, включая отложенный старт
+после Mute. При смене хода и переподключении счётчики сохраняются.
 
 Текущая прошивка отправляет `reason: "spotter"` и `vadStreak: 0`. Значение
 `reason: "vad_streak"` с ненулевым `vadStreak` приходит только от прежних прошивок
 и остаётся допустимым при разборе.
 
-Снимки накопительные с начала хода. Значения RMS относятся к исходным слотам DMA
-до подмены опоры и к выходу AFE. `rxFrames` считает блоки DMA, `vadFrames` — кадры
+Показатели звука и передачи накапливаются с начала хода. Значения RMS
+относятся к исходным слотам DMA до подмены опоры и к выходу AFE. `rxFrames` считает блоки DMA, `vadFrames` — кадры
 речи по 20 мс, `ringUnderruns` — отдельные эпизоды опустошения буфера.
 Счётчики TX учитывают аудио и управляющие сообщения до снимка, исключая саму
 диагностику. Неполная отправка считается ошибкой, удаление из очереди — потерей.

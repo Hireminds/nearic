@@ -18,3 +18,4 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t stack_
                             unsigned priority, TaskHandle_t *task, int core);
 int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
                                     unsigned priority, TaskHandle_t *task, int core, unsigned caps);
+void vTaskDelete(TaskHandle_t task);

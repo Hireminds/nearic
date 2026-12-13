@@ -44,6 +44,8 @@ typedef struct {
     uint32_t min_free_int;
     int32_t reset_reason;
     bool feed_alive, fetch_alive;
+    bool hw_muted;
+    uint32_t mic_recoveries, ws_connects;
     char turn_id[37];
     nearic_voice_trigger_t trigger;
     uint32_t raw_rms[4], clean_rms, clean_peak;
