@@ -10,6 +10,8 @@
 #endif
 
 static bool g_stub_bound = false;
+static const uint8_t *g_bound_last_byte;
+static uint8_t g_bound_tail;
 static uint8_t g_stub_next_prob = 0;
 static int8_t g_last_window[NEARIC_SPOTTER_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS];
 
@@ -21,6 +23,9 @@ bool nearic_tflm_bind_model(const uint8_t *weights, size_t weights_len, uint8_t 
         g_stub_bound = false;
         return false;
     }
+    assert(!g_stub_bound);
+    g_bound_last_byte = &weights[weights_len - 1U];
+    g_bound_tail = weights[weights_len - 1U];
     g_stub_bound = true;
     return true;
 }
@@ -39,6 +44,9 @@ bool nearic_tflm_eval_window(const int8_t *mel_flat, size_t elem_count, uint8_t 
 
 void nearic_tflm_release(void)
 {
+    if (g_stub_bound) {
+        assert(*g_bound_last_byte == g_bound_tail);
+    }
     g_stub_bound = false;
 }
 
@@ -118,6 +126,18 @@ int main(void)
     }
     assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     assert(nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
+
+    /* The previous interpreter must be released with its original bytes intact. */
+    builtin_nearic[sizeof(builtin_nearic) - 1U] ^= 1;
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    assert(g_stub_bound && spotter.tflm_graph_ready);
+    assert(!spotter.frames_filled && !spotter.hit_streak && !spotter.cooldown_remaining);
+    store.hal.builtin_nearic_weights = NULL;
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_ERR_NOT_FOUND);
+    assert(!g_stub_bound && !spotter.tflm_graph_ready && spotter.weights_len == 0);
+    assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, &score) && score == 0);
+    store.hal.builtin_nearic_weights = builtin_nearic;
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
 
     nearic_wake_spotter_deinit(&spotter);
     assert(!g_stub_bound);
