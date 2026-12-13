@@ -139,7 +139,7 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
                                  bool speaker_active,
                                  uint8_t out_rel_q2[NEARIC_SPOTTER_MEL_BINS])
 {
-    int16_t win480[480];
+    int16_t *win480 = spotter->fft_win480;
     if (spotter->prev_pcm_valid) {
         memcpy(win480, spotter->prev_pcm, 160U * sizeof(int16_t));
     } else {
@@ -149,10 +149,10 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
     memcpy(win480 + 160U, pcm320, 320U * sizeof(int16_t));
     memcpy(spotter->prev_pcm, pcm320 + 160U, 160U * sizeof(int16_t));
 
-    float re[NEARIC_SPOTTER_FFT_N];
-    float im[NEARIC_SPOTTER_FFT_N];
-    memset(re, 0, sizeof(re));
-    memset(im, 0, sizeof(im));
+    float *re = spotter->fft_re;
+    float *im = spotter->fft_im;
+    memset(re, 0, NEARIC_SPOTTER_FFT_N * sizeof(float));
+    memset(im, 0, NEARIC_SPOTTER_FFT_N * sizeof(float));
     float prev = (float)win480[0];
     for (size_t i = 0; i < 480U; ++i) {
         const float cur = (float)win480[i];
@@ -162,7 +162,7 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
     }
     fft_512(re, im);
 
-    float power[SPOTTER_FFT_BINS];
+    float *power = spotter->fft_power;
     for (size_t k = 0; k < SPOTTER_FFT_BINS; ++k) {
         power[k] = re[k] * re[k] + im[k] * im[k] + 1e-10f;
     }

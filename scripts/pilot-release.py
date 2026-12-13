@@ -20,6 +20,7 @@ INPUTS = {"nearic.bin", "bootloader/bootloader.bin", "partition_table/partition-
 OUTPUTS = ("bootloader.bin", "partition-table.bin", "ota-data.bin", "nearic.bin", "ota.json", "flash_args")
 LIMIT = 12 * 1024 * 1024
 ROLLBACK_MARKER = b"OTA rollback qualification: rejecting the pending image"
+PILOT_PROFILE_MARKER = re.compile(rb"https://[!-~]{1,88}/box\x00")
 
 
 def read_inputs(data, version, digest, target):
@@ -72,6 +73,8 @@ def main():
         bundle = work / "signed"
         read_inputs(data, version, manifest["sha256"], build)
         image = (build / "nearic.bin").read_bytes()
+        if not PILOT_PROFILE_MARKER.search(image):
+            raise ValueError("The pinned firmware is missing an embedded pilot profile")
         if (ROLLBACK_MARKER in image) != rollback_test:
             raise ValueError("The pinned firmware does not match the selected purpose")
         dns_trace = b"send server=%s local_port=%u id=%u result=%d" in image

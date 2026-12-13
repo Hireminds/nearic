@@ -18,7 +18,7 @@
 #define DUPLEX_OUT_FRAME_SAMPLES 320 /* Exact 20 ms frame for spotter, pre-roll & WSS */
 #define REF_RING_SAMPLES 8192        /* 512 ms fallback playback reference ring (allocated in PSRAM) */
 #define FEED_STACK_BYTES 6144
-#define FETCH_STACK_BYTES 8192
+#define FETCH_STACK_BYTES 16384 /* PSRAM stack; gives ample headroom for FFT + TFLM + ESP-NN */
 
 static const char tag[] = "nearic_duplex";
 
