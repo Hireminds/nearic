@@ -104,6 +104,7 @@
 - **`Service -> BOX`: `voice.playback.start` / `voice.playback.end`** — открывает и завершает поток `downlink` с новым `playbackStreamId` (`turn_slot`). При приходе первого аудио-кадра устройство мгновенно останавливает локальный `WaitingClip` и переводит героя в `speak`.
 - **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
 - **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 700 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `700 мс` до `WaitingClip`.
+- **`Service -> BOX`** — команда `voice.turn.document_work` включает `work_keys_loop` сразу или после EOF и вывода последнего кадра текущего вступления. Вступление считается промежуточным даже при `final: true` в `voice.playback.end`.
 
 Локальные сигналы диктовки и ответа не требуют сообщений WSS. В `playedMs` и
 `interrupted.playedMs` входят только отсчёты ответа. До начала речи, включая
@@ -119,9 +120,12 @@
 
 | `event` | Когда отправляется | Поля |
 |---|---|---|
-| `boot` | После `voice.hello` при каждом подключении | `fw`, `tickHz`, `afeFormat`, `afeChannels`, `freeInt`, `feedAlive`, `fetchAlive` |
+| `boot` | После `voice.hello` при каждом подключении | `fw`, `tickHz`, `afeFormat`, `afeChannels`, `freeInt`, `minFreeInt`, `resetReason`, `feedAlive`, `fetchAlive` |
 | `turn_end` | При окончании ввода и затем при завершении или отмене хода | `turnId`, `trigger`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `vadFrames`, `rxFrames`, `rxErrors`, `txSent`, `txDropped`, `txErrors`, `downlinkFrames`, `ringUnderruns`, `insertedSilenceMs`, `dacWriteErrors` |
 | `barge_in` | При локальном перебивании по споттеру, с идентификаторами прерванного хода и потока | `turnId`, `streamId`, `reason`, `playedMs`, `vadStreak`, `rawRms0`…`rawRms3`, `cleanRms`, `cleanPeak`, `ringUnderruns` |
+
+`minFreeInt` — минимум свободной внутренней памяти в байтах с загрузки,
+`resetReason` — числовой код `esp_reset_reason()`.
 
 Текущая прошивка отправляет `reason: "spotter"` и `vadStreak: 0`. Значение
 `reason: "vad_streak"` с ненулевым `vadStreak` приходит только от прежних прошивок

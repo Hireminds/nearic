@@ -106,6 +106,10 @@
 
 - [X] T011 [US1] **Освободить внутреннюю SRAM, сделать OTA неблокирующей для интерфейса и не уводить с главного экрана при недоступном голосовом канале.** Снизить `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` до `512` в `firmware/sdkconfig.defaults`, чтобы обычные выделения больше `512` байт размещались в PSRAM, а DMA, Wi-Fi и мелкие структуры оставались во внутренней SRAM. В `firmware/main/update.c` открывать слот через `OTA_WITH_SEQUENTIAL_WRITES` вместо стирания всего слота, писать посекторно по `4 КиБ` и уступать процессор каждые `16 КиБ`, сохранив проверки размера, выравнивания, SHA-256 и подписи. В `firmware/main/service_runtime.c` закрывать голосовой `WSS` перед загрузкой образа, не открывать его повторно и не ждать долгий опрос перед активацией подготовленного образа. В `firmware/main/demo_ui.c` касание героя при доступном голосовом ядре не переключает экран сессий, даже если голосовой канал переподключается. Покрыть отключение голосового канала, блокировку активным ходом и отказ от долгого опроса в `tests/firmware/test_service_runtime.c`.
 
+### T012
+
+- [X] T012 [US1] [US4] **Добавить парные сигналы маримбы, сохранить вступление перед работой с документом и снизить нагрузку на PSRAM.** После T010 и T011 реализовать FR-010, FR-013 и FR-014 в `firmware/main/voice_earcon.c`, `firmware/main/audio_player.c`, `firmware/main/voice_stream_client.c`, `firmware/main/audio_duplex.c` и `firmware/main/voice_stream_wire.c`. Сохранить правила `data-model.md` для `PresenceStateMachine.state`, `VoiceTurnState.playbackStreamId` и `VoiceTurnState.playedMs`. Проверить сигналы, переходы и поля `boot` в `tests/firmware/`, дополнить `quickstart.md` и `docs/architecture/voice-core.md`.
+
 **Checkpoint**: Все 4 пользовательские истории работают совместно с 3D-героем в рамках бюджета PSRAM (`~3,2 МиБ / 16 МиБ`).
 
 ---

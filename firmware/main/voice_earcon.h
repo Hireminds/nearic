@@ -6,6 +6,7 @@
 typedef enum {
     NEARIC_EARCON_LISTEN,
     NEARIC_EARCON_REPLY,
+    NEARIC_EARCON_LISTEN_END,
 } nearic_earcon_t;
 
 /* 16 kHz signed mono. The reply includes the quiet gap before speech. */

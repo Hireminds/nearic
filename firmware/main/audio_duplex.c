@@ -335,12 +335,12 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
         duplex_feed_task, "nearic_afe_in", FEED_STACK_BYTES, feed_buffer, tskIDLE_PRIORITY + 6, &feed_handle, 1);
     BaseType_t fetch_ok = pdFAIL;
     if (feed_ok == pdPASS) {
-        fetch_ok = xTaskCreatePinnedToCoreWithCaps(
-            duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1,
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        fetch_ok = xTaskCreatePinnedToCore(
+            duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1);
         if (fetch_ok != pdPASS) {
-            fetch_ok = xTaskCreatePinnedToCore(
-                duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1);
+            fetch_ok = xTaskCreatePinnedToCoreWithCaps(
+                duplex_fetch_task, "nearic_afe_out", FETCH_STACK_BYTES, NULL, tskIDLE_PRIORITY + 5, NULL, 1,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         }
     }
     if (fetch_ok != pdPASS) {

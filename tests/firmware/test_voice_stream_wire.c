@@ -22,6 +22,7 @@ static void test_diag(void)
     nearic_voice_diag_t d = {
         .event = NEARIC_VOICE_DIAG_BOOT, .fw = "0.1.0", .tick_hz = 100,
         .afe_format = "RMNM", .afe_channels = 4, .free_int = 54817, .feed_alive = true,
+        .min_free_int = 17824, .reset_reason = 4,
         .turn_id = "test-turn", .trigger = NEARIC_VOICE_TRIGGER_TAP_TO_TALK,
         .raw_rms = {10, 11, 12, 13}, .clean_rms = 14, .clean_peak = 32768,
         .vad_frames = 16, .rx_frames = 17, .rx_errors = 18, .tx_sent = 19,
@@ -32,7 +33,7 @@ static void test_diag(void)
     check_diag(&d,
         "{\"type\":\"voice.diag\",\"event\":\"boot\",\"fw\":\"0.1.0\",\"tickHz\":100,"
         "\"afeFormat\":\"RMNM\",\"afeChannels\":4,\"freeInt\":54817,\"feedAlive\":true,"
-        "\"fetchAlive\":false}");
+        "\"minFreeInt\":17824,\"resetReason\":4,\"fetchAlive\":false}");
     d.event = NEARIC_VOICE_DIAG_TURN_END;
     check_diag(&d,
         "{\"type\":\"voice.diag\",\"event\":\"turn_end\",\"turnId\":\"test-turn\",\"rawRms0\":10,"
