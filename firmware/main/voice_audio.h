@@ -14,6 +14,49 @@ typedef struct {
     uint32_t peak;
 } nearic_signal_energy_t;
 
+typedef struct {
+    bool initialized;
+    bool last_hw_muted;
+    unsigned settle_blocks;
+    unsigned zero_blocks;
+    unsigned retry_blocks;
+} nearic_mic_recovery_t;
+
+/* Called once per DMA block, using peaks measured before AEC reference substitution.
+ * Any GPIO1 Mute edge schedules a two-block (~64 ms) ADC rail settle regardless of
+ * pin polarity; sustained four-channel zero frames (~800 ms) provide self-healing. */
+static inline bool nearic_mic_recovery_step(nearic_mic_recovery_t *state, bool hw_muted,
+                                            const nearic_signal_energy_t raw[4])
+{
+    if (!state->initialized) {
+        state->initialized = true;
+        state->last_hw_muted = hw_muted;
+    } else if (hw_muted != state->last_hw_muted) {
+        state->last_hw_muted = hw_muted;
+        state->settle_blocks = 2;
+        state->zero_blocks = 0;
+        state->retry_blocks = 0;
+        return false;
+    }
+    if (state->settle_blocks) {
+        return --state->settle_blocks == 0;
+    }
+
+    const bool all_zero = raw[0].peak == 0 && raw[1].peak == 0 && raw[2].peak == 0 && raw[3].peak == 0;
+    if (!all_zero) {
+        state->zero_blocks = state->retry_blocks = 0;
+        return false;
+    }
+    /* At 512 samples per block: 800 ms initially, then ~1, 2, 4 and 10 s. */
+    const unsigned threshold = state->retry_blocks ? state->retry_blocks : 25;
+    if (++state->zero_blocks < threshold) return false;
+    state->zero_blocks = 0;
+    if (!state->retry_blocks) state->retry_blocks = 32;
+    else if (state->retry_blocks < 128) state->retry_blocks *= 2;
+    else state->retry_blocks = 312;
+    return true;
+}
+
 static inline void nearic_signal_add(nearic_signal_energy_t *energy, int32_t sample)
 {
     const uint32_t mag = (uint32_t)(sample < 0 ? -sample : sample);

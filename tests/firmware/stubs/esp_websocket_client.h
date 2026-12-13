@@ -25,7 +25,7 @@ typedef struct {
 } esp_websocket_event_data_t;
 
 extern esp_event_handler_t ws_handler;
-#define esp_websocket_client_init(cfg) ((void)(cfg), (void *)&ws_handler)
+esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_client_config_t *cfg);
 #define esp_websocket_register_events(client, id, fn, ctx) (ws_handler = (fn))
 #define esp_websocket_client_start(client) ((void)(client))
 #define esp_websocket_client_stop(client) ((void)(client))

@@ -240,8 +240,13 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
     if (root == NULL) return NULL;
     bool ok = cJSON_AddStringToObject(root, "type", "voice.diag") &&
               cJSON_AddStringToObject(root, "event", event);
+    if (diag->event == NEARIC_VOICE_DIAG_BOOT || diag->event == NEARIC_VOICE_DIAG_TURN_END) {
+        ok = ok && cJSON_AddBoolToObject(root, "hwMuted", diag->hw_muted) &&
+            cJSON_AddNumberToObject(root, "micRecoveries", diag->mic_recoveries);
+    }
     if (diag->event == NEARIC_VOICE_DIAG_BOOT) {
         ok = ok && diag->fw && diag->afe_format &&
+            cJSON_AddNumberToObject(root, "wsConnects", diag->ws_connects) &&
             cJSON_AddStringToObject(root, "fw", diag->fw) &&
             cJSON_AddNumberToObject(root, "tickHz", diag->tick_hz) &&
             cJSON_AddStringToObject(root, "afeFormat", diag->afe_format) &&

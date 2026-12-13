@@ -23,7 +23,11 @@ esp_event_handler_t ws_handler;
 static TaskFunction_t control, audio, tx;
 static nearic_audio_duplex_frame_cb_t on_frame;
 static jmp_buf idle;
-static bool notified, tx_notified, boot_seen;
+static bool notified, tx_notified, fail_psram, hw_muted = true;
+static unsigned boot_count, turn_end_count, tx_psram_attempts, tx_internal_attempts;
+static uint32_t mic_recoveries;
+static uint8_t volume_level = 65;
+static bool in_audio_worker;
 static unsigned lead_ins_finished;
 static int64_t now_ms = 1000;
 static int16_t output[22000];
@@ -41,6 +45,8 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
         control = fn;
     } else if (strcmp(name, "nearic_voice_tx") == 0) {
         assert(bytes == 6144 && core == 0);
+        assert(fail_psram && tx_psram_attempts == 1 && tx_internal_attempts == 0);
+        ++tx_internal_attempts;
         tx = fn;
         *task = &tx;
     }
@@ -50,9 +56,15 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
 int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_t bytes, void *ctx,
                                     unsigned priority, TaskHandle_t *task, int core, unsigned caps)
 {
-    (void)caps;
-    assert(strcmp(name, "nearic_voice_tx") != 0); /* SRAM succeeded. */
-    return xTaskCreatePinnedToCore(fn, name, bytes, ctx, priority, task, core);
+    (void)ctx; (void)priority;
+    assert(!strcmp(name, "nearic_voice_tx") && bytes == 6144 && core == 0);
+    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    assert(tx_psram_attempts == 0 && tx_internal_attempts == 0);
+    ++tx_psram_attempts;
+    if (fail_psram) return pdFAIL;
+    tx = fn;
+    *task = &tx;
+    return pdPASS;
 }
 
 void xTaskNotifyGive(TaskHandle_t task)
@@ -69,6 +81,12 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
     return 1;
 }
 
+esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_client_config_t *cfg)
+{
+    assert(cfg->buffer_size == 4096 && cfg->pingpong_timeout_sec == 12 && cfg->ping_interval_sec == 15);
+    return &ws_handler;
+}
+
 int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks)
 {
     assert(client && ticks && len == (int)strlen(data));
@@ -78,7 +96,16 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
     if (!strcmp(type, "voice.diag") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "event")), "boot")) {
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "minFreeInt")) == 17000);
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "resetReason")) == 4);
-        boot_seen = true;
+        ++boot_count;
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "wsConnects")) == boot_count);
+        assert(cJSON_IsTrue(cJSON_GetObjectItem(message, "hwMuted")) == hw_muted);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "micRecoveries")) == mic_recoveries);
+    }
+    if (!strcmp(type, "voice.diag") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "event")), "turn_end")) {
+        assert(!cJSON_GetObjectItem(message, "wsConnects"));
+        assert(cJSON_IsFalse(cJSON_GetObjectItem(message, "hwMuted")));
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "micRecoveries")) == 1);
+        ++turn_end_count;
     }
     if (!strcmp(type, "voice.playback.progress") &&
         cJSON_GetNumberValue(cJSON_GetObjectItem(message, "playbackStreamId")) == 7 &&
@@ -142,13 +169,20 @@ void nearic_audio_duplex_push_playback_ref(const int16_t *pcm, size_t n, bool cu
     (void)pcm;
     if (cue) cue_samples += n;
 }
+bool nearic_audio_volume_is_hw_muted(void) { return hw_muted; }
+uint32_t nearic_audio_volume_mic_recoveries(void) { return mic_recoveries; }
 bool nearic_audio_volume_available(void) { return true; }
-uint8_t nearic_audio_volume_level(void) { return 65; }
-uint8_t nearic_audio_volume_adjust(int step) { (void)step; return 65; }
+uint8_t nearic_audio_volume_level(void) { return volume_level; }
+uint8_t nearic_audio_volume_adjust(int step)
+{
+    assert(in_audio_worker && step == 20 && volume_level == 0);
+    volume_level = 20;
+    return volume_level;
+}
 void *nearic_audio_volume_speaker_handle(void) { return output; }
 int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t speaker, int volume)
 {
-    assert(speaker == output && volume == 65);
+    assert(speaker == output && volume == volume_level);
     return ESP_CODEC_DEV_OK;
 }
 int esp_codec_dev_write(esp_codec_dev_handle_t speaker, void *data, int bytes)
@@ -169,7 +203,9 @@ static void tick(void)
 static void drain(void)
 {
     written = cue_samples = 0;
+    in_audio_worker = true;
     if (setjmp(idle) == 0) audio(NULL);
+    in_audio_worker = false;
 }
 
 static void expect_cue(nearic_earcon_t cue)
@@ -273,8 +309,9 @@ static void test_document_work(bool after_eof)
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    fail_psram = argc == 2 && !strcmp(argv[1], "--fail-psram");
     assert(nearic_audio_player_init() == ESP_OK);
     assert(nearic_voice_stream_client_init() == ESP_OK);
     nearic_voice_stream_client_configure(&(nearic_update_endpoint_t){
@@ -282,7 +319,9 @@ int main(void)
     tick();
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
     tick();
-    assert(boot_seen);
+    assert(boot_count == 1 && tx_psram_attempts == 1 && tx_internal_attempts == (unsigned)fail_psram);
+    hw_muted = false;
+    mic_recoveries = 1;
     test_listen_end();
     test_document_work(false);
     test_document_work(true);
@@ -291,13 +330,14 @@ int main(void)
     assert(state() == NEARIC_PRESENCE_WORK);
     drain();
     assert(!cue_samples && written > 1200 * 16);
+    volume_level = 0;
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":9}");
     json("{\"type\":\"voice.turn.document_work\"}");
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":10,\"final\":false}");
     frame(10, 4, true);
     drain();
     tick();
-    assert(state() == NEARIC_PRESENCE_WORK && !notified);
+    assert(state() == NEARIC_PRESENCE_WORK && !notified && volume_level == 20);
     now_ms += NEARIC_VOICE_WORK_WATCHDOG_MS;
     tick();
     drain();
@@ -307,12 +347,20 @@ int main(void)
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":11}");
     frame(11, 5, true);
     json("{\"type\":\"voice.turn.document_work\"}");
+    volume_level = 0;
     on_frame((int16_t[320]){0}, true, 0, NULL);
+    assert(volume_level == 0); /* No NVS write on the PSRAM-backed callback stack. */
     tick();
     assert(state() == NEARIC_PRESENCE_LISTEN);
     expect_cue(NEARIC_EARCON_LISTEN);
-    assert(written == 1680 + 320);
+    assert(written == 1680 + 320 && volume_level == 20);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
-    assert(state() == NEARIC_PRESENCE_OFFLINE);
+    assert(turn_end_count > 0 && state() == NEARIC_PRESENCE_OFFLINE);
+    for (unsigned n = 2; n <= 3; ++n) {
+        ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+        tick();
+        assert(boot_count == n);
+        ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+    }
     return 0;
 }

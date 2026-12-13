@@ -1,8 +1,10 @@
 #include "audio_volume.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "bsp/esp-bsp.h"
+#include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -47,6 +49,15 @@ static i2s_chan_handle_t duplex_rx_chan;
 static const audio_codec_data_if_t *duplex_i2s_data_if;
 static esp_codec_dev_handle_t speaker;
 static esp_codec_dev_handle_t microphone;
+static const audio_codec_if_t *mic_codec_if;
+static es7210_codec_cfg_t mic_cfg;
+static const esp_codec_dev_sample_info_t mic_format = {
+    .bits_per_sample = 16,
+    .channel = 4,
+    .sample_rate = DUPLEX_RATE_HZ,
+};
+static bool mic_init_deferred;
+static _Atomic uint32_t mic_recoveries;
 static nearic_volume_state_t state = {.value = NEARIC_VOLUME_DEFAULT};
 
 static esp_err_t read_volume(void)
@@ -118,9 +129,82 @@ static bool save_volume(const nearic_volume_state_t *next)
     return true;
 }
 
+bool nearic_audio_volume_is_hw_muted(void)
+{
+    return gpio_get_level(BSP_MUTE_STATUS) == 0;
+}
+
+bool nearic_audio_volume_mic_init_deferred(void)
+{
+    /* Preserve the boot edge even if Mute is released before the feed task starts. */
+    return mic_init_deferred;
+}
+
+uint32_t nearic_audio_volume_mic_recoveries(void)
+{
+    return atomic_load(&mic_recoveries);
+}
+
+/* Only the ES7210 control interface may be cycled. Reopening the device would
+ * disable/reformat I2S0, which also clocks the live ES8311. */
+static esp_err_t program_microphone(void)
+{
+    if (mic_codec_if != NULL) {
+        /* Always recreate from a clean driver instance so no cached register state
+         * survives an ES7210 power-rail cut; mic_cfg.ctrl_if remains owned separately. */
+        (void)mic_codec_if->close(mic_codec_if);
+        audio_codec_delete_codec_if(mic_codec_if);
+        mic_codec_if = NULL;
+    }
+    mic_codec_if = es7210_codec_new(&mic_cfg);
+    if (mic_codec_if == NULL) {
+        return ESP_FAIL;
+    }
+
+    esp_codec_dev_sample_info_t fs = mic_format;
+    const uint16_t mics = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
+    const uint16_t reference = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3);
+    if (mic_codec_if->set_fs(mic_codec_if, &fs) != ESP_CODEC_DEV_OK ||
+        mic_codec_if->enable(mic_codec_if, true) != ESP_CODEC_DEV_OK ||
+        mic_codec_if->set_mic_channel_gain(mic_codec_if, mics, 30.0f) != ESP_CODEC_DEV_OK ||
+        mic_codec_if->set_mic_channel_gain(mic_codec_if, reference, 0.0f) != ESP_CODEC_DEV_OK) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t nearic_audio_volume_recover_microphone(void)
+{
+    if (lock == NULL || microphone == NULL) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    /* Let ES7210 I2C ACK be the ground truth of power availability rather than
+     * gating on GPIO1 polarity; suppress warning noise while GPIO1 reports Mute. */
+    const esp_err_t err = program_microphone();
+    if (err == ESP_OK) {
+        atomic_fetch_add(&mic_recoveries, 1);
+    } else if (!nearic_audio_volume_is_hw_muted()) {
+        ESP_LOGW(tag, "Could not restore ES7210");
+    }
+    xSemaphoreGive(lock);
+    return err;
+}
+
 static esp_err_t init_low_latency_duplex_codecs(void)
 {
-    esp_err_t err = bsp_i2c_init();
+    /* Match the BSP's active-low input. Never drive the external Mute latch. */
+    const gpio_config_t mute_input = {
+        .pin_bit_mask = 1ULL << BSP_MUTE_STATUS,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&mute_input);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = bsp_i2c_init();
     if (err != ESP_OK) {
         return err;
     }
@@ -171,53 +255,36 @@ static esp_err_t init_low_latency_duplex_codecs(void)
         return ESP_FAIL;
     }
 
-    /* 1. Create & open ES7210 FIRST in 4-channel TDM (MIC1, MIC2, MIC3 hardware DAC loopback, MIC4) @ 16 kHz! */
+    /* Set the 4-channel RX frame width before opening TX. A data-only input
+     * stays readable even when Mute has removed ES7210 power at boot. */
     audio_codec_i2c_cfg_t in_i2c_cfg = {
         .port = BSP_I2C_NUM,
         .addr = ES7210_CODEC_DEFAULT_ADDR,
         .bus_handle = i2c_bus,
     };
-    const audio_codec_ctrl_if_t *in_ctrl_if = audio_codec_new_i2c_ctrl(&in_i2c_cfg);
-    if (in_ctrl_if != NULL) {
-        es7210_codec_cfg_t es7210_cfg = {
-            .ctrl_if = in_ctrl_if,
-            .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
+    mic_cfg = (es7210_codec_cfg_t){
+        .ctrl_if = audio_codec_new_i2c_ctrl(&in_i2c_cfg),
+        .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
+    };
+    if (mic_cfg.ctrl_if != NULL) {
+        esp_codec_dev_cfg_t in_dev_cfg = {
+            .dev_type = ESP_CODEC_DEV_TYPE_IN,
+            .codec_if = NULL,
+            .data_if = duplex_i2s_data_if,
         };
-        const audio_codec_if_t *in_codec_if = es7210_codec_new(&es7210_cfg);
-        if (in_codec_if != NULL) {
-            esp_codec_dev_cfg_t in_dev_cfg = {
-                .dev_type = ESP_CODEC_DEV_TYPE_IN,
-                .codec_if = in_codec_if,
-                .data_if = duplex_i2s_data_if,
-            };
-            microphone = esp_codec_dev_new(&in_dev_cfg);
-            if (microphone != NULL) {
-                esp_codec_dev_sample_info_t in_fs = {
-                    .bits_per_sample = 16,
-                    .channel = 4,
-                    .sample_rate = DUPLEX_RATE_HZ,
-                };
-                if (esp_codec_dev_open(microphone, &in_fs) == ESP_CODEC_DEV_OK) {
-                    (void)esp_codec_dev_set_in_channel_gain(
-                        microphone,
-                        ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1),
-                        30.0f);
-                    /* Keep MIC3 hardware analog loopback from ES8311 DAC at 0 dB so AEC reference never clips! */
-                    (void)esp_codec_dev_set_in_channel_gain(
-                        microphone,
-                        ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3),
-                        0.0f);
-                } else {
-                    ESP_LOGW(tag, "Could not open ES7210 in 4-channel TDM mode");
-                    esp_codec_dev_delete(microphone);
-                    microphone = NULL;
-                }
-            }
+        esp_codec_dev_sample_info_t in_fs = mic_format;
+        esp_codec_dev_handle_t rx = esp_codec_dev_new(&in_dev_cfg);
+        if (rx != NULL && esp_codec_dev_open(rx, &in_fs) == ESP_CODEC_DEV_OK) {
+            microphone = rx;
+            mic_init_deferred = program_microphone() != ESP_OK;
+            if (mic_init_deferred) ESP_LOGI(tag, "ES7210 setup deferred, I2S RX active");
+        } else {
+            esp_codec_dev_delete(rx);
+            ESP_LOGW(tag, "Could not open 4-channel I2S RX");
         }
     }
 
-    /* 2. Create & open ES8311 SECOND @ 16 kHz 1ch 16-bit (esp_codec_dev auto-aligns TX slot width to 64*fs BCLK)
-     * and keep it permanently open so I2S0 clocks never glitch during full-duplex voice turns! */
+    /* Opening ES8311 second aligns TX to the 64*fs RX clock. Keep both open. */
     const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
     audio_codec_i2c_cfg_t out_i2c_cfg = {
         .port = BSP_I2C_NUM,

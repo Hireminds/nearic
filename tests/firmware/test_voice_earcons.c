@@ -108,6 +108,7 @@ void vTaskDelay(TickType_t ticks)
 
 void *nearic_audio_volume_speaker_handle(void) { return output; }
 uint8_t nearic_audio_volume_level(void) { return 65; }
+uint8_t nearic_audio_volume_adjust(int step) { (void)step; assert(false); return 0; }
 int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t speaker, int volume)
 {
     assert(speaker == output && volume == 65);

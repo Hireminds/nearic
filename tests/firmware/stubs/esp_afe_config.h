@@ -1,0 +1,15 @@
+#pragma once
+
+#include <stdbool.h>
+
+typedef enum { AFE_MODE_HIGH_PERF, AFE_MODE_LOW_COST } afe_mode_t;
+enum { AFE_TYPE_SR, AFE_NS_MODE_WEBRTC, VAD_MODE_2, AFE_MEMORY_ALLOC_MORE_PSRAM };
+typedef struct {
+    bool aec_init, se_init, ns_init, vad_init, wakenet_init, agc_init;
+    int afe_ns_mode, vad_mode, vad_min_speech_ms, vad_min_noise_ms, memory_alloc_mode;
+    int afe_perferred_core, afe_perferred_priority;
+} afe_config_t;
+
+afe_config_t *afe_config_init(const char *format, void *models, int type, afe_mode_t mode);
+#define afe_config_check(cfg) (cfg)
+#define afe_config_free(cfg) ((void)(cfg))

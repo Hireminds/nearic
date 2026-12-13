@@ -67,6 +67,70 @@ static void test_box_dma(void)
     }
 }
 
+static void expect_zero_interval(nearic_mic_recovery_t *state, bool hw_muted, unsigned blocks)
+{
+    const nearic_signal_energy_t zeros[4] = {0};
+    for (unsigned i = 1; i <= blocks; ++i) {
+        assert(nearic_mic_recovery_step(state, hw_muted, zeros) == (i == blocks));
+    }
+}
+
+static void test_mic_recovery(void)
+{
+    nearic_signal_energy_t raw[4] = {0};
+    nearic_mic_recovery_t state = {0};
+
+    /* Steady muted zeros probe gently with exponential backoff up to ~10 s. */
+    expect_zero_interval(&state, true, 25);
+    expect_zero_interval(&state, true, 32);
+    expect_zero_interval(&state, true, 64);
+    expect_zero_interval(&state, true, 128);
+    expect_zero_interval(&state, true, 312);
+
+    /* Unmute GPIO edge (true -> false) resets backoff and fires after 2 settle blocks. */
+    assert(!nearic_mic_recovery_step(&state, false, raw));
+    assert(!nearic_mic_recovery_step(&state, false, raw));
+    assert(nearic_mic_recovery_step(&state, false, raw));
+    expect_zero_interval(&state, false, 25);
+    expect_zero_interval(&state, false, 32);
+    expect_zero_interval(&state, false, 64);
+    expect_zero_interval(&state, false, 128);
+    expect_zero_interval(&state, false, 312);
+    expect_zero_interval(&state, false, 312);
+
+    /* Opposite GPIO edge (false -> true, inverted-polarity safety) also schedules 2-block settle. */
+    assert(!nearic_mic_recovery_step(&state, true, raw));
+    assert(!nearic_mic_recovery_step(&state, true, raw));
+    assert(nearic_mic_recovery_step(&state, true, raw));
+
+    /* Even one LSB on any raw slot resets both the streak and the retry interval. */
+    state = (nearic_mic_recovery_t){0};
+    for (unsigned channel = 0; channel < 4; ++channel) {
+        for (unsigned i = 0; i < 24; ++i) assert(!nearic_mic_recovery_step(&state, false, raw));
+        raw[channel].peak = 1;
+        assert(!nearic_mic_recovery_step(&state, false, raw));
+        raw[channel].peak = 0;
+        expect_zero_interval(&state, false, 25);
+        expect_zero_interval(&state, false, 32);
+    }
+
+    /* Rapid double toggle restarts the two-block supply settle window. */
+    assert(!nearic_mic_recovery_step(&state, true, raw));
+    assert(!nearic_mic_recovery_step(&state, true, raw)); /* 1 block left */
+    assert(!nearic_mic_recovery_step(&state, false, raw)); /* edge resets settle to 2 */
+    raw[1].peak = 10;
+    assert(!nearic_mic_recovery_step(&state, false, raw));
+    assert(nearic_mic_recovery_step(&state, false, raw));
+    assert(!nearic_mic_recovery_step(&state, false, raw));
+
+    /* Deferred boot init triggers recovery after 2 initial settle blocks. */
+    raw[1].peak = 0;
+    state = (nearic_mic_recovery_t){.settle_blocks = 2};
+    assert(!nearic_mic_recovery_step(&state, false, raw));
+    assert(nearic_mic_recovery_step(&state, false, raw));
+    expect_zero_interval(&state, false, 25);
+}
+
 static void test_playback(void)
 {
     assert(VOICE_STREAM_PREBUFFER_BYTES == 12 * 640);
@@ -109,6 +173,7 @@ static void test_tx(void)
 int main(void)
 {
     test_box_dma();
+    test_mic_recovery();
     test_playback();
     test_followup_echo_holdoff();
     test_tx();
