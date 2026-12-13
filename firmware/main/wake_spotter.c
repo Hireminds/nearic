@@ -280,6 +280,13 @@ esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter)
     if (spotter == NULL || !spotter->initialized || spotter->store == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+    /* TFLM reads the old FlatBuffer during destruction. Release the
+     * interpreter before the store reuses that buffer for a new graph. */
+    if (spotter->tflm_graph_ready) {
+        nearic_tflm_release();
+        spotter->tflm_graph_ready = false;
+    }
+    spotter->weights_len = 0;
     size_t loaded = 0;
     esp_err_t err = nearic_wake_word_store_load_active_weights(
         spotter->store, spotter->weights_buf, NEARIC_WAKE_MAX_WEIGHTS_BYTES, &loaded);
