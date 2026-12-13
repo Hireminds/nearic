@@ -18,7 +18,8 @@
 #error "Nearic OTA requires RSA signed app verification on update"
 #endif
 
-enum { CHUNK_SIZE = 1024, SIGNATURE_ALIGNMENT = 4096 };
+// One flash sector per write; the buffer itself lives in PSRAM.
+enum { CHUNK_SIZE = 4096, SIGNATURE_ALIGNMENT = 4096, YIELD_EVERY_CHUNKS = 4 };
 
 static portMUX_TYPE update_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool update_busy;
@@ -53,6 +54,7 @@ static esp_err_t write_image(const esp_partition_t *target, const nearic_update_
     mbedtls_sha256_init(&hash);
     esp_err_t error = mbedtls_sha256_starts(&hash, 0) == 0 ? ESP_OK : ESP_FAIL;
     size_t remaining = image->size;
+    unsigned chunks = 0;
     while (error == ESP_OK && remaining != 0) {
         size_t capacity = remaining < CHUNK_SIZE ? remaining : CHUNK_SIZE;
         size_t received = 0;
@@ -68,14 +70,20 @@ static esp_err_t write_image(const esp_partition_t *target, const nearic_update_
             error = ESP_FAIL;
             break;
         }
-        // Wait for the first bytes before erasing the inactive slot.
+        // Wait for the first bytes before opening the inactive slot. Sequential
+        // writes erase one sector at a time instead of the whole slot up front,
+        // so the flash cache is never suspended for many seconds at once.
         if (*ota == 0) {
-            error = esp_ota_begin(target, image->size, ota);
+            error = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, ota);
         }
         if (error == ESP_OK) {
             error = esp_ota_write(*ota, buffer, received);
         }
         remaining -= received;
+        // Let the UI, touch and Wi-Fi tasks run between sector erases.
+        if (++chunks % YIELD_EVERY_CHUNKS == 0) {
+            vTaskDelay(1);
+        }
     }
 
     if (error == ESP_OK) {

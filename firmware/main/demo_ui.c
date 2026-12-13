@@ -628,8 +628,11 @@ static void on_hero_clicked(lv_event_t *event)
     if (ui.press_max_move > SETTINGS_TAP_SLOP_PX) {
         return;
     }
-    if (!ui.state.active && nearic_voice_core_available() && nearic_voice_stream_client_tap_to_talk()) {
-        ui.pending_voice_stop_ui = true;
+    if (!ui.state.active && nearic_voice_core_available()) {
+        // A tap that the voice link cannot take yet must not leave Home.
+        if (nearic_voice_stream_client_tap_to_talk()) {
+            ui.pending_voice_stop_ui = true;
+        }
         return;
     }
     on_go_sessions(event);
