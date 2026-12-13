@@ -41,6 +41,8 @@ typedef struct {
     nearic_voice_diag_event_t event;
     const char *fw, *afe_format;
     uint32_t tick_hz, afe_channels, free_int;
+    uint32_t min_free_int;
+    int32_t reset_reason;
     bool feed_alive, fetch_alive;
     char turn_id[37];
     nearic_voice_trigger_t trigger;

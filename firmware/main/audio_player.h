@@ -21,8 +21,9 @@ void nearic_audio_player_play_pcm(uint8_t *pcm_bytes, size_t byte_len);
 // Plays a non-speech WaitingClip (keeps 3D hero in WORK pose; optionally loops until stopped or stream begins).
 void nearic_audio_player_play_wait_clip(uint8_t *pcm_bytes, size_t byte_len, bool loop_until_stopped);
 
-// Queue a locally synthesized activation cue without a PCM allocation.
+// Queue locally synthesized microphone cues without a PCM allocation.
 void nearic_audio_player_play_listen_earcon(void);
+void nearic_audio_player_play_listen_end_earcon(void);
 
 // Low-latency chunked streaming playback of 16 kHz 16-bit signed LE mono PCM.
 uint32_t nearic_audio_player_stream_begin(void);

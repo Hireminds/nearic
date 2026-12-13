@@ -11,9 +11,11 @@
 #include "esp_timer.h"
 #include "freertos/task.h"
 #include "voice_audio.h"
+#include "voice_earcon.h"
 
 #define FRAME 320U
-#define LISTEN_SAMPLES (90U * 16U)
+#define LISTEN_SAMPLES (105U * 16U)
+#define LISTEN_END_SAMPLES (100U * 16U)
 #define REPLY_SAMPLES (80U * 16U)
 #define PREFIX_SAMPLES (REPLY_SAMPLES + 20U * 16U)
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -40,6 +42,19 @@ static unsigned cycles(const int16_t *pcm)
     return count;
 }
 
+static void check_chunks(nearic_earcon_t cue, const int16_t *expected, size_t total)
+{
+    int16_t chunk[127];
+    for (size_t offset = 0; offset < total;) {
+        const size_t capacity = 1 + offset % ARRAY_LEN(chunk);
+        const size_t n = nearic_earcon_render(cue, offset, chunk, capacity);
+        assert(n == (total - offset < capacity ? total - offset : capacity));
+        assert(!memcmp(chunk, expected + offset, n * sizeof(*chunk)));
+        offset += n;
+    }
+    assert(nearic_earcon_render(cue, total, chunk, ARRAY_LEN(chunk)) == 0);
+}
+
 /* Drive the actual player task synchronously until it blocks awaiting its next notification. */
 static TaskFunction_t worker;
 static jmp_buf idle;
@@ -47,6 +62,7 @@ static bool notified;
 static int16_t output[8192], ref[FRAME];
 static size_t written, ref_samples, cue_samples;
 static size_t interrupt_at;
+static void (*after_first_write)(void);
 static uint32_t pending_token;
 static int16_t speech[VOICE_STREAM_PREBUFFER_BYTES / 2];
 
@@ -125,10 +141,26 @@ int esp_codec_dev_write(esp_codec_dev_handle_t speaker, void *data, int bytes)
     }
     memcpy(output + written, data, bytes);
     written += count;
+    if (written == FRAME && after_first_write) after_first_write();
     if (written == interrupt_at) {
         assert(nearic_audio_player_flush_barge_in(NULL) == 0);
     }
     return ESP_CODEC_DEV_OK;
+}
+
+static void queue_reply(void)
+{
+    const uint32_t token = nearic_audio_player_voice_stream_begin(7, 7);
+    assert(token && nearic_audio_player_stream_write(token, (const uint8_t *)speech, FRAME * 2));
+    nearic_audio_player_stream_end(token, true);
+}
+
+static void queue_wait(void)
+{
+    int16_t *wait = calloc(FRAME, sizeof(*wait));
+    assert(wait);
+    wait[0] = 123;
+    nearic_audio_player_play_wait_clip((uint8_t *)wait, FRAME * 2, false);
 }
 
 static void play_short_stream(uint32_t stream, uint32_t turn, size_t count)
@@ -146,27 +178,61 @@ int main(void)
     nearic_audio_player_play_listen_earcon();
     run_worker();
     assert(cue_samples == LISTEN_SAMPLES);
-    check_tone(output, LISTEN_SAMPLES, 3500, 4800);
+    check_tone(output, LISTEN_SAMPLES, 10500, 12800);
+    check_chunks(NEARIC_EARCON_LISTEN, output, LISTEN_SAMPLES);
     unsigned low = cycles(output + 5 * 16), high = cycles(output + 50 * 16);
-    assert(low >= 15 && low <= 16 && high >= 19 && high <= 20);
+    assert(low >= 11 && low <= 12 && high >= 15 && high <= 16);
+
+    nearic_audio_player_play_listen_end_earcon();
+    run_worker();
+    assert(cue_samples == LISTEN_END_SAMPLES);
+    check_tone(output, LISTEN_END_SAMPLES, 8200, 10400);
+    check_chunks(NEARIC_EARCON_LISTEN_END, output, LISTEN_END_SAMPLES);
+    high = cycles(output + 5 * 16);
+    low = cycles(output + 50 * 16);
+    assert(high >= 15 && high <= 16 && low >= 11 && low <= 12);
 
     /* A local wait clip is neither speech nor a reply cue. */
-    uint8_t *wait = calloc(FRAME, sizeof(int16_t));
-    assert(wait);
-    nearic_audio_player_play_wait_clip(wait, FRAME * 2, false);
+    queue_wait();
     run_worker();
     assert(!cue_samples && written >= FRAME && nearic_audio_player_get_played_ms(NULL) == 0);
 
     /* A quiet leading consonant followed by higher-amplitude speech. */
     for (size_t i = 0; i < ARRAY_LEN(speech); ++i) speech[i] = i < FRAME ? 7 : (int16_t)i;
+    /* Once dequeued, both mic cues finish before the next clip or reply. */
+    after_first_write = queue_wait;
+    nearic_audio_player_play_listen_earcon();
+    run_worker();
+    assert(cue_samples == LISTEN_SAMPLES && output[LISTEN_SAMPLES + FRAME] == 123);
+    check_chunks(NEARIC_EARCON_LISTEN, output, LISTEN_SAMPLES);
+
+    after_first_write = queue_reply;
+    nearic_audio_player_play_listen_end_earcon();
+    run_worker();
+    after_first_write = NULL;
+    assert(cue_samples == LISTEN_END_SAMPLES + PREFIX_SAMPLES);
+    check_chunks(NEARIC_EARCON_LISTEN_END, output, LISTEN_END_SAMPLES);
+    assert(!memcmp(output + LISTEN_END_SAMPLES + FRAME + PREFIX_SAMPLES, speech, FRAME * 2));
+    assert(nearic_audio_player_get_played_ms(NULL) == 20);
+
     play_short_stream(9, 1, 0);
     assert(written == 0);
 
+    for (interrupt_at = FRAME; interrupt_at <= LISTEN_END_SAMPLES; interrupt_at += FRAME) {
+        nearic_audio_player_play_listen_end_earcon();
+        run_worker();
+        assert(cue_samples == interrupt_at && written == interrupt_at + FRAME);
+    }
+    interrupt_at = 0;
+
+    /* A cue still in the queue may yield to a fast reply before any DAC write. */
+    nearic_audio_player_play_listen_end_earcon();
     pending_token = nearic_audio_player_voice_stream_begin(10, 1);
     assert(nearic_audio_player_stream_write(pending_token, (uint8_t *)speech, sizeof(speech) - 640));
     run_worker();
     assert(!pending_token && cue_samples == PREFIX_SAMPLES);
     check_tone(output, REPLY_SAMPLES, 2600, 3600);
+    check_chunks(NEARIC_EARCON_REPLY, output, PREFIX_SAMPLES);
     unsigned reply = cycles(output + 5 * 16);
     assert(reply >= 16 && reply <= 17);
     for (size_t i = REPLY_SAMPLES; i < PREFIX_SAMPLES; ++i) assert(output[i] == 0);

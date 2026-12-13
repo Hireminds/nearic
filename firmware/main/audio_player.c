@@ -26,7 +26,12 @@
 #define STREAM_PREBUFFER_BYTES 22400         /* 700 ms jitter cushion for legacy HTTP demo streams */
 #define TAIL_SILENCE_CHUNKS 2                /* 40 ms clean tail on normal EOF */
 
-typedef enum { CLIP_NONE, CLIP_SPEECH, CLIP_LOCAL, CLIP_LISTEN } clip_kind_t;
+typedef enum { CLIP_NONE, CLIP_SPEECH, CLIP_LOCAL, CLIP_LISTEN, CLIP_LISTEN_END } clip_kind_t;
+
+static bool is_mic_cue(clip_kind_t clip)
+{
+    return clip == CLIP_LISTEN || clip == CLIP_LISTEN_END;
+}
 
 static const char tag[] = "nearic_audio";
 static const int16_t silence_mono[CHUNK_SAMPLES] = {0};
@@ -36,6 +41,7 @@ static uint8_t *pending_pcm;
 static size_t pending_bytes;
 static clip_kind_t pending_clip;
 static bool pending_loop;
+static bool mic_cue_playing; /* Protected by queue_lock, from dequeue to the next worker iteration. */
 /* Only the audio worker writes to this scratch buffer, for both clips and streams. */
 static int16_t out_mono[CHUNK_SAMPLES];
 static uint8_t *stream_ring;
@@ -437,6 +443,7 @@ static void audio_worker(void *arg)
                 pending_clip = CLIP_NONE;
                 pending_loop = false;
             }
+            mic_cue_playing = is_mic_cue(clip);
             if (next_stream || clip != CLIP_NONE) {
                 /* A concurrent flush after dequeue must not be undone by this worker. */
                 atomic_store(&stop_requested, false);
@@ -457,12 +464,13 @@ static void audio_worker(void *arg)
             if (clip == CLIP_NONE) break;
             if (speaker == NULL) {
                 free(buf);
-                break;
+                continue;
             }
-            if (clip == CLIP_LISTEN) {
+            if (is_mic_cue(clip)) {
                 esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
                 uint32_t cur_duck = atomic_load(&target_duck_permille);
-                (void)play_earcon(speaker, NEARIC_EARCON_LISTEN, &cur_duck);
+                const nearic_earcon_t cue = clip == CLIP_LISTEN ? NEARIC_EARCON_LISTEN : NEARIC_EARCON_LISTEN_END;
+                (void)play_earcon(speaker, cue, &cur_duck);
                 (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES, false);
             } else {
                 play_buffer(speaker, (const int16_t *)buf, len / 2, clip == CLIP_SPEECH, loop_clip);
@@ -505,7 +513,7 @@ esp_err_t nearic_audio_player_init(void)
 
 static void enqueue_pcm(uint8_t *pcm_bytes, size_t byte_len, clip_kind_t clip, bool loop_until_stopped)
 {
-    if ((clip != CLIP_LISTEN && (pcm_bytes == NULL || byte_len < 2)) ||
+    if ((!is_mic_cue(clip) && (pcm_bytes == NULL || byte_len < 2)) ||
         queue_lock == NULL || audio_task == NULL) {
         free(pcm_bytes);
         return;
@@ -524,7 +532,7 @@ static void enqueue_pcm(uint8_t *pcm_bytes, size_t byte_len, clip_kind_t clip, b
     pending_clip = clip;
     pending_loop = loop_until_stopped;
     atomic_store(&target_duck_permille, 1000);
-    atomic_store(&stop_requested, true);
+    if (!mic_cue_playing) atomic_store(&stop_requested, true);
     if (clip != CLIP_SPEECH) {
         atomic_store(&playing_now, false);
         clear_levels();
@@ -546,6 +554,11 @@ void nearic_audio_player_play_wait_clip(uint8_t *pcm_bytes, size_t byte_len, boo
 void nearic_audio_player_play_listen_earcon(void)
 {
     enqueue_pcm(NULL, 0, CLIP_LISTEN, false);
+}
+
+void nearic_audio_player_play_listen_end_earcon(void)
+{
+    enqueue_pcm(NULL, 0, CLIP_LISTEN_END, false);
 }
 
 static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_stream_id, uint32_t voice_turn)
@@ -577,7 +590,7 @@ static uint32_t begin_stream_internal(size_t prebuffer_bytes, uint32_t playback_
     if (playback_stream_id != 0) {
         reset_progress_counter(playback_stream_id);
     }
-    atomic_store(&stop_requested, true);
+    if (!mic_cue_playing) atomic_store(&stop_requested, true);
     atomic_store(&playing_now, false);
     clear_levels();
     xSemaphoreGive(queue_lock);
@@ -658,7 +671,7 @@ void nearic_audio_player_stream_end(uint32_t token, bool ok)
         stream_eof = true;
         if (!ok) {
             stream_active = false;
-            atomic_store(&stop_requested, true);
+            if (!mic_cue_playing) atomic_store(&stop_requested, true);
         }
     }
     xSemaphoreGive(queue_lock);

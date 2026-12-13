@@ -247,6 +247,8 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
             cJSON_AddStringToObject(root, "afeFormat", diag->afe_format) &&
             cJSON_AddNumberToObject(root, "afeChannels", diag->afe_channels) &&
             cJSON_AddNumberToObject(root, "freeInt", diag->free_int) &&
+            cJSON_AddNumberToObject(root, "minFreeInt", diag->min_free_int) &&
+            cJSON_AddNumberToObject(root, "resetReason", diag->reset_reason) &&
             cJSON_AddBoolToObject(root, "feedAlive", diag->feed_alive) &&
             cJSON_AddBoolToObject(root, "fetchAlive", diag->fetch_alive);
     } else {

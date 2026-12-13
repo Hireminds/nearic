@@ -1,0 +1,318 @@
+#include <assert.h>
+#include <setjmp.h>
+#include <string.h>
+
+#include "audio_duplex.h"
+#include "audio_player.h"
+#include "audio_volume.h"
+#include "cJSON.h"
+#include "esp_app_desc.h"
+#include "esp_codec_dev.h"
+#include "esp_heap_caps.h"
+#include "esp_random.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "esp_websocket_client.h"
+#include "freertos/task.h"
+#include "voice_earcon.h"
+#include "voice_stream_client.h"
+#include "wake_spotter.h"
+
+/* Drive the real WSS callback, control task and player one scheduling step at a time. */
+esp_event_handler_t ws_handler;
+static TaskFunction_t control, audio, tx;
+static nearic_audio_duplex_frame_cb_t on_frame;
+static jmp_buf idle;
+static bool notified, tx_notified, boot_seen;
+static unsigned lead_ins_finished;
+static int64_t now_ms = 1000;
+static int16_t output[22000];
+static size_t written, cue_samples;
+
+int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes, void *ctx,
+                            unsigned priority, TaskHandle_t *task, int core)
+{
+    (void)ctx; (void)priority;
+    *task = &control;
+    if (strcmp(name, "nearic_audio") == 0) {
+        audio = fn;
+        *task = &audio;
+    } else if (strcmp(name, "nearic_voice_ctl") == 0) {
+        control = fn;
+    } else if (strcmp(name, "nearic_voice_tx") == 0) {
+        assert(bytes == 6144 && core == 0);
+        tx = fn;
+        *task = &tx;
+    }
+    return pdPASS;
+}
+
+int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_t bytes, void *ctx,
+                                    unsigned priority, TaskHandle_t *task, int core, unsigned caps)
+{
+    (void)caps;
+    assert(strcmp(name, "nearic_voice_tx") != 0); /* SRAM succeeded. */
+    return xTaskCreatePinnedToCore(fn, name, bytes, ctx, priority, task, core);
+}
+
+void xTaskNotifyGive(TaskHandle_t task)
+{
+    if (task == &audio) notified = true;
+    if (task == &tx) tx_notified = true;
+}
+uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
+{
+    assert(clear && (ticks == portMAX_DELAY || ticks == pdMS_TO_TICKS(100)));
+    bool *ready = ticks == portMAX_DELAY ? &notified : &tx_notified;
+    if (!*ready) longjmp(idle, 1);
+    *ready = false;
+    return 1;
+}
+
+int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks)
+{
+    assert(client && ticks && len == (int)strlen(data));
+    cJSON *message = cJSON_Parse(data);
+    assert(message);
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(message, "type"));
+    if (!strcmp(type, "voice.diag") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "event")), "boot")) {
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "minFreeInt")) == 17000);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "resetReason")) == 4);
+        boot_seen = true;
+    }
+    if (!strcmp(type, "voice.playback.progress") &&
+        cJSON_GetNumberValue(cJSON_GetObjectItem(message, "playbackStreamId")) == 7 &&
+        cJSON_IsTrue(cJSON_GetObjectItem(message, "finished"))) {
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "playedMs")) == 40);
+        ++lead_ins_finished;
+    }
+    cJSON_Delete(message);
+    return len;
+}
+void vTaskDelay(TickType_t ticks) { assert(ticks == pdMS_TO_TICKS(50)); longjmp(idle, 1); }
+TickType_t xTaskGetTickCount(void) { return (TickType_t)now_ms; }
+int64_t esp_timer_get_time(void) { return now_ms * 1000; }
+void esp_fill_random(void *data, size_t len) { memset(data, 1, len); }
+uint32_t esp_random(void) { return 42; }
+int esp_reset_reason(void) { return 4; }
+size_t heap_caps_get_free_size(unsigned caps) { (void)caps; return 30000; }
+size_t heap_caps_get_minimum_free_size(unsigned caps) { (void)caps; return 17000; }
+const esp_app_desc_t *esp_app_get_description(void)
+{
+    static const esp_app_desc_t app = {.version = "0.1.0"};
+    return &app;
+}
+esp_err_t nearic_https_get_binary(const nearic_update_endpoint_t *ep, const char *path, size_t max,
+                                  uint8_t **data, size_t *len, int *status)
+{
+    (void)ep; (void)path; (void)max; (void)data; (void)len; (void)status;
+    return ESP_FAIL;
+}
+esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t cb, void *ctx)
+{
+    (void)ctx;
+    on_frame = cb;
+    return ESP_OK;
+}
+esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_word_store_t *store)
+{
+    (void)spotter; (void)store;
+    return ESP_OK;
+}
+esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter) { (void)spotter; return ESP_OK; }
+bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
+                                       bool vad, uint8_t *score)
+{
+    (void)spotter; (void)pcm; (void)score;
+    return vad;
+}
+nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
+{
+    return (nearic_audio_duplex_metadata_t){.afe_format = "RMNM", .afe_channels = 4};
+}
+void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool reset)
+{
+    (void)reset;
+    if (out) *out = (nearic_audio_duplex_stats_t){0};
+}
+void nearic_audio_duplex_get_mic_levels(uint8_t levels[9]) { (void)levels; }
+void nearic_audio_duplex_reset_playback_ref(void) {}
+void nearic_audio_duplex_push_playback_ref(const int16_t *pcm, size_t n, bool cue)
+{
+    (void)pcm;
+    if (cue) cue_samples += n;
+}
+bool nearic_audio_volume_available(void) { return true; }
+uint8_t nearic_audio_volume_level(void) { return 65; }
+uint8_t nearic_audio_volume_adjust(int step) { (void)step; return 65; }
+void *nearic_audio_volume_speaker_handle(void) { return output; }
+int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t speaker, int volume)
+{
+    assert(speaker == output && volume == 65);
+    return ESP_CODEC_DEV_OK;
+}
+int esp_codec_dev_write(esp_codec_dev_handle_t speaker, void *data, int bytes)
+{
+    assert(speaker == output && written * 2 + bytes <= sizeof(output));
+    memcpy(output + written, data, bytes);
+    written += bytes / 2;
+    if (written == 1200 * 16) nearic_audio_player_stop(); /* One keyboard loop. */
+    return ESP_CODEC_DEV_OK;
+}
+
+static void tick(void)
+{
+    if (setjmp(idle) == 0) control(NULL);
+    if (setjmp(idle) == 0) tx(NULL);
+}
+
+static void drain(void)
+{
+    written = cue_samples = 0;
+    if (setjmp(idle) == 0) audio(NULL);
+}
+
+static void expect_cue(nearic_earcon_t cue)
+{
+    int16_t expected[1680];
+    size_t samples = nearic_earcon_render(cue, 0, expected, 1680);
+    drain();
+    assert(cue_samples == samples && !memcmp(output, expected, samples * 2));
+}
+
+static void receive(int opcode, const void *data, size_t len)
+{
+    esp_websocket_event_data_t ev = {
+        .op_code = opcode, .data_ptr = data, .data_len = len, .payload_len = len, .fin = true,
+    };
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DATA, &ev);
+}
+
+static void json(const char *text) { receive(1, text, strlen(text)); }
+
+static void frame(uint16_t stream, uint8_t value, bool eof)
+{
+    uint8_t pcm[640], packet[NEARIC_VOICE_WIRE_PACKET_BYTES];
+    memset(pcm, value, sizeof(pcm));
+    const size_t len = nearic_voice_wire_encode_frame(
+        NEARIC_VOICE_FLAG_DOWNLINK | (eof ? NEARIC_VOICE_FLAG_EOF : 0),
+        NEARIC_VOICE_CODEC_PCM_S16LE_16K, stream, value, pcm, sizeof(pcm), packet, sizeof(packet));
+    assert(len == sizeof(packet));
+    receive(2, packet, len);
+}
+
+static nearic_presence_state_t state(void)
+{
+    nearic_presence_state_t current;
+    assert(nearic_voice_stream_client_get_ui_state(&current, NULL, NULL, NULL));
+    return current;
+}
+
+static void test_listen_end(void)
+{
+    assert(nearic_voice_stream_client_tap_to_talk());
+    expect_cue(NEARIC_EARCON_LISTEN);
+    assert(nearic_voice_stream_client_tap_to_talk());
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    json("{\"type\":\"voice.turn.eou\"}");
+    drain();
+    assert(!written && state() == NEARIC_PRESENCE_WORK);
+    assert(nearic_voice_stream_client_cancel_turn());
+
+    assert(nearic_voice_stream_client_tap_to_talk());
+    json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"empty_cancelled\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    assert(state() == NEARIC_PRESENCE_SLEEP);
+
+    assert(nearic_voice_stream_client_tap_to_talk());
+    tick();
+    now_ms += NEARIC_VOICE_LISTEN_WATCHDOG_MS;
+    tick();
+    json("{\"type\":\"voice.turn.cancelled\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    assert(state() == NEARIC_PRESENCE_SLEEP);
+
+    assert(nearic_voice_stream_client_tap_to_talk());
+    json("{\"type\":\"voice.error\"}");
+    drain();
+    assert(written && !cue_samples && state() == NEARIC_PRESENCE_SLEEP);
+
+    assert(nearic_voice_stream_client_tap_to_talk());
+    json("{\"type\":\"voice.turn.eou\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+}
+
+static void test_document_work(bool after_eof)
+{
+    const unsigned finished_before = lead_ins_finished;
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":7}");
+    frame(7, 1, false);
+    if (after_eof) frame(7, 2, true);
+    json("{\"type\":\"voice.turn.document_work\"}");
+    tick();
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(7));
+    if (!after_eof) {
+        frame(7, 2, false);
+        json("{\"type\":\"voice.playback.end\",\"playbackStreamId\":7,\"final\":true}");
+    }
+    tick();
+    assert(state() == NEARIC_PRESENCE_SPEAK && lead_ins_finished == finished_before);
+    drain();
+    assert(cue_samples == 1600 && output[1600] == 0x101 && output[2239] == 0x202);
+    assert(nearic_audio_player_get_played_ms(NULL) == 40);
+    tick();
+    assert(lead_ins_finished == finished_before + 1);
+    assert(state() == NEARIC_PRESENCE_WORK && nearic_voice_presence_ota_locked());
+    drain();
+    assert(!cue_samples && written > 1200 * 16);
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":8}");
+    frame(8, 3, true);
+    drain();
+    assert(!cue_samples && output[0] == 0x303);
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+}
+
+int main(void)
+{
+    assert(nearic_audio_player_init() == ESP_OK);
+    assert(nearic_voice_stream_client_init() == ESP_OK);
+    nearic_voice_stream_client_configure(&(nearic_update_endpoint_t){
+        .host = "fixture.invalid", .access_token = "fixture"}, true);
+    tick();
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    assert(boot_seen);
+    test_listen_end();
+    test_document_work(false);
+    test_document_work(true);
+
+    json("{\"type\":\"voice.turn.document_work\"}");
+    assert(state() == NEARIC_PRESENCE_WORK);
+    drain();
+    assert(!cue_samples && written > 1200 * 16);
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":9}");
+    json("{\"type\":\"voice.turn.document_work\"}");
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":10,\"final\":false}");
+    frame(10, 4, true);
+    drain();
+    tick();
+    assert(state() == NEARIC_PRESENCE_WORK && !notified);
+    now_ms += NEARIC_VOICE_WORK_WATCHDOG_MS;
+    tick();
+    drain();
+    assert(state() == NEARIC_PRESENCE_SLEEP && !written);
+
+    /* A spotter barge-in discards the old lead-in and must not start the keys. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":11}");
+    frame(11, 5, true);
+    json("{\"type\":\"voice.turn.document_work\"}");
+    on_frame((int16_t[320]){0}, true, 0, NULL);
+    tick();
+    assert(state() == NEARIC_PRESENCE_LISTEN);
+    expect_cue(NEARIC_EARCON_LISTEN);
+    assert(written == 1680 + 320);
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+    assert(state() == NEARIC_PRESENCE_OFFLINE);
+    return 0;
+}
