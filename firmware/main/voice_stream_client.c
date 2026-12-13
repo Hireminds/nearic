@@ -551,7 +551,10 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
         const bool spotter_hit = atomic_load(&spotter_available) && g_spotter != NULL &&
             nearic_wake_spotter_process_frame(g_spotter, clean_pcm_320, vad_speech, NULL);
         if (g_presence.wss_connected && spotter_hit) {
-            const uint32_t exact_played_ms = nearic_audio_player_flush_barge_in(NULL);
+            uint32_t tracked_id = 0;
+            const uint32_t played = nearic_audio_player_flush_barge_in(&tracked_id);
+            const uint32_t exact_played_ms = nearic_voice_played_ms(
+                g_presence.turn.playback_stream_id, tracked_id, played);
             report_turn_locked(NEARIC_VOICE_DIAG_BARGE_IN, true, exact_played_ms);
             active_player_token = 0;
             active_downlink_stream_id = 0;
@@ -749,8 +752,9 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
             if (g_presence.turn.playback_stream_id != 0) {
                 uint32_t sid = 0;
                 const uint32_t played = nearic_audio_player_get_played_ms(&sid);
+                const uint32_t stream_id = g_presence.turn.playback_stream_id;
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(
-                    g_presence.turn.playback_stream_id, played, false));
+                    stream_id, nearic_voice_played_ms(stream_id, sid, played), false));
                 g_presence.turn.playback_stream_id = 0;
             }
             if (g_presence.state == NEARIC_PRESENCE_SPEAK) {

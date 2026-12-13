@@ -6,12 +6,13 @@
 static void test_box_dma(void)
 {
     unsigned silent_blocks = 0;
+    bool proven = false;
     int16_t sw[] = {-201, 0};
     int16_t mr[4];
     for (unsigned block = 1; block <= 6; ++block) {
         int16_t rx[] = {32, 1000, 8000, -1500, -32, -1000, 8000, 1500};
         nearic_signal_energy_t raw[4] = {0};
-        nearic_prepare_afe_block(rx, sw, mr, 2, false, &silent_blocks, raw);
+        nearic_prepare_afe_block(rx, sw, mr, 2, false, &proven, &silent_blocks, raw);
         assert(raw[0].peak == 32 && nearic_signal_rms(raw[0], 2) == 32);
         assert(raw[1].peak == 1000 && raw[2].peak == 8000 && raw[3].peak == 1500);
         assert(rx[0] == (block < 5 ? 32 : -201));
@@ -19,10 +20,12 @@ static void test_box_dma(void)
         assert(rx[2] == 8000 && rx[3] == -1500);
         assert(mr[0] == 1000 && mr[1] == rx[0] && mr[2] == -1000 && mr[3] == rx[4]);
     }
+    assert(!proven);
     int16_t rx[] = {0, 40, 0, 10, -33, 11, 0, INT16_MIN};
     nearic_signal_energy_t raw[4] = {0};
-    nearic_prepare_afe_block(rx, sw, NULL, 2, false, &silent_blocks, raw);
+    nearic_prepare_afe_block(rx, sw, NULL, 2, false, &proven, &silent_blocks, raw);
     assert(silent_blocks == 0 && rx[4] == -33 && raw[3].peak == 32768);
+    assert(proven); /* MIC3 above 32 while the local reference exceeds 200. */
     assert(nearic_signal_rms(raw[0], 0) == 0);
     assert(nearic_signal_rms(raw[0], 2) == 23);
 
@@ -30,19 +33,38 @@ static void test_box_dma(void)
     sw[0] = 200;
     rx[4] = 0;
     nearic_signal_energy_t quiet[4] = {0};
-    nearic_prepare_afe_block(rx, sw, NULL, 2, false, &silent_blocks, quiet);
+    nearic_prepare_afe_block(rx, sw, NULL, 2, false, &proven, &silent_blocks, quiet);
     assert(silent_blocks == 0 && rx[0] == 0);
 
     /* A short earcon can end before the ordinary five-block missing-MIC3 threshold. */
+    bool fresh = false;
     sw[0] = -3500;
     nearic_signal_energy_t missing[4] = {0};
-    nearic_prepare_afe_block(rx, sw, mr, 2, true, &silent_blocks, missing);
-    assert(rx[0] == sw[0] && mr[1] == sw[0] && missing[0].peak == 0);
+    nearic_prepare_afe_block(rx, sw, mr, 2, true, &fresh, &silent_blocks, missing);
+    assert(rx[0] == sw[0] && mr[1] == sw[0] && missing[0].peak == 0 && !fresh);
     assert(mr[0] == 40 && mr[2] == 11);
     rx[0] = 1200;
     nearic_signal_energy_t hardware[4] = {0};
-    nearic_prepare_afe_block(rx, sw, mr, 2, true, &silent_blocks, hardware);
-    assert(rx[0] == 1200 && mr[1] == 1200 && silent_blocks == 0);
+    nearic_prepare_afe_block(rx, sw, mr, 2, true, &fresh, &silent_blocks, hardware);
+    assert(rx[0] == 1200 && mr[1] == 1200 && silent_blocks == 0 && fresh);
+    /* Once MIC3 has carried playback, a lagging silent edge block is never swapped. */
+    rx[0] = 0;
+    nearic_signal_energy_t edge[4] = {0};
+    nearic_prepare_afe_block(rx, sw, mr, 2, true, &fresh, &silent_blocks, edge);
+    assert(rx[0] == 0 && mr[1] == 0 && silent_blocks == 1);
+    /* The delayed onset arrives once, on MIC3, even with a different local sample. */
+    rx[0] = -3500;
+    sw[0] = 900;
+    nearic_signal_energy_t delayed[4] = {0};
+    nearic_prepare_afe_block(rx, sw, mr, 2, true, &fresh, &silent_blocks, delayed);
+    assert(mr[1] == -3500 && silent_blocks == 0);
+    /* A sustained hardware dropout still uses the ordinary five-block fallback. */
+    for (unsigned block = 1; block <= 5; ++block) {
+        rx[0] = 0;
+        nearic_signal_energy_t dropout[4] = {0};
+        nearic_prepare_afe_block(rx, sw, NULL, 2, true, &fresh, &silent_blocks, dropout);
+        assert(rx[0] == (block < 5 ? 0 : 900));
+    }
 }
 
 static void test_playback(void)

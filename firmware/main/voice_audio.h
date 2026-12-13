@@ -29,8 +29,8 @@ static inline uint32_t nearic_signal_rms(nearic_signal_energy_t energy, uint64_t
 /* BOX-3B ES7210 I2S STD DMA halfwords: MIC3 (ref), MIC1, MIC4 (unused), MIC2.
  * Measure the original slots before replacing a missing reference or packing MR. */
 static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_ref, int16_t *mr_2ch,
-                                            size_t n, bool earcon, unsigned *silent_blocks,
-                                            nearic_signal_energy_t raw[4])
+                                            size_t n, bool earcon, bool *mic3_proven,
+                                            unsigned *silent_blocks, nearic_signal_energy_t raw[4])
 {
     uint32_t sw_peak = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -46,9 +46,13 @@ static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_r
     } else if (*silent_blocks < 5) {
         ++*silent_blocks;
     }
-    /* Five feed blocks can outlast the entire earcon. Prefer a live MIC3,
-     * but supply the known local reference immediately on a silent slot. */
-    const bool use_sw = *silent_blocks == 5 || (earcon && raw[0].peak <= 32 && sw_peak > 0);
+    if (sw_peak > 200 && raw[0].peak > 32) *mic3_proven = true;
+    /* Five feed blocks can outlast the entire earcon. Until MIC3 has carried
+     * playback once, supply the known local reference on a silent slot at once.
+     * A proven MIC3 keeps priority: its loopback may trail the local copy by a
+     * block, and a swapped edge block would show AEC the cue onset twice. */
+    const bool use_sw = *silent_blocks == 5 ||
+                        (earcon && !*mic3_proven && raw[0].peak <= 32 && sw_peak > 0);
     if (use_sw || mr_2ch != NULL) {
         for (size_t i = 0; i < n; ++i) {
             if (use_sw) rx_4ch[i * 4U] = sw_ref[i];
@@ -63,6 +67,12 @@ static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_r
 static inline bool nearic_voice_can_resume(bool rebuffering, size_t used, bool eof)
 {
     return !rebuffering || used >= VOICE_STREAM_REBUFFER_BYTES || eof;
+}
+
+/* A new playback.start can precede the player reset while volume is restored. */
+static inline uint32_t nearic_voice_played_ms(uint32_t stream_id, uint32_t tracked_id, uint32_t played_ms)
+{
+    return stream_id != 0 && stream_id == tracked_id ? played_ms : 0;
 }
 
 static inline uint16_t nearic_voice_followup_vad_streak(uint16_t streak, bool speech, uint64_t elapsed_ms)

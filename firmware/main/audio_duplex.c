@@ -171,6 +171,7 @@ static void duplex_feed_task(void *arg)
     int16_t *sw_ref = rx_4ch + n * 4U;
     int16_t *mr_2ch = afe_input_channels == 2 ? sw_ref + n : NULL;
     unsigned silent_blocks = 0, generation = 0;
+    bool mic3_proven = false;
     atomic_store(&feed_alive, true);
     while (atomic_load(&duplex_running)) {
         const int read_bytes = (int)(n * 4U * sizeof(int16_t));
@@ -187,7 +188,7 @@ static void duplex_feed_task(void *arg)
         if (current != generation) silent_blocks = 0;
         generation = current;
         nearic_signal_energy_t raw[4] = {0};
-        nearic_prepare_afe_block(rx_4ch, sw_ref, mr_2ch, n, earcon, &silent_blocks, raw);
+        nearic_prepare_afe_block(rx_4ch, sw_ref, mr_2ch, n, earcon, &mic3_proven, &silent_blocks, raw);
         const int fed = afe_iface->feed(afe_data, mr_2ch != NULL ? mr_2ch : rx_4ch);
         portENTER_CRITICAL(&stats_lock);
         for (size_t i = 0; i < 4; ++i) merge_energy(&stats.raw[i], raw[i]);

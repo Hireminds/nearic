@@ -46,7 +46,7 @@ static jmp_buf idle;
 static bool notified;
 static int16_t output[8192], ref[FRAME];
 static size_t written, ref_samples, cue_samples;
-static bool interrupt_cue;
+static size_t interrupt_at;
 static uint32_t pending_token;
 static int16_t speech[VOICE_STREAM_PREBUFFER_BYTES / 2];
 
@@ -120,12 +120,12 @@ int esp_codec_dev_write(esp_codec_dev_handle_t speaker, void *data, int bytes)
         ref_samples = 0;
     } else {
         /* After flush only the stop tail may reach the codec without a reference. */
-        assert(interrupt_cue && count == FRAME);
+        assert(interrupt_at && count == FRAME);
         assert(memcmp(data, (int16_t[FRAME]){0}, bytes) == 0);
     }
     memcpy(output + written, data, bytes);
     written += count;
-    if (interrupt_cue && written == FRAME) {
+    if (written == interrupt_at) {
         assert(nearic_audio_player_flush_barge_in(NULL) == 0);
     }
     return ESP_CODEC_DEV_OK;
@@ -181,14 +181,37 @@ int main(void)
     assert(cue_samples == 0 && !memcmp(output, speech, FRAME * 2));
     assert(nearic_audio_player_get_played_ms(&id) == 20 && id == 11);
 
+    /* A barge-in after playback.start but before the player opens stream 12
+     * must not report the previous stream's position. */
+    const uint32_t played = nearic_audio_player_flush_barge_in(&id);
+    assert(nearic_voice_played_ms(11, id, played) == 20);
+    assert(nearic_voice_played_ms(12, id, played) == 0);
+
     /* A new turn with a short EOF still gets the full prefix, exactly once. */
     play_short_stream(12, 2, FRAME);
     assert(cue_samples == PREFIX_SAMPLES && !memcmp(output + PREFIX_SAMPLES, speech, FRAME * 2));
     assert(nearic_audio_player_get_played_ms(&id) == 20 && id == 12);
-    interrupt_cue = true;
-    play_short_stream(13, 3, FRAME);
-    assert(cue_samples == FRAME && written == 2 * FRAME);
-    assert(nearic_audio_player_get_played_ms(&id) == 0 && id == 13);
-    assert(!nearic_audio_player_voice_stream_busy(13));
+
+    /* Interrupt at every DAC boundary, including the end of the quiet gap. */
+    for (interrupt_at = FRAME; interrupt_at <= PREFIX_SAMPLES; interrupt_at += FRAME) {
+        const uint32_t stream = 12 + interrupt_at / FRAME;
+        play_short_stream(stream, stream, FRAME);
+        assert(cue_samples == interrupt_at && written == interrupt_at + FRAME);
+        assert(nearic_audio_player_get_played_ms(&id) == 0 && id == stream);
+        assert(!nearic_audio_player_voice_stream_busy(stream));
+    }
+    interrupt_at = 0;
+
+    /* Cancelling before the worker runs must not consume the new turn's cue. */
+    uint32_t cancelled = nearic_audio_player_voice_stream_begin(18, 18);
+    assert(nearic_audio_player_stream_write(cancelled, (const uint8_t *)speech, FRAME * 2));
+    nearic_audio_player_stream_end(cancelled, false);
+    run_worker();
+    assert(!written && !nearic_audio_player_voice_stream_busy(18));
+    play_short_stream(19, 18, FRAME);
+    assert(cue_samples == PREFIX_SAMPLES && nearic_audio_player_get_played_ms(&id) == 20 && id == 19);
+    nearic_audio_player_stop();
+    play_short_stream(20, 19, FRAME);
+    assert(cue_samples == PREFIX_SAMPLES && nearic_audio_player_get_played_ms(&id) == 20 && id == 20);
     return 0;
 }
