@@ -32,5 +32,5 @@ esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_clie
 #define esp_websocket_client_destroy(client) ((void)(client))
 #define esp_websocket_client_set_reconnect_timeout(client, ms) ((void)(ms))
 #define esp_websocket_client_is_connected(client) ((client) != NULL)
-#define esp_websocket_client_send_bin(client, data, len, ticks) (len)
+int esp_websocket_client_send_bin(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks);
 int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks);

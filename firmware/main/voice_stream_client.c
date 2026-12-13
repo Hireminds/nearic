@@ -30,7 +30,8 @@
 #define VOICE_RECONNECT_MAX_MS 10000
 #define VOICE_PING_INTERVAL_SEC 15
 #define VOICE_PONG_TIMEOUT_SEC 12
-#define VOICE_PROGRESS_REPORT_MS 200
+#define VOICE_WS_SEND_TIMEOUT_MS 5000
+#define VOICE_PROGRESS_REPORT_MS 400
 #define VOICE_FOLLOWUP_SPEECH_FRAMES 3U  /* 60 ms post-AEC speech onset continues dialogue in follow-up */
 
 #define VOICE_TX_QUEUE_CAP 96U
@@ -97,6 +98,7 @@ static uint32_t reply_turn;
 static bool turn_active;
 
 static esp_websocket_client_handle_t ws_client;
+static atomic_bool ws_client_live;
 static char ws_host[256];
 static uint16_t ws_port;
 static char *ws_ca_pem;
@@ -393,9 +395,12 @@ static void voice_ws_tx_worker(void *arg)
             xSemaphoreTake(ws_lifecycle_lock, portMAX_DELAY);
             esp_websocket_client_handle_t client = ws_client;
             if (client != NULL && esp_websocket_client_is_connected(client)) {
+                /* esp_websocket_client aborts the entire TCP/TLS socket when send times out.
+                 * Give the dedicated Core 0 TX worker a full network retransmit budget. */
+                const TickType_t send_timeout = pdMS_TO_TICKS(VOICE_WS_SEND_TIMEOUT_MS);
                 const int written = item.is_binary
-                    ? esp_websocket_client_send_bin(client, (const char *)item.bin_packet, len, pdMS_TO_TICKS(80))
-                    : esp_websocket_client_send_text(client, item.json_owned, len, pdMS_TO_TICKS(150));
+                    ? esp_websocket_client_send_bin(client, (const char *)item.bin_packet, len, send_timeout)
+                    : esp_websocket_client_send_text(client, item.json_owned, len, send_timeout);
                 if (!item.is_diag) nearic_voice_tx_result(&tx, len, written);
             }
             xSemaphoreGive(ws_lifecycle_lock);
@@ -569,13 +574,9 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
             if (nearic_presence_on_barge_in(&g_presence, turn_id, exact_played_ms, 500U)) {
                 listen_turn = transmit_turn_start_and_preroll_locked(spotter_hit);
             }
-        } else if (nearic_presence_allow_uplink(&g_presence) && vad_speech) {
-            /* Stream post-AEC speech frames during active playback so Service STT can classify
-             * short backchannel ("угу" -> soft duck) vs multi-word barge-in! */
-            const uint16_t slot = g_presence.turn.turn_slot;
-            const uint32_t seq = g_presence.turn.tx_seq++;
-            enqueue_tx_pcm_frame(0, slot, seq, (const uint8_t *)clean_pcm_320);
         }
+        /* Do not transmit orphan uplink PCM frames without an active capturing turn:
+         * local AEC + 500 ms preroll stay hot in PSRAM while keeping 2.4 GHz Wi-Fi clear for downlink TTS. */
         xSemaphoreGive(voice_lock);
         cue_listen(listen_turn);
         return;
@@ -928,6 +929,9 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         purge_all_tx_items();
 
         xSemaphoreTake(voice_lock, portMAX_DELAY);
+        /* If the entire speech stream already arrived in PSRAM (EOF seen), let the player
+         * finish speaking the buffered tail smoothly while the socket reconnects in background. */
+        const bool drain_completed_speech = downlink_eof_seen && active_player_token != 0;
         nearic_presence_set_wss_connected(&g_presence, false);
         reset_downlink_locked();
         if (event_id == WEBSOCKET_EVENT_DISCONNECTED) {
@@ -943,7 +947,9 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
             }
         }
         xSemaphoreGive(voice_lock);
-        nearic_audio_player_stop();
+        if (!drain_completed_speech) {
+            nearic_audio_player_stop();
+        }
         return;
     }
 
@@ -1127,6 +1133,16 @@ static void wake_download_worker(void *arg)
 
 static void manage_ws_lifecycle(void)
 {
+    /* Fast path: skip ws_lifecycle_lock during steady-state turns so a retransmit
+     * inside voice_ws_tx_worker never stalls the 50 ms local presence tick. */
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    const bool quick_want = ws_should_connect && ws_host[0] != '\0' && ws_token[0] != '\0';
+    const bool quick_recreate = ws_recreate_needed;
+    xSemaphoreGive(voice_lock);
+    if (quick_want == atomic_load(&ws_client_live) && !quick_recreate) {
+        return;
+    }
+
     xSemaphoreTake(ws_lifecycle_lock, portMAX_DELAY);
 
     xSemaphoreTake(voice_lock, portMAX_DELAY);
@@ -1138,6 +1154,7 @@ static void manage_ws_lifecycle(void)
     if ((!want || recreate) && ws_client != NULL) {
         esp_websocket_client_handle_t old = ws_client;
         ws_client = NULL;
+        atomic_store(&ws_client_live, false);
         (void)esp_websocket_client_stop(old);
         (void)esp_websocket_client_destroy(old);
         purge_all_tx_items();
@@ -1145,6 +1162,9 @@ static void manage_ws_lifecycle(void)
         nearic_presence_set_wss_connected(&g_presence, false);
         reset_downlink_locked();
         xSemaphoreGive(voice_lock);
+        if (!want) {
+            nearic_audio_player_stop();
+        }
     }
 
     if (want && ws_client == NULL) {
@@ -1176,6 +1196,7 @@ static void manage_ws_lifecycle(void)
         };
         ws_client = esp_websocket_client_init(&cfg);
         if (ws_client != NULL) {
+            atomic_store(&ws_client_live, true);
             (void)esp_websocket_register_events(ws_client, WEBSOCKET_EVENT_ANY, on_ws_event, NULL);
             (void)esp_websocket_client_start(ws_client);
         }
@@ -1428,10 +1449,18 @@ bool nearic_voice_stream_client_get_ui_state(nearic_presence_state_t *out_state,
         return false;
     }
     xSemaphoreTake(voice_lock, portMAX_DELAY);
-    if (out_state != NULL) *out_state = g_presence.state;
-    if (out_hero_mode != NULL) *out_hero_mode = nearic_presence_to_hero_mode(&g_presence);
+    const nearic_presence_state_t st = g_presence.state;
+    nearic_demo_mode_t hero = nearic_presence_to_hero_mode(&g_presence);
+    if (out_state != NULL) *out_state = st;
     if (out_wss_connected != NULL) *out_wss_connected = g_presence.wss_connected;
     xSemaphoreGive(voice_lock);
+    if (out_hero_mode != NULL) {
+        if ((st == NEARIC_PRESENCE_OFFLINE || st == NEARIC_PRESENCE_SLEEP) &&
+            nearic_audio_player_is_playing()) {
+            hero = NEARIC_DEMO_MODE_SPEAK;
+        }
+        *out_hero_mode = hero;
+    }
     if (out_mic_levels != NULL) {
         nearic_audio_duplex_get_mic_levels(out_mic_levels);
     }
@@ -1450,7 +1479,12 @@ bool nearic_voice_stream_client_tap_to_talk(void)
 
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     const bool connected = g_presence.wss_connected;
-    if (connected) {
+    const bool draining_tail = (g_presence.state == NEARIC_PRESENCE_OFFLINE ||
+                                g_presence.state == NEARIC_PRESENCE_SLEEP) &&
+                               nearic_audio_player_is_playing();
+    if (draining_tail) {
+        stopped = true;
+    } else if (connected) {
         nearic_presence_on_tap(&g_presence, turn_id, nearic_voice_preroll_available_ms(&g_preroll),
                                now_monotonic_ms(), &started, &ended, &stopped);
         if (started) {
@@ -1474,7 +1508,7 @@ bool nearic_voice_stream_client_tap_to_talk(void)
     if (stopped) {
         nearic_audio_player_stop();
     }
-    return connected && (started || ended || stopped);
+    return stopped || (connected && (started || ended));
 }
 
 bool nearic_voice_stream_client_cancel_turn(void)

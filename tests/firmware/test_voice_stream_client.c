@@ -24,7 +24,8 @@ static TaskFunction_t control, audio, tx;
 static nearic_audio_duplex_frame_cb_t on_frame;
 static jmp_buf idle;
 static bool notified, tx_notified, fail_psram, hw_muted = true;
-static unsigned boot_count, turn_end_count, tx_psram_attempts, tx_internal_attempts;
+static unsigned boot_count, turn_end_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
+static bool spotter_matches = true;
 static uint32_t mic_recoveries;
 static uint8_t volume_level = 65;
 static bool in_audio_worker;
@@ -87,9 +88,16 @@ esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_clie
     return &ws_handler;
 }
 
+int esp_websocket_client_send_bin(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks)
+{
+    assert(client && data && len > 0 && ticks == pdMS_TO_TICKS(5000));
+    ++bin_sent_count;
+    return len;
+}
+
 int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks)
 {
-    assert(client && ticks && len == (int)strlen(data));
+    assert(client && ticks == pdMS_TO_TICKS(5000) && len == (int)strlen(data));
     cJSON *message = cJSON_Parse(data);
     assert(message);
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(message, "type"));
@@ -151,7 +159,7 @@ bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter, const int
                                        bool vad, uint8_t *score)
 {
     (void)spotter; (void)pcm; (void)score;
-    return vad;
+    return spotter_matches && vad;
 }
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
@@ -362,5 +370,22 @@ int main(int argc, char **argv)
         assert(boot_count == n);
         ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
     }
+
+    /* During SPEAK, non-spotter VAD frames must not emit orphan uplink packets, and a
+     * completed speech buffer (EOF already received) must finish playing across WS disconnect. */
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":12}");
+    frame(12, 6, true);
+    const unsigned bin_before = bin_sent_count;
+    spotter_matches = false;
+    on_frame((int16_t[320]){0}, true, 1200, NULL);
+    spotter_matches = true;
+    tick();
+    assert(bin_sent_count == bin_before && state() == NEARIC_PRESENCE_SPEAK);
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+    assert(state() == NEARIC_PRESENCE_OFFLINE);
+    drain();
+    assert(cue_samples == 1600 && output[1600] == 0x606);
     return 0;
 }
