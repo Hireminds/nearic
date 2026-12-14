@@ -126,6 +126,7 @@
 
 - В `wake_spotter_tflm.cc` и `wake_spotter.c` окно выбирается по входу модели в пределах `32..64` кадров. Для `1.x` это `49×40` (`980 мс`), для `2.x` — `64×40` (`1280 мс`). Арена занимает `96 КиБ` в Octal PSRAM, пакет весов — до `120 КиБ`.
 - В `voice_stream_client.c` и `voice_stream_wire.c` сервис управляет диагностикой без перепрошивки через `voice.spotter.diag` (`enabled`, `ttlSec`) и `spotterDiagTtlSec` в `voice.ready`. По умолчанию она выключена (`0 байт` дополнительного трафика). При включении `voice.diag` с `event: "spotter_attempt"` передаёт `triggered`, `peakScore`, `secondScore`, `threshold`, `speechMs`, `evalFrames`, `sustPeakQ2`, `cleanRms`, `cleanPeak`, `speakerActive`.
+- В `0.1.2-rc.40` приёмная задача `esp_websocket_client` (`+6`), `LVGL` (`+4`) и `nearic_service` (`+3`) закреплены за `Core 0`, а `wake_spotter.c` применяет адаптивный шаг (`40 мс` в фоне и `60 мс` при активном динамике) с мгновенным переходом на `20 мс` и ретроспективной допроверкой пропущенных кадров из `rel_q2_history`.
 
 **Checkpoint**: Все 4 пользовательские истории работают совместно с 3D-героем в рамках бюджета PSRAM (`~3,2 МиБ / 16 МиБ`).
 

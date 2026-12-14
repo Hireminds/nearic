@@ -13,9 +13,9 @@ enum {
 
 typedef struct {
     const char *host, *path, *cert_pem, *headers;
-    int port, transport, buffer_size, task_stack, task_prio;
+    int port, transport, buffer_size, task_stack, task_prio, task_core_id;
     int ping_interval_sec, pingpong_timeout_sec, reconnect_timeout_ms;
-    bool enable_close_reconnect;
+    bool task_core_id_set, enable_close_reconnect;
 } esp_websocket_client_config_t;
 
 typedef struct {

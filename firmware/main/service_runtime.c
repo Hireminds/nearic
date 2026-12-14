@@ -374,8 +374,8 @@ esp_err_t nearic_service_runtime_start(const nearic_pilot_profile_t *profile)
         !valid_registration_url(profile->registration_url)) {
         return ESP_ERR_INVALID_ARG;
     }
-    return xTaskCreate(poll_service, "nearic_service", SERVICE_STACK_BYTES, (void *)profile,
-                       tskIDLE_PRIORITY + 3, &worker) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    return xTaskCreatePinnedToCore(poll_service, "nearic_service", SERVICE_STACK_BYTES, (void *)profile,
+                                   tskIDLE_PRIORITY + 3, &worker, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 static bool change_link(bool online)
