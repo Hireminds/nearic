@@ -186,6 +186,64 @@ int main(void)
     }
     assert(low_peak > high_peak + 80);
 
+    /* 4. Loud broadband noise starting after a quiet boot adapts via 2-block Minimum Statistics even
+     * while VAD stays true continuously, and loud leading speech does not crush wake-word contrast. */
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    for (int i = 0; i < 8; ++i) {
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, silence, false, false, NULL));
+    }
+    const float quiet_bin10 = spotter.noise_floor_db[10];
+    g_stub_next_prob = 5;
+    for (int i = 0; i < 70; ++i) {
+        for (size_t s = 0; s < 320U; ++s) {
+            lcg = lcg * 1664525U + 1013904223U;
+            tone[s] = (int16_t)(((int32_t)(lcg >> 16) % 801) - 400);
+        }
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    }
+    assert(spotter.noise_floor_db[10] > quiet_bin10 + 15.0f);
+
+    /* Loud prefix word in frames 0..16 followed by softer 420 Hz formant in tail 32 frames. */
+    for (int i = 0; i < 17; ++i) {
+        fill_sine_pcm(tone, 1800.0f, 14000.0f, &phase);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    }
+    for (int i = 0; i < 32; ++i) {
+        fill_sine_pcm(tone, 420.0f, 900.0f, &phase);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    }
+    low_peak = -128;
+    for (size_t b = 2; b <= 8; ++b) {
+        if ((int)last_mel[b] > low_peak) low_peak = (int)last_mel[b];
+    }
+    assert(low_peak > 80);
+
+    /* 5. Hysteresis + 1-frame mild-dip grace confirms [90, 52, 78] while rejecting deep-dip [90, 20, 78]. */
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    for (int i = 0; i < 20; ++i) {
+        fill_sine_pcm(tone, 420.0f, 2000.0f, &phase);
+        g_stub_next_prob = 0;
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    }
+    /* Ensure next frame lands on eval_phase == 0 */
+    spotter.eval_phase = 0;
+    spotter.hit_streak = 0;
+    g_stub_next_prob = 90;
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    g_stub_next_prob = 20;
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    assert(spotter.hit_streak == 0);
+    g_stub_next_prob = 78;
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+
+    spotter.eval_phase = 0;
+    g_stub_next_prob = 90;
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    g_stub_next_prob = 52;
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    g_stub_next_prob = 78;
+    assert(nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+
     /* The previous interpreter must be released with its original bytes intact. */
     builtin_nearic[sizeof(builtin_nearic) - 1U] ^= 1;
     assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);

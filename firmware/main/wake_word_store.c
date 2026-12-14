@@ -230,7 +230,7 @@ static void populate_builtin_fallback(nearic_wake_word_store_t *store)
     nearic_wake_word_model_t fallback = {0};
     strcpy(fallback.word_id, "nearic");
     strcpy(fallback.display_name, "Nearic | Ниарик");
-    strcpy(fallback.version, "1.0.2");
+    strcpy(fallback.version, "1.0.3");
     fallback.slot_index = 0;
     fallback.threshold_scaled = NEARIC_WAKE_THRESHOLD_DEFAULT;
     fallback.staged_pending = false;
@@ -241,9 +241,9 @@ static void populate_builtin_fallback(nearic_wake_word_store_t *store)
         fallback.weights_size = (uint32_t)store->hal.builtin_nearic_size;
         compute_sha256(store->hal.builtin_nearic_weights, store->hal.builtin_nearic_size, fallback.sha256);
     } else {
-        /* Deterministic SHA-256 of nearic@1.0.2 default 16-byte-aligned DS-CNN package. */
+        /* Deterministic SHA-256 of nearic@1.0.3 default 16-byte-aligned DS-CNN package. */
         (void)nearic_wake_word_decode_sha256_hex(
-            "e7e76b48f67f196f66cabb1781e7a2571c613f948200cda34ac3e4f11169abfb",
+            "8dc786e24f11771d934ce7ba32bf13a9fc4a93a9a72f1341eb3751578f8964e1",
             fallback.sha256);
         fallback.weights_size = 58768U;
     }

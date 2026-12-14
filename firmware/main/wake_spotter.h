@@ -25,6 +25,8 @@ typedef struct {
     int8_t mel_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     uint8_t rel_q2_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
+    float min_curr_db[NEARIC_SPOTTER_MEL_BINS];
+    float min_prev_db[NEARIC_SPOTTER_MEL_BINS];
     float fft_re[NEARIC_SPOTTER_FFT_N];
     float fft_im[NEARIC_SPOTTER_FFT_N];
     float fft_power[NEARIC_SPOTTER_FFT_N / 2U + 1U];
@@ -34,7 +36,9 @@ typedef struct {
     bool prev_pcm_valid;
     uint16_t frames_filled;
     uint16_t cooldown_remaining;
+    uint16_t min_block_frames;
     uint8_t hit_streak;
+    uint8_t hit_grace;
     uint8_t eval_phase;
     uint8_t vad_hangover;
     uint8_t active_threshold_scaled;

@@ -184,66 +184,139 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
         db_bins[m] = 10.0f * log10f(sum + 1e-9f);
     }
 
-    const bool seed_now = !spotter->noise_floor_seeded && !vad_speech && !speaker_active;
+    const bool seed_quiet = !spotter->noise_floor_seeded && !vad_speech && !speaker_active;
+    const bool track_min = !speaker_active;
+    const bool first_in_block = track_min && (spotter->min_block_frames == 0U);
+
     for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
         float floor_m = spotter->noise_floor_db[m];
         const float db = db_bins[m];
-        if (seed_now) {
+        if (seed_quiet) {
             floor_m = db;
-        } else if (db < floor_m) {
-            floor_m = 0.92f * floor_m + 0.08f * db;
-        } else if (!vad_speech && !speaker_active) {
-            if (db < floor_m + 8.0f) {
-                floor_m = 0.94f * floor_m + 0.06f * db;
-            } else {
-                floor_m = 0.985f * floor_m + 0.015f * db;
+            spotter->min_prev_db[m] = db;
+            spotter->min_curr_db[m] = db;
+        } else {
+            if (track_min) {
+                if (first_in_block || db < spotter->min_curr_db[m]) {
+                    spotter->min_curr_db[m] = db;
+                }
             }
-        } else if (!speaker_active && db < floor_m + 12.0f) {
-            /* Ultra-slow ambient drift when stationary noise trips VAD; strictly frozen during playback. */
-            floor_m = 0.9995f * floor_m + 0.0005f * db;
+            if (!vad_speech && !speaker_active) {
+                if (spotter->frames_filled < 16U) {
+                    floor_m = 0.75f * floor_m + 0.25f * db;
+                } else if (db < floor_m) {
+                    floor_m = 0.92f * floor_m + 0.08f * db;
+                } else if (db < floor_m + 8.0f) {
+                    floor_m = 0.94f * floor_m + 0.06f * db;
+                } else {
+                    floor_m = 0.985f * floor_m + 0.015f * db;
+                }
+            } else if (db < floor_m) {
+                floor_m = 0.96f * floor_m + 0.04f * db;
+            }
         }
         if (floor_m < -88.0f) floor_m = -88.0f;
-        if (floor_m > -25.0f) floor_m = -25.0f;
+        if (floor_m > -15.0f) floor_m = -15.0f;
         spotter->noise_floor_db[m] = floor_m;
+    }
 
-        float rel_db = db - floor_m;
+    if (seed_quiet) {
+        spotter->noise_floor_seeded = true;
+        spotter->min_block_frames = 1U;
+    } else if (track_min) {
+        ++spotter->min_block_frames;
+        if (spotter->min_block_frames >= 20U) {
+            /* Two-block (0.80 s) Minimum-Statistics noise floor estimator: adapts rapidly when
+             * ambient noise rises and holds VAD active, without tracking transient speech formants
+             * or loudspeaker echo (strictly frozen while speaker_active is true). */
+            for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+                const float c_min = spotter->min_curr_db[m];
+                if (!spotter->noise_floor_seeded) {
+                    float f0 = c_min + 3.2f;
+                    if (f0 < -88.0f) f0 = -88.0f;
+                    if (f0 > -15.0f) f0 = -15.0f;
+                    spotter->noise_floor_db[m] = f0;
+                } else {
+                    const float p_min = spotter->min_prev_db[m];
+                    const float min2 = c_min < p_min ? c_min : p_min;
+                    const float est = min2 + 3.2f;
+                    if (est > spotter->noise_floor_db[m]) {
+                        float f1 = 0.15f * spotter->noise_floor_db[m] + 0.85f * est;
+                        if (f1 < -88.0f) f1 = -88.0f;
+                        if (f1 > -15.0f) f1 = -15.0f;
+                        spotter->noise_floor_db[m] = f1;
+                    }
+                }
+                spotter->min_prev_db[m] = c_min;
+            }
+            spotter->noise_floor_seeded = true;
+            spotter->min_block_frames = 0U;
+        }
+    }
+
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        float rel_db = db_bins[m] - spotter->noise_floor_db[m];
         if (rel_db < 0.0f) rel_db = 0.0f;
         if (rel_db > 50.0f) rel_db = 50.0f;
         int q2 = (int)(rel_db * 4.0f + 0.5f);
         if (q2 > 200) q2 = 200;
         out_rel_q2[m] = (uint8_t)q2;
     }
-    if (seed_now) {
-        spotter->noise_floor_seeded = true;
-    }
 }
 
 static bool normalize_window_to_mel_int8(nearic_wake_spotter_t *spotter)
 {
+    /* Measure contrast and sustained 60 ms formant energy over the most recent 32 frames (640 ms)
+     * so a louder leading greeting ("ПРИВЕТ, тамагент") in frames 0..16 never crushes wake-word
+     * contrast, while 1-frame Rayleigh noise speckles in broadband hiss are rejected before TFLM. */
     const size_t total = NEARIC_SPOTTER_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS;
+    const size_t tail_start_frame = NEARIC_SPOTTER_WINDOW_FRAMES - 32U;
+    const size_t tail_bins = 32U * NEARIC_SPOTTER_MEL_BINS;
     const uint8_t *src = &spotter->rel_q2_history[0][0];
-    uint16_t hist[201] = {0};
-    for (size_t i = 0; i < total; ++i) {
-        const uint8_t v = src[i] <= 200U ? src[i] : 200U;
-        ++hist[v];
+    const uint8_t *tail = &spotter->rel_q2_history[tail_start_frame][0];
+    uint16_t hist_raw[201] = {0};
+    uint16_t hist_sustained[201] = {0};
+
+    for (size_t i = 0; i < tail_bins; ++i) {
+        const uint8_t v = tail[i] <= 200U ? tail[i] : 200U;
+        ++hist_raw[v];
+    }
+    for (size_t f = tail_start_frame + 2U; f < NEARIC_SPOTTER_WINDOW_FRAMES; ++f) {
+        const uint8_t *r0 = spotter->rel_q2_history[f - 2U];
+        const uint8_t *r1 = spotter->rel_q2_history[f - 1U];
+        const uint8_t *r2 = spotter->rel_q2_history[f];
+        for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+            uint16_t avg = (uint16_t)(((uint16_t)r0[m] + (uint16_t)r1[m] + (uint16_t)r2[m] + 1U) / 3U);
+            if (avg > 200U) avg = 200U;
+            ++hist_sustained[avg];
+        }
     }
 
-    uint16_t acc = 0;
+    uint16_t acc_sust = 0;
+    int sust_peak_q2 = 0;
+    for (int v = 200; v >= 0; --v) {
+        acc_sust = (uint16_t)(acc_sust + hist_sustained[v]);
+        if (acc_sust >= 12U) {
+            sust_peak_q2 = v;
+            break;
+        }
+    }
+    if (sust_peak_q2 < 24) {
+        return false;
+    }
+
+    uint16_t acc_top = 0;
     int peak_q2 = 0;
     for (int v = 200; v >= 0; --v) {
-        acc = (uint16_t)(acc + hist[v]);
-        if (acc >= 20U) {
+        acc_top = (uint16_t)(acc_top + hist_raw[v]);
+        if (acc_top >= 16U) {
             peak_q2 = v;
             break;
         }
     }
-    /* Reject stationary broadband room hiss (< 11.0 dB narrowband formant SNR above per-bin floor) before TFLM. */
-    if (peak_q2 < 44) {
-        return false;
-    }
 
     int span_q2 = (peak_q2 * 118 + 50) / 100;
-    if (span_q2 < 60) span_q2 = 60;   /* 15.0 dB minimum dynamic span */
+    if (span_q2 < 48) span_q2 = 48;   /* 12.0 dB minimum dynamic span */
     if (span_q2 > 192) span_q2 = 192; /* 48.0 dB maximum dynamic span */
 
     int8_t lut[201];
@@ -295,12 +368,16 @@ static void spotter_reset_frontend(nearic_wake_spotter_t *spotter)
     memset(spotter->prev_pcm, 0, sizeof(spotter->prev_pcm));
     for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
         spotter->noise_floor_db[m] = -65.0f;
+        spotter->min_curr_db[m] = -65.0f;
+        spotter->min_prev_db[m] = -65.0f;
     }
     spotter->noise_floor_seeded = false;
     spotter->prev_pcm_valid = false;
     spotter->frames_filled = 0;
     spotter->cooldown_remaining = 0;
+    spotter->min_block_frames = 0;
     spotter->hit_streak = 0;
+    spotter->hit_grace = 0;
     spotter->eval_phase = 0;
     spotter->vad_hangover = 0;
 }
@@ -406,12 +483,14 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
     if (spotter->cooldown_remaining > 0) {
         --spotter->cooldown_remaining;
         spotter->hit_streak = 0;
+        spotter->hit_grace = 0;
         spotter->eval_phase = 0;
         spotter->vad_hangover = 0;
         return false;
     }
     if ((!vad_speech && spotter->vad_hangover == 0U) || spotter->frames_filled < 16U) {
         spotter->hit_streak = 0;
+        spotter->hit_grace = 0;
         spotter->eval_phase = 0;
         return false;
     }
@@ -420,7 +499,7 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
     }
 
     /* Evaluate TFLM every 40 ms (stride = 2) in steady state, switching immediately to
-     * 20 ms confirmation (stride = 1) on the frame right after an initial hit. */
+     * 20 ms confirmation (stride = 1) right after an initial hit. */
     if (spotter->hit_streak == 0U) {
         if (spotter->eval_phase != 0U) {
             spotter->eval_phase = 0U;
@@ -431,6 +510,7 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
 
     if (!normalize_window_to_mel_int8(spotter)) {
         spotter->hit_streak = 0;
+        spotter->hit_grace = 0;
         return false;
     }
 
@@ -440,6 +520,7 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
             NEARIC_SPOTTER_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS,
             &score)) {
         spotter->hit_streak = 0;
+        spotter->hit_grace = 0;
         return false;
     }
 
@@ -447,17 +528,29 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
         *out_score_scaled = score;
     }
 
-    if (score >= spotter->active_threshold_scaled) {
-        ++spotter->hit_streak;
-        if (spotter->hit_streak >= 2U) {
-            spotter->hit_streak = 0;
-            spotter->eval_phase = 0;
+    const uint8_t thr = spotter->active_threshold_scaled;
+    const uint8_t confirm_thr = thr > 6U ? (uint8_t)(thr - 6U) : thr;
+    const uint8_t grace_floor = thr > 37U ? (uint8_t)(thr - 37U) : 1U;
+    if (spotter->hit_streak == 0U) {
+        if (score >= thr) {
+            spotter->hit_streak = 1U;
+            spotter->hit_grace = 1U;
+        }
+    } else {
+        if (score >= confirm_thr) {
+            spotter->hit_streak = 0U;
+            spotter->hit_grace = 0U;
+            spotter->eval_phase = 0U;
             spotter->cooldown_remaining = NEARIC_SPOTTER_COOLDOWN_FRAMES;
             return true;
         }
-    } else if (spotter->hit_streak > 0U) {
-        spotter->hit_streak = 0;
-        spotter->eval_phase = 1U;
+        if (spotter->hit_grace > 0U && score >= grace_floor) {
+            --spotter->hit_grace;
+        } else {
+            spotter->hit_streak = 0U;
+            spotter->hit_grace = 0U;
+            spotter->eval_phase = 1U;
+        }
     }
     return false;
 }
