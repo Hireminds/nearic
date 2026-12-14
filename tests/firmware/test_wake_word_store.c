@@ -75,7 +75,7 @@ static void make_synthetic_tflite(const char *word_id,
 
 int main(void)
 {
-    /* 1. Verify embedded default model file on disk matches nearic-service nearic@1.0.2 SHA-256! */
+    /* 1. Verify embedded default model file on disk matches nearic-service nearic@1.0.3 SHA-256! */
     FILE *fp = fopen("firmware/main/models/wake_nearic_default.tflite", "rb");
     assert(fp != NULL);
     static uint8_t builtin_nearic[58768];
@@ -106,7 +106,7 @@ int main(void)
     assert(active.weights_size == 58768);
     char sha_hex[65];
     nearic_wake_word_encode_sha256_hex(active.sha256, sha_hex);
-    assert(strcmp(sha_hex, "e7e76b48f67f196f66cabb1781e7a2571c613f948200cda34ac3e4f11169abfb") == 0);
+    assert(strcmp(sha_hex, "8dc786e24f11771d934ce7ba32bf13a9fc4a93a9a72f1341eb3751578f8964e1") == 0);
 
     /* 2. Immediate hot-swap in sleep to "Тамагент" (tamagent) -> writes to Slot A (slot_index = 1). */
     static uint8_t tamagent_pkg[61440];
