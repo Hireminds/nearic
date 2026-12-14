@@ -102,48 +102,60 @@ void app_main(void)
     bool configured = false;
     if (error == ESP_OK) {
         error = check_startup(pending, &configured, &reason);
-        if (pending) {
-            if (!nearic_startup_claim(&startup_check)) {
-                return;
-            }
-            if (nearic_startup_expired(&startup_check, esp_timer_get_time())) {
-                restart_unconfirmed_image(NEARIC_STARTUP_TIMEOUT);
-                return;
-            }
-        }
-        if (pending && error == ESP_OK) {
-            reason = NEARIC_STARTUP_VALIDATION_FAILED;
-            error = esp_ota_mark_app_valid_cancel_rollback();
-        }
     }
     if (pending && error != ESP_OK) {
-        restart_unconfirmed_image(reason);
+        if (nearic_startup_claim(&startup_check)) {
+            restart_unconfirmed_image(reason);
+        }
         return;
     }
-    if (startup_deadline != NULL) {
-        esp_timer_stop(startup_deadline);
-        esp_timer_delete(startup_deadline);
-    }
     if (error != ESP_OK) {
+        if (startup_deadline != NULL) {
+            esp_timer_stop(startup_deadline);
+            esp_timer_delete(startup_deadline);
+        }
         ESP_LOGE(TAG, "Startup check failed: %s", esp_err_to_name(error));
         nearic_display_status("Startup failed\nUSB recovery");
         return;
     }
 
-    error = nearic_audio_volume_init();
-    if (error != ESP_OK) {
-        ESP_LOGW(TAG, "Speaker volume unavailable: %s", esp_err_to_name(error));
+    esp_err_t sub_error = nearic_audio_volume_init();
+    if (sub_error != ESP_OK) {
+        ESP_LOGW(TAG, "Speaker volume unavailable: %s", esp_err_to_name(sub_error));
     }
     setenv("TZ", "MSK-3", 1);
     tzset();
     nearic_demo_runtime_init();
-    error = nearic_audio_player_init();
-    if (error != ESP_OK) {
-        ESP_LOGW(TAG, "Audio player unavailable: %s", esp_err_to_name(error));
+    sub_error = nearic_audio_player_init();
+    if (sub_error != ESP_OK) {
+        ESP_LOGW(TAG, "Audio player unavailable: %s", esp_err_to_name(sub_error));
     }
-    error = nearic_voice_stream_client_init();
-    if (error != ESP_OK) {
-        ESP_LOGW(TAG, "Voice duplex core unavailable: %s", esp_err_to_name(error));
+    sub_error = nearic_voice_stream_client_init();
+    if (sub_error != ESP_OK) {
+        ESP_LOGW(TAG, "Voice duplex core unavailable: %s", esp_err_to_name(sub_error));
+    }
+
+    if (pending) {
+        /* Let Core 1 I2S DMA + ESP-AFE + TFLM run initial blocks before confirming OTA
+         * so any driver/DSP panic triggers automatic bootloader rollback. */
+        vTaskDelay(pdMS_TO_TICKS(120));
+        if (!nearic_startup_claim(&startup_check)) {
+            return;
+        }
+        if (nearic_startup_expired(&startup_check, esp_timer_get_time())) {
+            restart_unconfirmed_image(NEARIC_STARTUP_TIMEOUT);
+            return;
+        }
+        reason = NEARIC_STARTUP_VALIDATION_FAILED;
+        error = esp_ota_mark_app_valid_cancel_rollback();
+        if (error != ESP_OK) {
+            restart_unconfirmed_image(reason);
+            return;
+        }
+    }
+    if (startup_deadline != NULL) {
+        esp_timer_stop(startup_deadline);
+        esp_timer_delete(startup_deadline);
     }
 
     error = nearic_update_read_rollback(NULL, NULL);

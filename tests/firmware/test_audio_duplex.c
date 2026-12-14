@@ -18,7 +18,7 @@ static afe_config_t config;
 
 afe_config_t *afe_config_init(const char *format, void *models, int type, afe_mode_t mode)
 {
-    assert(!strcmp(format, "RMNM") && !models && type == AFE_TYPE_SR && mode == AFE_MODE_HIGH_PERF);
+    assert(!strcmp(format, "RMNN") && !models && type == AFE_TYPE_SR && mode == AFE_MODE_HIGH_PERF);
     return &config;
 }
 

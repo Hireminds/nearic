@@ -311,15 +311,18 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
     }
 
     /*
-     * Configure ESP-AFE in BOX-3B DMA order (MIC3 reference, MIC1, unused MIC4, MIC2).
-     * Keep SE(BSS)/MASE disabled (enable_se = false): esp_mase assumes a 65 mm frontal kiosk
-     * array and attenuates off-axis / room-wide speech by 15..25 dB, whereas single-capsule
-     * HIGH_PERF AEC + WebRTC NS + VAD preserves true 360-degree omnidirectional pickup.
+     * Configure ESP-AFE in 4-slot BOX-3B DMA order as "RMNN" (slot 0: MIC3 reference,
+     * slot 1: omnidirectional MIC1 with MIC2 failover in nearic_prepare_afe_block,
+     * slots 2..3: ignored). Selecting 1-mic "RMNN" routes to esp_afe_sr_1mic, which:
+     *   1) disables the narrow 65 mm frontal MASE beamformer for true 360-degree pickup,
+     *   2) runs real WebRTC NS (`webrtc_process`) alongside HIGH_PERF AEC + VAD, and
+     *   3) avoids esp-sr 2.6.2's multi-mic `esp_aec3_hps16fft_process(..., out=NULL)`
+     *      NULL-memcpy panic when `se_init == false` on 2-mic "RMNM".
      * Fall back to LOW_COST / "MR" if internal SRAM is fragmented so duplex never fails to boot.
      */
     afe_input_channels = 4;
-    if (!try_create_afe("RMNM", AFE_MODE_HIGH_PERF, false) &&
-        !try_create_afe("RMNM", AFE_MODE_LOW_COST, false)) {
+    if (!try_create_afe("RMNN", AFE_MODE_HIGH_PERF, false) &&
+        !try_create_afe("RMNN", AFE_MODE_LOW_COST, false)) {
         afe_input_channels = 2;
         if (!try_create_afe("MR", AFE_MODE_LOW_COST, false)) {
             ESP_LOGW(tag, "ESP-AFE initialization failed (free_int=%u)",
