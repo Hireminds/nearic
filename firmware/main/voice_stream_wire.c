@@ -233,6 +233,7 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
     case NEARIC_VOICE_DIAG_BOOT: event = "boot"; break;
     case NEARIC_VOICE_DIAG_TURN_END: event = "turn_end"; break;
     case NEARIC_VOICE_DIAG_BARGE_IN: event = "barge_in"; break;
+    case NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT: event = "spotter_attempt"; break;
     default: return NULL;
     }
 
@@ -256,6 +257,18 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
             cJSON_AddNumberToObject(root, "resetReason", diag->reset_reason) &&
             cJSON_AddBoolToObject(root, "feedAlive", diag->feed_alive) &&
             cJSON_AddBoolToObject(root, "fetchAlive", diag->fetch_alive);
+    } else if (diag->event == NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT) {
+        ok = ok &&
+            cJSON_AddBoolToObject(root, "triggered", diag->spotter_hit) &&
+            cJSON_AddNumberToObject(root, "peakScore", diag->peak_score) &&
+            cJSON_AddNumberToObject(root, "secondScore", diag->second_score) &&
+            cJSON_AddNumberToObject(root, "threshold", diag->threshold_scaled) &&
+            cJSON_AddNumberToObject(root, "speechMs", diag->speech_ms) &&
+            cJSON_AddNumberToObject(root, "evalFrames", diag->eval_frames) &&
+            cJSON_AddNumberToObject(root, "sustPeakQ2", diag->sust_peak_q2) &&
+            cJSON_AddNumberToObject(root, "cleanRms", diag->clean_rms) &&
+            cJSON_AddNumberToObject(root, "cleanPeak", diag->clean_peak) &&
+            cJSON_AddBoolToObject(root, "speakerActive", diag->speaker_active);
     } else {
         ok = ok && diag->turn_id[0] &&
             cJSON_AddStringToObject(root, "turnId", diag->turn_id) &&
@@ -456,6 +469,26 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
     if (strcmp(type, "voice.ready") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_READY;
         parse_desired_wake(cJSON_GetObjectItemCaseSensitive(root, "desiredWakeWord"), &out_event->desired_wake);
+        const cJSON *sdt = cJSON_GetObjectItemCaseSensitive(root, "spotterDiagTtlSec");
+        if (cJSON_IsNumber(sdt) && sdt->valuedouble > 0) {
+            out_event->has_spotter_diag = true;
+            out_event->spotter_diag_enabled = true;
+            out_event->spotter_diag_ttl_sec = sdt->valuedouble > 3600 ? 3600U : (uint16_t)sdt->valuedouble;
+        }
+    } else if (strcmp(type, "voice.spotter.diag") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_SPOTTER_DIAG;
+        const cJSON *en = cJSON_GetObjectItemCaseSensitive(root, "enabled");
+        const cJSON *ttl = cJSON_GetObjectItemCaseSensitive(root, "ttlSec");
+        out_event->has_spotter_diag = true;
+        out_event->spotter_diag_enabled = cJSON_IsTrue(en);
+        if (out_event->spotter_diag_enabled) {
+            out_event->spotter_diag_ttl_sec =
+                (cJSON_IsNumber(ttl) && ttl->valuedouble >= 1 && ttl->valuedouble <= 3600)
+                    ? (uint16_t)ttl->valuedouble
+                    : 900U;
+        } else {
+            out_event->spotter_diag_ttl_sec = 0U;
+        }
     } else if (strcmp(type, "voice.wake_word.assign") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_WAKE_ASSIGN;
         parse_desired_wake(cJSON_GetObjectItemCaseSensitive(root, "desiredWakeWord"), &out_event->desired_wake);

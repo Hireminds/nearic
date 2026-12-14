@@ -14,7 +14,13 @@ static const uint8_t *g_bound_last_byte;
 static uint8_t g_bound_tail;
 static uint8_t g_stub_next_prob = 0;
 static unsigned g_eval_calls = 0;
-static int8_t g_last_window[NEARIC_SPOTTER_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS];
+static size_t g_stub_input_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
+static int8_t g_last_window[NEARIC_SPOTTER_MAX_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS];
+
+size_t nearic_tflm_input_frames(void)
+{
+    return g_stub_input_frames;
+}
 
 bool nearic_tflm_bind_model(const uint8_t *weights, size_t weights_len, uint8_t *arena, size_t arena_len)
 {
@@ -33,10 +39,11 @@ bool nearic_tflm_bind_model(const uint8_t *weights, size_t weights_len, uint8_t 
 
 bool nearic_tflm_eval_window(const int8_t *mel_flat, size_t elem_count, uint8_t *out_prob_scaled)
 {
-    if (!g_stub_bound || mel_flat == NULL || elem_count != sizeof(g_last_window)) {
+    const size_t expected = g_stub_input_frames * NEARIC_SPOTTER_MEL_BINS;
+    if (!g_stub_bound || mel_flat == NULL || elem_count != expected) {
         return false;
     }
-    memcpy(g_last_window, mel_flat, sizeof(g_last_window));
+    memcpy(g_last_window, mel_flat, expected);
     ++g_eval_calls;
     if (out_prob_scaled != NULL) {
         *out_prob_scaled = g_stub_next_prob;
@@ -94,9 +101,9 @@ int main(void)
         fill_sine_pcm(tone, 420.0f, 12000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     }
-    /* Steady-state (hit_streak == 0) evaluates TFLM at 40 ms stride (3 of 6 frames). */
-    assert(g_eval_calls - eval_before_low == 3);
-    const int8_t *last_mel = &g_last_window[(NEARIC_SPOTTER_WINDOW_FRAMES - 1U) * NEARIC_SPOTTER_MEL_BINS];
+    /* Steady-state evaluates TFLM continuously at 20 ms stride (6 of 6 frames, zero frame skipping!). */
+    assert(g_eval_calls - eval_before_low == 6);
+    const int8_t *last_mel = &g_last_window[(g_stub_input_frames - 1U) * NEARIC_SPOTTER_MEL_BINS];
     int low_peak = -128, high_peak = -128;
     for (size_t b = 2; b <= 8; ++b) {
         if ((int)last_mel[b] > low_peak) low_peak = (int)last_mel[b];
@@ -243,6 +250,29 @@ int main(void)
     assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
     g_stub_next_prob = 78;
     assert(nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    nearic_spotter_attempt_t att = {0};
+    assert(nearic_wake_spotter_take_attempt(&spotter, &att));
+    assert(att.ready && att.triggered && att.peak_score == 90 && att.second_score == 90 && att.clean_rms > 0);
+    assert(!nearic_wake_spotter_take_attempt(&spotter, &att));
+
+    /* 6. Verify 64-frame (1280 ms) 2.x model binding and missed-attempt diagnostic harvest on VAD silence! */
+    g_stub_input_frames = 64U;
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    assert(spotter.model_window_frames == 64U);
+    for (int i = 0; i < 16; ++i) {
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, silence, false, false, NULL));
+    }
+    g_stub_next_prob = 64;
+    for (int i = 0; i < 10; ++i) {
+        fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    }
+    for (int i = 0; i < 8; ++i) {
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, silence, false, false, NULL));
+    }
+    assert(nearic_wake_spotter_take_attempt(&spotter, &att));
+    assert(att.ready && !att.triggered && att.peak_score == 64 && att.eval_frames >= 10U);
+    g_stub_input_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
 
     /* The previous interpreter must be released with its original bytes intact. */
     builtin_nearic[sizeof(builtin_nearic) - 1U] ^= 1;

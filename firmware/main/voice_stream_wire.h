@@ -35,6 +35,7 @@ typedef enum {
     NEARIC_VOICE_DIAG_BOOT,
     NEARIC_VOICE_DIAG_TURN_END,
     NEARIC_VOICE_DIAG_BARGE_IN,
+    NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT,
 } nearic_voice_diag_event_t;
 
 typedef struct {
@@ -54,6 +55,9 @@ typedef struct {
     uint32_t ring_underruns, inserted_silence_ms, dac_write_errors;
     uint32_t stream_id, played_ms, vad_streak;
     bool spotter_hit;
+    uint32_t peak_score, second_score, threshold_scaled;
+    uint32_t speech_ms, eval_frames, sust_peak_q2;
+    bool speaker_active;
 } nearic_voice_diag_t;
 
 typedef struct {
@@ -88,6 +92,7 @@ typedef enum {
     NEARIC_VOICE_SERVER_PLAYBACK_END,
     NEARIC_VOICE_SERVER_PLAYBACK_DUCK,
     NEARIC_VOICE_SERVER_PLAYBACK_STOP,
+    NEARIC_VOICE_SERVER_SPOTTER_DIAG,
     NEARIC_VOICE_SERVER_ERROR,
 } nearic_voice_server_event_kind_t;
 
@@ -108,6 +113,9 @@ typedef struct {
     char clip_id[24];
     char reason[48];
     nearic_voice_desired_wake_t desired_wake;
+    bool has_spotter_diag;
+    bool spotter_diag_enabled;
+    uint16_t spotter_diag_ttl_sec;
 } nearic_voice_server_event_t;
 
 const char *nearic_voice_activation_mode_str(nearic_voice_activation_mode_t mode);
