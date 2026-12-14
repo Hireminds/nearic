@@ -118,6 +118,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
 esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_client_config_t *cfg)
 {
     assert(cfg->buffer_size == 4096 && cfg->pingpong_timeout_sec == 12 && cfg->ping_interval_sec == 15);
+    assert(cfg->task_core_id_set && cfg->task_core_id == 0 && cfg->task_prio == tskIDLE_PRIORITY + 6);
     return &ws_handler;
 }
 

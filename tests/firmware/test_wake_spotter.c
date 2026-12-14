@@ -101,8 +101,8 @@ int main(void)
         fill_sine_pcm(tone, 420.0f, 12000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     }
-    /* Steady-state evaluates TFLM continuously at 20 ms stride (6 of 6 frames, zero frame skipping!). */
-    assert(g_eval_calls - eval_before_low == 6);
+    /* Background low-probability speech uses 40 ms coarse stride (3 of 6 frames -> 50% TFLM load!). */
+    assert(g_eval_calls - eval_before_low == 3);
     const int8_t *last_mel = &g_last_window[(g_stub_input_frames - 1U) * NEARIC_SPOTTER_MEL_BINS];
     int low_peak = -128, high_peak = -128;
     for (size_t b = 2; b <= 8; ++b) {
@@ -117,6 +117,10 @@ int main(void)
         fill_sine_pcm(tone, 3800.0f, 12000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     }
+    /* Ensure latest frame was evaluated so g_last_window reflects 3800 Hz. */
+    spotter.eval_phase = 0;
+    fill_sine_pcm(tone, 3800.0f, 12000.0f, &phase);
+    assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     low_peak = -128;
     high_peak = -128;
     for (size_t b = 2; b <= 8; ++b) {
@@ -128,6 +132,7 @@ int main(void)
     assert(high_peak > low_peak + 80);
 
     /* 2. Verify 2-frame hit streak (immediate 20 ms confirmation on frame 2!) & 45-frame refractory cooldown! */
+    spotter.eval_phase = 0;
     g_stub_next_prob = 90;
     uint8_t score = 0;
     const unsigned eval_before_hit = g_eval_calls;
@@ -166,10 +171,15 @@ int main(void)
     float floor_before_echo[NEARIC_SPOTTER_MEL_BINS];
     memcpy(floor_before_echo, spotter.noise_floor_db, sizeof(floor_before_echo));
     g_stub_next_prob = 10;
+    spotter.eval_phase = 0;
+    spotter.zoom_remaining = 0;
+    const unsigned eval_before_spk = g_eval_calls;
     for (int i = 0; i < 24; ++i) {
         fill_sine_pcm(tone, 900.0f, 6000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
     }
+    /* During speaker playback (speaker_active=true), low-score echo scans at 60 ms stride (8 of 24 frames = 33% load!). */
+    assert(g_eval_calls - eval_before_spk == 8);
     for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
         assert(spotter.noise_floor_db[m] <= floor_before_echo[m] + 1e-4f);
     }
@@ -255,14 +265,15 @@ int main(void)
     assert(att.ready && att.triggered && att.peak_score == 90 && att.second_score == 90 && att.clean_rms > 0);
     assert(!nearic_wake_spotter_take_attempt(&spotter, &att));
 
-    /* 6. Verify 64-frame (1280 ms) 2.x model binding and missed-attempt diagnostic harvest on VAD silence! */
+    /* 6. Verify 64-frame (1280 ms) 2.x model binding, instant 20 ms zoom, retroactive lookback on skipped
+     * coarse frame, and missed-attempt diagnostic harvest on VAD silence! */
     g_stub_input_frames = 64U;
     assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
     assert(spotter.model_window_frames == 64U);
     for (int i = 0; i < 16; ++i) {
         assert(!nearic_wake_spotter_process_frame_ex(&spotter, silence, false, false, NULL));
     }
-    g_stub_next_prob = 64;
+    g_stub_next_prob = 64; /* >= 18 arms instant 20 ms stride-1 zoom */
     for (int i = 0; i < 10; ++i) {
         fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
         assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
@@ -272,6 +283,27 @@ int main(void)
     }
     assert(nearic_wake_spotter_take_attempt(&spotter, &att));
     assert(att.ready && !att.triggered && att.peak_score == 64 && att.eval_frames >= 10U);
+
+    /* Retroactive lookback: suppose speaker_active=true (stride=3) skipped 2 frames where the true peak 92
+     * occurred on a skipped frame, and the coarse check lands on the second peak frame (84 >= confirm_thr)! */
+    for (int i = 0; i < 20; ++i) {
+        fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
+        g_stub_next_prob = 5;
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    }
+    /* Force next frame to be skipped (eval_phase = 1), then next frame evaluated with lookback! */
+    spotter.eval_phase = 1;
+    spotter.zoom_remaining = 0;
+    spotter.hit_streak = 0;
+    spotter.skipped_frames = 0;
+    fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
+    g_stub_next_prob = 92; /* skipped on coarse stride! */
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    assert(spotter.skipped_frames == 1);
+    fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
+    g_stub_next_prob = 88; /* coarse frame hits 88 -> retroactively evaluates skipped frame + confirms immediately! */
+    assert(nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, &score));
+    assert(score == 88);
     g_stub_input_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
 
     /* The previous interpreter must be released with its original bytes intact. */

@@ -562,6 +562,7 @@ esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t ac
         },
     };
     display_cfg.lvgl_port_cfg.task_stack = 10240;
+    display_cfg.lvgl_port_cfg.task_affinity = 0;
     if (bsp_display_start_with_config(&display_cfg) == NULL) {
         return ESP_FAIL;
     }

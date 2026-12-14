@@ -14,6 +14,8 @@ extern "C" {
 #define NEARIC_SPOTTER_MEL_BINS 40U
 #define NEARIC_SPOTTER_WINDOW_FRAMES 49U      /* Default 980 ms window for 1.x models */
 #define NEARIC_SPOTTER_MAX_WINDOW_FRAMES 64U  /* Up to 1280 ms window @ 20 ms stride for 2.x models */
+#define NEARIC_SPOTTER_LOOKBACK_FRAMES 2U     /* Buffered Mel frames for retroactive lookback on coarse stride */
+#define NEARIC_SPOTTER_HISTORY_FRAMES (NEARIC_SPOTTER_MAX_WINDOW_FRAMES + NEARIC_SPOTTER_LOOKBACK_FRAMES)
 #define NEARIC_SPOTTER_COOLDOWN_FRAMES 45U    /* 900 ms refractory period after trigger */
 #define NEARIC_SPOTTER_ARENA_BYTES (96U * 1024U)
 #define NEARIC_SPOTTER_FFT_N 512U
@@ -40,7 +42,7 @@ typedef struct {
     size_t weights_len;
     uint8_t *tensor_arena;
     int8_t mel_history[NEARIC_SPOTTER_MAX_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
-    uint8_t rel_q2_history[NEARIC_SPOTTER_MAX_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
+    uint8_t rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
     float min_curr_db[NEARIC_SPOTTER_MEL_BINS];
     float min_ring_db[NEARIC_SPOTTER_MIN_BLOCKS][NEARIC_SPOTTER_MEL_BINS];
@@ -60,6 +62,8 @@ typedef struct {
     uint8_t hit_streak;
     uint8_t hit_grace;
     uint8_t eval_phase;
+    uint8_t skipped_frames;
+    uint8_t zoom_remaining;
     uint8_t vad_hangover;
     uint8_t last_sust_peak_q2;
     uint8_t last_arm_score;
@@ -86,9 +90,10 @@ esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter);
 
 /*
  * Feed one 20 ms (320-sample) 16 kHz clean AEC+NS mono PCM frame.
- * Evaluates TFLite Micro int8 at every 20 ms speech frame (stride = 1, zero frame skipping)
- * across 49..64 frames, freezes upward noise-floor drift while speaker playback is active,
- * and returns true on confirmed hit streak.
+ * Maintains every 20 ms Mel frame in the sliding history, scans TFLite Micro int8
+ * with adaptive stride (40 ms in background, 60 ms during speaker playback, instant
+ * 20 ms zoom + retroactive lookback on rising wake candidates), freezes upward
+ * noise-floor drift while speaker playback is active, and returns true on confirmed hit.
  */
 bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
                                           const int16_t pcm_frame[320],

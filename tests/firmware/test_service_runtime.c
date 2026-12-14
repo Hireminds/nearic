@@ -42,11 +42,11 @@ void esp_restart(void)
     assert(false);
 }
 
-int xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
-                unsigned priority, TaskHandle_t *task)
+int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t stack_bytes, void *context,
+                            unsigned priority, TaskHandle_t *task, int core)
 {
     assert(strcmp(name, "nearic_service") == 0);
-    assert(stack_bytes >= 4096 && priority > 0);
+    assert(stack_bytes >= 4096 && priority > 0 && core == 0);
     service_task = fn;
     task_context = context;
     *task = &now;
