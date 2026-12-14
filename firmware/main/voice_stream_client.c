@@ -71,6 +71,7 @@ static TaskHandle_t wake_dl_task;
 static atomic_bool voice_available;
 static atomic_bool spotter_available;
 static atomic_bool store_available;
+static uint64_t spotter_diag_until_ms;
 
 static portMUX_TYPE init_status_lock = portMUX_INITIALIZER_UNLOCKED;
 static nearic_voice_init_status_t g_init_status = {
@@ -502,11 +503,14 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     const bool connected = g_presence.wss_connected;
     const nearic_voice_activation_mode_t mode = g_presence.activation_mode;
     const bool wait_cue = g_presence.wait_cue_playing;
+    const bool diag_armed = connected && (spotter_diag_until_ms > now_monotonic_ms());
     xSemaphoreGive(voice_lock);
 
     /* Run FFT + TFLite Micro outside voice_lock so WebSocket RX audio frames and keepalive
      * pongs never wait behind spotter inference on ESP32-S3 PSRAM. */
     bool spotter_hit = false;
+    nearic_spotter_attempt_t finished_attempt = {0};
+    bool has_attempt = false;
     const bool run_spotter =
         spotter_lock != NULL &&
         atomic_load(&spotter_available) &&
@@ -522,8 +526,30 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
         if (g_spotter != NULL) {
             spotter_hit = nearic_wake_spotter_process_frame_ex(
                 g_spotter, clean_pcm_320, vad_speech, speaker_active, NULL);
+            has_attempt = nearic_wake_spotter_take_attempt(g_spotter, &finished_attempt);
         }
         xSemaphoreGive(spotter_lock);
+    }
+
+    if (has_attempt && diag_armed) {
+        xSemaphoreTake(voice_lock, portMAX_DELAY);
+        if (g_presence.wss_connected && spotter_diag_until_ms > now_monotonic_ms()) {
+            nearic_voice_diag_t sdiag = {
+                .event = NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT,
+                .spotter_hit = finished_attempt.triggered,
+                .peak_score = finished_attempt.peak_score,
+                .second_score = finished_attempt.second_score,
+                .threshold_scaled = finished_attempt.threshold,
+                .speech_ms = finished_attempt.speech_ms,
+                .eval_frames = finished_attempt.eval_frames,
+                .sust_peak_q2 = finished_attempt.sust_peak_q2,
+                .clean_rms = finished_attempt.clean_rms,
+                .clean_peak = finished_attempt.clean_peak,
+                .speaker_active = finished_attempt.speaker_active,
+            };
+            enqueue_diag_locked(sdiag);
+        }
+        xSemaphoreGive(voice_lock);
     }
 
     if (!spotter_hit && st != NEARIC_PRESENCE_FOLLOW_UP && followup_vad_streak == 0) {
@@ -653,6 +679,11 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
     }
     if (ev.has_activation_mode) {
         (void)nearic_presence_set_activation_mode(&g_presence, ev.activation_mode);
+    }
+    if (ev.has_spotter_diag) {
+        spotter_diag_until_ms = ev.spotter_diag_enabled
+            ? (now_ms + (uint64_t)ev.spotter_diag_ttl_sec * 1000ULL)
+            : 0ULL;
     }
     if (ev.desired_wake.present &&
         atomic_load(&store_available) &&

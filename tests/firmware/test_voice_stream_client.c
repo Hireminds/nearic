@@ -54,9 +54,10 @@ static TaskFunction_t control, audio, tx;
 static nearic_audio_duplex_frame_cb_t on_frame;
 static jmp_buf idle;
 static bool notified, tx_notified, fail_psram, hw_muted = true;
-static unsigned boot_count, turn_end_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
+static unsigned boot_count, turn_end_count, spotter_attempt_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
 static bool spotter_matches = true;
 static bool last_spotter_speaker_active;
+static nearic_spotter_attempt_t stub_attempt;
 static void (*spotter_hook)(void);
 static uint32_t mic_recoveries;
 static uint8_t volume_level = 65;
@@ -147,6 +148,19 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "micRecoveries")) == 1);
         ++turn_end_count;
     }
+    if (!strcmp(type, "voice.diag") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "event")), "spotter_attempt")) {
+        assert(cJSON_IsFalse(cJSON_GetObjectItem(message, "triggered")));
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "peakScore")) == 73);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "secondScore")) == 61);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "threshold")) == 80);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "speechMs")) == 920);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "evalFrames")) == 44);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "sustPeakQ2")) == 58);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "cleanRms")) == 410);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "cleanPeak")) == 2150);
+        assert(cJSON_IsFalse(cJSON_GetObjectItem(message, "speakerActive")));
+        ++spotter_attempt_count;
+    }
     if (!strcmp(type, "voice.playback.progress") &&
         cJSON_GetNumberValue(cJSON_GetObjectItem(message, "playbackStreamId")) == 7 &&
         cJSON_IsTrue(cJSON_GetObjectItem(message, "finished"))) {
@@ -204,6 +218,16 @@ bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter, const int
                                        bool vad, uint8_t *score)
 {
     return nearic_wake_spotter_process_frame_ex(spotter, pcm, vad, false, score);
+}
+bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter, nearic_spotter_attempt_t *out)
+{
+    (void)spotter;
+    if (!stub_attempt.ready || out == NULL) {
+        return false;
+    }
+    *out = stub_attempt;
+    memset(&stub_attempt, 0, sizeof(stub_attempt));
+    return true;
 }
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
@@ -435,6 +459,40 @@ int main(int argc, char **argv)
     spotter_matches = true;
     tick();
     assert(bin_sent_count == bin_before && state() == NEARIC_PRESENCE_SPEAK);
+
+    /* Per-attempt spotter diagnostics stay silent by default, emit when armed via WSS, and auto-expire by TTL. */
+    spotter_matches = false;
+    const nearic_spotter_attempt_t sample_attempt = {
+        .ready = true,
+        .triggered = false,
+        .speaker_active = false,
+        .peak_score = 73,
+        .second_score = 61,
+        .threshold = 80,
+        .sust_peak_q2 = 58,
+        .speech_ms = 920,
+        .eval_frames = 44,
+        .clean_rms = 410,
+        .clean_peak = 2150,
+    };
+    stub_attempt = sample_attempt;
+    on_frame((int16_t[320]){0}, false, 0, NULL);
+    tick();
+    assert(spotter_attempt_count == 0);
+
+    json("{\"type\":\"voice.spotter.diag\",\"enabled\":true,\"ttlSec\":5}");
+    stub_attempt = sample_attempt;
+    on_frame((int16_t[320]){0}, false, 0, NULL);
+    tick();
+    assert(spotter_attempt_count == 1);
+
+    now_ms += 6000;
+    stub_attempt = sample_attempt;
+    on_frame((int16_t[320]){0}, false, 0, NULL);
+    tick();
+    assert(spotter_attempt_count == 1);
+    spotter_matches = true;
+
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
     assert(state() == NEARIC_PRESENCE_OFFLINE);
     drain();

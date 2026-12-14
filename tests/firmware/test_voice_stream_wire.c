@@ -191,5 +191,30 @@ int main(void)
     assert(ev.kind == NEARIC_VOICE_SERVER_PLAYBACK_END);
     assert(ev.has_final_playback && ev.is_final_playback);
 
+    assert(nearic_voice_wire_parse_server_event(
+        "{\"type\":\"voice.spotter.diag\",\"enabled\":true,\"ttlSec\":600}", &ev));
+    assert(ev.kind == NEARIC_VOICE_SERVER_SPOTTER_DIAG);
+    assert(ev.has_spotter_diag && ev.spotter_diag_enabled && ev.spotter_diag_ttl_sec == 600U);
+
+    nearic_voice_diag_t sdiag = {
+        .event = NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT,
+        .spotter_hit = false,
+        .peak_score = 73,
+        .second_score = 68,
+        .threshold_scaled = 82,
+        .speech_ms = 960,
+        .eval_frames = 48,
+        .sust_peak_q2 = 92,
+        .clean_rms = 412,
+        .clean_peak = 6400,
+        .speaker_active = false,
+    };
+    char *sdiag_json = nearic_voice_wire_encode_diag(&sdiag);
+    assert(sdiag_json != NULL);
+    assert(strstr(sdiag_json, "\"event\":\"spotter_attempt\"") != NULL);
+    assert(strstr(sdiag_json, "\"peakScore\":73") != NULL);
+    assert(strstr(sdiag_json, "\"triggered\":false") != NULL);
+    free(sdiag_json);
+
     return 0;
 }

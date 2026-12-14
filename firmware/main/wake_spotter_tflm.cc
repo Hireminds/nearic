@@ -18,6 +18,7 @@ tflite::MicroInterpreter *g_interpreter = nullptr;
 alignas(16) uint8_t g_resolver_storage[sizeof(SpotterOpResolver)];
 alignas(16) uint8_t g_interpreter_storage[sizeof(tflite::MicroInterpreter)];
 bool g_system_initialized = false;
+size_t g_input_frames = 49U;
 
 SpotterOpResolver *ensure_resolver()
 {
@@ -58,6 +59,12 @@ extern "C" void nearic_tflm_release(void)
         g_interpreter = nullptr;
     }
     g_model = nullptr;
+    g_input_frames = 49U;
+}
+
+extern "C" size_t nearic_tflm_input_frames(void)
+{
+    return g_input_frames;
 }
 
 extern "C" bool nearic_tflm_bind_model(const uint8_t *weights,
@@ -99,7 +106,10 @@ extern "C" bool nearic_tflm_bind_model(const uint8_t *weights,
     TfLiteTensor *input = interp->input(0);
     TfLiteTensor *output = interp->output(0);
     if (input == nullptr || output == nullptr ||
-        input->type != kTfLiteInt8 || input->bytes != 49U * 40U ||
+        input->type != kTfLiteInt8 ||
+        (input->bytes % 40U) != 0U ||
+        (input->bytes / 40U) < 32U ||
+        (input->bytes / 40U) > 64U ||
         (output->type != kTfLiteInt8 && output->type != kTfLiteUInt8 && output->type != kTfLiteFloat32) ||
         output->bytes < 1U) {
         interp->~MicroInterpreter();
@@ -107,6 +117,7 @@ extern "C" bool nearic_tflm_bind_model(const uint8_t *weights,
     }
     g_model = model;
     g_interpreter = interp;
+    g_input_frames = input->bytes / 40U;
     return true;
 }
 
@@ -117,30 +128,29 @@ extern "C" bool nearic_tflm_eval_window(const int8_t *mel_flat,
     if (out_prob_scaled != nullptr) {
         *out_prob_scaled = 0;
     }
-    if (g_interpreter == nullptr || mel_flat == nullptr || elem_count < 49U * 40U) {
+    const size_t expected_elems = g_input_frames * 40U;
+    if (g_interpreter == nullptr || mel_flat == nullptr || elem_count < expected_elems) {
         return false;
     }
     TfLiteTensor *input = g_interpreter->input(0);
-    TfLiteTensor *output = g_interpreter->output(0);
-    if (input == nullptr || output == nullptr || input->data.int8 == nullptr) {
-        return false;
-    }
-    memcpy(input->data.int8, mel_flat, 49U * 40U);
+    memcpy(input->data.int8, mel_flat, expected_elems);
     if (g_interpreter->Invoke() != kTfLiteOk) {
         return false;
     }
-    float prob = 0.0f;
-    if (output->type == kTfLiteInt8 && output->data.int8 != nullptr) {
-        prob = (static_cast<int32_t>(output->data.int8[0]) - output->params.zero_point) * output->params.scale;
-    } else if (output->type == kTfLiteUInt8 && output->data.uint8 != nullptr) {
-        prob = (static_cast<int32_t>(output->data.uint8[0]) - output->params.zero_point) * output->params.scale;
-    } else if (output->type == kTfLiteFloat32 && output->data.f != nullptr) {
-        prob = output->data.f[0];
+    const TfLiteTensor *output = g_interpreter->output(0);
+    const size_t wake_idx = (output->bytes >= 2U) ? 1U : 0U;
+    float p = 0.0f;
+    if (output->type == kTfLiteInt8) {
+        const float scale = output->params.scale > 0.0f ? output->params.scale : (1.0f / 256.0f);
+        p = ((float)output->data.int8[wake_idx] - (float)output->params.zero_point) * scale;
+    } else if (output->type == kTfLiteUInt8) {
+        const float scale = output->params.scale > 0.0f ? output->params.scale : (1.0f / 255.0f);
+        p = ((float)output->data.uint8[wake_idx] - (float)output->params.zero_point) * scale;
+    } else if (output->type == kTfLiteFloat32) {
+        p = output->data.f[wake_idx];
     }
-    if (prob < 0.0f) prob = 0.0f;
-    if (prob > 1.0f) prob = 1.0f;
-    if (out_prob_scaled != nullptr) {
-        *out_prob_scaled = static_cast<uint8_t>(prob * 100.0f + 0.5f);
-    }
+    if (p < 0.0f) p = 0.0f;
+    if (p > 1.0f) p = 1.0f;
+    *out_prob_scaled = (uint8_t)(p * 100.0f + 0.5f);
     return true;
 }

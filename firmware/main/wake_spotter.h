@@ -12,21 +12,38 @@ extern "C" {
 #endif
 
 #define NEARIC_SPOTTER_MEL_BINS 40U
-#define NEARIC_SPOTTER_WINDOW_FRAMES 49U   /* 980 ms sliding window @ 20 ms stride */
-#define NEARIC_SPOTTER_COOLDOWN_FRAMES 45U /* 900 ms refractory period after trigger */
-#define NEARIC_SPOTTER_ARENA_BYTES (64U * 1024U)
+#define NEARIC_SPOTTER_WINDOW_FRAMES 49U      /* Default 980 ms window for 1.x models */
+#define NEARIC_SPOTTER_MAX_WINDOW_FRAMES 64U  /* Up to 1280 ms window @ 20 ms stride for 2.x models */
+#define NEARIC_SPOTTER_COOLDOWN_FRAMES 45U    /* 900 ms refractory period after trigger */
+#define NEARIC_SPOTTER_ARENA_BYTES (96U * 1024U)
 #define NEARIC_SPOTTER_FFT_N 512U
+#define NEARIC_SPOTTER_MIN_BLOCKS 4U
+#define NEARIC_SPOTTER_MIN_BLOCK_FRAMES 15U   /* 4 x 15 frames = 1.20 s unbroken Minimum Statistics */
+
+typedef struct {
+    bool ready;
+    bool triggered;
+    bool speaker_active;
+    uint8_t peak_score;
+    uint8_t second_score;
+    uint8_t threshold;
+    uint8_t sust_peak_q2;
+    uint16_t speech_ms;
+    uint16_t eval_frames;
+    uint32_t clean_rms;
+    uint32_t clean_peak;
+} nearic_spotter_attempt_t;
 
 typedef struct {
     nearic_wake_word_store_t *store;
     uint8_t *weights_buf;
     size_t weights_len;
     uint8_t *tensor_arena;
-    int8_t mel_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
-    uint8_t rel_q2_history[NEARIC_SPOTTER_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
+    int8_t mel_history[NEARIC_SPOTTER_MAX_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
+    uint8_t rel_q2_history[NEARIC_SPOTTER_MAX_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
     float min_curr_db[NEARIC_SPOTTER_MEL_BINS];
-    float min_prev_db[NEARIC_SPOTTER_MEL_BINS];
+    float min_ring_db[NEARIC_SPOTTER_MIN_BLOCKS][NEARIC_SPOTTER_MEL_BINS];
     float fft_re[NEARIC_SPOTTER_FFT_N];
     float fft_im[NEARIC_SPOTTER_FFT_N];
     float fft_power[NEARIC_SPOTTER_FFT_N / 2U + 1U];
@@ -35,15 +52,30 @@ typedef struct {
     bool noise_floor_seeded;
     bool prev_pcm_valid;
     uint16_t frames_filled;
+    uint16_t model_window_frames;
     uint16_t cooldown_remaining;
     uint16_t min_block_frames;
+    uint8_t min_ring_idx;
+    uint8_t min_ring_filled;
     uint8_t hit_streak;
     uint8_t hit_grace;
     uint8_t eval_phase;
     uint8_t vad_hangover;
+    uint8_t last_sust_peak_q2;
+    uint8_t last_arm_score;
     uint8_t active_threshold_scaled;
     bool tflm_graph_ready;
     bool initialized;
+    /* Per-utterance diagnostic tracker (harvested only when runtime spotter diagnostics are enabled) */
+    uint16_t attempt_frames;
+    uint16_t attempt_eval_frames;
+    uint8_t attempt_peak_score;
+    uint8_t attempt_second_score;
+    uint8_t attempt_sust_peak_q2;
+    bool attempt_speaker_active;
+    uint32_t attempt_peak_pcm;
+    uint64_t attempt_sum_sq;
+    nearic_spotter_attempt_t pending_attempt;
 } nearic_wake_spotter_t;
 
 esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_word_store_t *store);
@@ -54,9 +86,9 @@ esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter);
 
 /*
  * Feed one 20 ms (320-sample) 16 kHz clean AEC+NS mono PCM frame.
- * Freezes upward noise-floor drift while speaker playback or speech VAD is active, normalizes
- * window contrast across near/far microphone distances, evaluates TFLite Micro int8 with
- * adaptive 40 ms -> 20 ms confirmation stride, and returns true on 2-frame hit streak.
+ * Evaluates TFLite Micro int8 at every 20 ms speech frame (stride = 1, zero frame skipping)
+ * across 49..64 frames, freezes upward noise-floor drift while speaker playback is active,
+ * and returns true on confirmed hit streak.
  */
 bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
                                           const int16_t pcm_frame[320],
@@ -69,8 +101,13 @@ bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
                                        bool vad_speech,
                                        uint8_t *out_score_scaled);
 
+/* Pop completed speech-segment spotter summary (both hits and misses) if one finished. */
+bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter,
+                                      nearic_spotter_attempt_t *out_attempt);
+
 /* C++ TFLite Micro MicroInterpreter bridge (wake_spotter_tflm.cc). */
 bool nearic_tflm_bind_model(const uint8_t *weights, size_t weights_len, uint8_t *arena, size_t arena_len);
+size_t nearic_tflm_input_frames(void);
 bool nearic_tflm_eval_window(const int8_t *mel_flat, size_t elem_count, uint8_t *out_prob_scaled);
 void nearic_tflm_release(void);
 
