@@ -65,6 +65,12 @@ static void test_box_dma(void)
         nearic_prepare_afe_block(rx, sw, NULL, 2, true, &fresh, &silent_blocks, dropout);
         assert(rx[0] == (block < 5 ? 0 : 900));
     }
+    /* Dead/occluded primary MIC1 (peak <= 16) fails over cleanly to MIC2 (peak > 64) without averaging. */
+    int16_t dead_mic1[] = {100, 4, 0, 720, -100, -12, 0, -680};
+    nearic_signal_energy_t failover_raw[4] = {0};
+    nearic_prepare_afe_block(dead_mic1, sw, mr, 2, false, &fresh, &silent_blocks, failover_raw);
+    assert(failover_raw[1].peak == 12 && failover_raw[3].peak == 720);
+    assert(dead_mic1[1] == 720 && dead_mic1[5] == -680 && mr[0] == 720 && mr[2] == -680);
 }
 
 static void expect_zero_interval(nearic_mic_recovery_t *state, bool hw_muted, unsigned blocks)

@@ -96,9 +96,13 @@ static inline void nearic_prepare_afe_block(int16_t *rx_4ch, const int16_t *sw_r
      * block, and a swapped edge block would show AEC the cue onset twice. */
     const bool use_sw = *silent_blocks == 5 ||
                         (earcon && !*mic3_proven && raw[0].peak <= 32 && sw_peak > 0);
-    if (use_sw || mr_2ch != NULL) {
+    /* Single-capsule dead/occluded failover without comb-filter averaging: if primary
+     * omnidirectional MIC1 (slot 1) is silent while MIC2 (slot 3) carries speech, feed MIC2. */
+    const bool failover_mic1 = raw[1].peak <= 16U && raw[3].peak > 64U;
+    if (use_sw || failover_mic1 || mr_2ch != NULL) {
         for (size_t i = 0; i < n; ++i) {
             if (use_sw) rx_4ch[i * 4U] = sw_ref[i];
+            if (failover_mic1) rx_4ch[i * 4U + 1U] = rx_4ch[i * 4U + 3U];
             if (mr_2ch != NULL) {
                 mr_2ch[i * 2U] = rx_4ch[i * 4U + 1U];
                 mr_2ch[i * 2U + 1U] = rx_4ch[i * 4U];

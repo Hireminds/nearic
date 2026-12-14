@@ -311,11 +311,14 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
     }
 
     /*
-     * Configure ESP-AFE in BOX-3B DMA order (MIC3 reference, MIC1, unused MIC4, MIC2),
-     * falling back to LOW_COST / "MR" if internal SRAM is fragmented so voice duplex never fails to boot.
+     * Configure ESP-AFE in BOX-3B DMA order (MIC3 reference, MIC1, unused MIC4, MIC2).
+     * Keep SE(BSS)/MASE disabled (enable_se = false): esp_mase assumes a 65 mm frontal kiosk
+     * array and attenuates off-axis / room-wide speech by 15..25 dB, whereas single-capsule
+     * HIGH_PERF AEC + WebRTC NS + VAD preserves true 360-degree omnidirectional pickup.
+     * Fall back to LOW_COST / "MR" if internal SRAM is fragmented so duplex never fails to boot.
      */
     afe_input_channels = 4;
-    if (!try_create_afe("RMNM", AFE_MODE_HIGH_PERF, true) &&
+    if (!try_create_afe("RMNM", AFE_MODE_HIGH_PERF, false) &&
         !try_create_afe("RMNM", AFE_MODE_LOW_COST, false)) {
         afe_input_channels = 2;
         if (!try_create_afe("MR", AFE_MODE_LOW_COST, false)) {

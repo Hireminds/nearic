@@ -584,7 +584,6 @@ static bool spotter_step_fsm(nearic_wake_spotter_t *spotter, uint8_t score, uint
     }
     const uint8_t thr = spotter->active_threshold_scaled;
     const uint8_t confirm_thr = thr > 8U ? (uint8_t)(thr - 8U) : thr;
-    const uint8_t grace_floor = thr > 37U ? (uint8_t)(thr - 37U) : 1U;
     if (spotter->hit_streak == 0U) {
         if (score >= thr) {
             spotter->hit_streak = 1U;
@@ -599,7 +598,8 @@ static bool spotter_step_fsm(nearic_wake_spotter_t *spotter, uint8_t score, uint
     if (score >= confirm_thr || (score >= soft_confirm && avg2 >= thr)) {
         return true;
     }
-    if (spotter->hit_grace > 0U && score >= grace_floor) {
+    if (spotter->hit_grace > 0U) {
+        /* Bridge one 20 ms stop-consonant closure dip (e.g. before final "-t") without losing hit_streak. */
         --spotter->hit_grace;
     } else {
         spotter->hit_streak = 0U;
