@@ -22,7 +22,11 @@ afe_config_t *afe_config_init(const char *format, void *models, int type, afe_mo
     return &config;
 }
 
-static esp_afe_sr_data_t *create(afe_config_t *cfg) { return cfg; }
+static esp_afe_sr_data_t *create(afe_config_t *cfg)
+{
+    assert(!cfg->se_init && cfg->aec_init && cfg->ns_init && cfg->vad_init);
+    return cfg;
+}
 static int chunksize(esp_afe_sr_data_t *data) { assert(data == &config); return 1; }
 static int feed(esp_afe_sr_data_t *data, const int16_t *pcm)
 {

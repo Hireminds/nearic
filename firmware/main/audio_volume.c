@@ -166,7 +166,7 @@ static esp_err_t program_microphone(void)
     const uint16_t reference = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3);
     if (mic_codec_if->set_fs(mic_codec_if, &fs) != ESP_CODEC_DEV_OK ||
         mic_codec_if->enable(mic_codec_if, true) != ESP_CODEC_DEV_OK ||
-        mic_codec_if->set_mic_channel_gain(mic_codec_if, mics, 30.0f) != ESP_CODEC_DEV_OK ||
+        mic_codec_if->set_mic_channel_gain(mic_codec_if, mics, 36.0f) != ESP_CODEC_DEV_OK ||
         mic_codec_if->set_mic_channel_gain(mic_codec_if, reference, 0.0f) != ESP_CODEC_DEV_OK) {
         return ESP_FAIL;
     }

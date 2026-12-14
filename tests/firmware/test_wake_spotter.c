@@ -235,28 +235,34 @@ int main(void)
     }
     assert(low_peak > 80);
 
-    /* 5. Hysteresis + 1-frame mild-dip grace confirms [90, 52, 78] while rejecting deep-dip [90, 20, 78]. */
+    /* 5. Hysteresis + 1-frame stop-consonant grace confirms [90, 12, 78] while rejecting isolated [90, 12, 15]
+     * and two-frame dip [90, 12, 12, 78]. */
     assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
     for (int i = 0; i < 20; ++i) {
         fill_sine_pcm(tone, 420.0f, 2000.0f, &phase);
         g_stub_next_prob = 0;
         assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
     }
-    /* Ensure next frame lands on eval_phase == 0 */
+    /* Ensure next frame lands on eval_phase == 0: 2-frame dip [90, 12, 12, 78] must NOT confirm! */
     spotter.eval_phase = 0;
     spotter.hit_streak = 0;
     g_stub_next_prob = 90;
     assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
-    g_stub_next_prob = 20;
+    g_stub_next_prob = 12;
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
+    assert(spotter.hit_streak == 1 && spotter.hit_grace == 0);
+    g_stub_next_prob = 12;
     assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
     assert(spotter.hit_streak == 0);
     g_stub_next_prob = 78;
     assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
 
+    /* Single 20 ms stop-consonant dip [90, 12, 78] DOES confirm! */
     spotter.eval_phase = 0;
+    spotter.hit_streak = 0;
     g_stub_next_prob = 90;
     assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
-    g_stub_next_prob = 52;
+    g_stub_next_prob = 12;
     assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
     g_stub_next_prob = 78;
     assert(nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL));
