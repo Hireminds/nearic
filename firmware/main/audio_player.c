@@ -190,9 +190,11 @@ static bool play_earcon(esp_codec_dev_handle_t speaker, nearic_earcon_t cue, uin
     while (!atomic_load(&stop_requested)) {
         const size_t n = nearic_earcon_render(cue, offset, out_mono, CHUNK_SAMPLES);
         if (n == 0) return true;
-        const uint32_t goal = atomic_load(&target_duck_permille);
-        for (size_t i = 0; i < n; ++i) {
-            out_mono[i] = apply_duck_sample(out_mono[i], cur_duck, goal);
+        if (cur_duck != NULL) {
+            const uint32_t goal = atomic_load(&target_duck_permille);
+            for (size_t i = 0; i < n; ++i) {
+                out_mono[i] = apply_duck_sample(out_mono[i], cur_duck, goal);
+            }
         }
         if (!write_mono(speaker, out_mono, n, true)) return false;
         offset += n;
@@ -473,9 +475,9 @@ static void audio_worker(void *arg)
             }
             if (is_mic_cue(clip)) {
                 esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
-                uint32_t cur_duck = atomic_load(&target_duck_permille);
                 const nearic_earcon_t cue = clip == CLIP_LISTEN ? NEARIC_EARCON_LISTEN : NEARIC_EARCON_LISTEN_END;
-                (void)play_earcon(speaker, cue, &cur_duck);
+                /* Microphone open/close cues always play at full unducked amplitude so they carry across rooms. */
+                (void)play_earcon(speaker, cue, NULL);
                 (void)write_mono(speaker, silence_mono, CHUNK_SAMPLES, false);
             } else {
                 play_buffer(speaker, (const int16_t *)buf, len / 2, clip == CLIP_SPEECH, loop_clip);

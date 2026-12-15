@@ -29,8 +29,9 @@
 |---|---|---|
 | `PresenceStateMachine.state` | `enum` | Одно из фиксированных значений: `sleep`, `listen`, `work`, `speak`, `follow_up`, `offline`. |
 | `PresenceStateMachine.activationMode` | `enum` | Одно из значений: `spotter_followup` (по умолчанию в Итерации 1), `tap_to_talk` (активно в Итерации 1), `live_call` (зарезервировано для Итерации 2, в UI Итерации 1 выключено). |
-| `PresenceStateMachine.followUpWindowMs` | `uint16_t` | Длительность окна продолжения диалога после завершения ответа; допустимый диапазон `7000..10000` мс (по умолчанию `8000` мс). |
-| `PresenceStateMachine.waitCueDelayMs` | `uint16_t` | Порог запуска локальной звуковой реакции ожидания после окончания фразы владельца; фиксированное целевое значение `700` мс (допустимый диапазон `500..1500` мс). |
+| `PresenceStateMachine.followUpWindowMs` | `uint16_t` | Длительность окна продолжения диалога после завершения ответа; допустимый диапазон `2000..10000` мс (по умолчанию `3000` мс). |
+| `PresenceStateMachine.waitCueDelayMs` | `uint16_t` | Порог запуска локальной звуковой реакции ожидания после окончания фразы владельца; по умолчанию `350` мс (допустимый диапазон `200..1500` мс). |
+| `PresenceStateMachine.state_entered_ms` | `uint64_t` | Монотонное время входа в состояние. В `follow_up` от него отсчитываются первые `500 мс` защиты от эха. |
 | `PresenceStateMachine.duckGainPermille` | `uint16_t` | Текущий множитель громкости приглушения в промилле; диапазон `200..1000` (`1000` — полная рабочая громкость, `280` — режим *audio ducking*). |
 | `PresenceStateMachine.wssConnected` | `bool` | Признак установленного и аутентифицированного `WSS`-соединения с `Nearic Service`; при `false` блокирует переход в `listen`/`follow_up` и переводит индикацию в `offline`. |
 | `PresenceStateMachine.otaLocked` | `bool` | Обязательно `true` во всех состояниях кроме `sleep` и `offline`; запрещает перезагрузку для применения OTA посреди диалога. |
@@ -57,7 +58,7 @@
 
 ### `WaitingClip` (Локальный клип реакции ожидания)
 
-Описывает встроенный в прошивку короткий невербальный аудио-ресурс персонажа для отклика на паузу размышления агента свыше `700 мс`.
+Описывает встроенный в прошивку короткий невербальный аудио-ресурс персонажа для отклика на паузу размышления агента дольше `waitCueDelayMs`.
 
 | Поле (`Entity.field`) | Тип | Ограничения и правила валидации |
 |---|---|---|
@@ -78,17 +79,17 @@ stateDiagram-v2
     offline --> sleep: "Восстановление WSS"
     listen --> work: "Конец фразы владельца (EOU от сервиса или повторный tap)"
     listen --> offline: "Обрыв WSS"
-    work --> speak: "Первый аудио-кадр ответа (до 700 мс отменяет WaitingClip)"
-    work --> work: "Таймер 700 мс -> локальный WaitingClip"
+    work --> speak: "Первый аудио-кадр ответа (до истечения waitCueDelayMs отменяет WaitingClip)"
+    work --> work: "Таймер waitCueDelayMs -> локальный WaitingClip"
     work --> listen: "Встречная реплика / tap_to_talk"
     work --> offline: "Обрыв WSS"
     speak --> speak: "Короткое поддакивание -> duckGainPermille 280..1000"
     speak --> listen: "Barge-in (< 80 мс сброс буфера + пребуфер 500 мс + playedMs)"
     speak --> work: "Промежуточный поток доигран (при document_work включаются клавиши)"
-    speak --> follow_up: "Конец финального потока ответа (окно 7000..10000 мс)"
+    speak --> follow_up: "Конец финального потока ответа (окно 2000..10000 мс)"
     speak --> offline: "Обрыв WSS"
-    follow_up --> listen: "Новая речь без слова активации или tap_to_talk"
-    follow_up --> sleep: "Истечение followUpWindowMs в тишине"
+    follow_up --> listen: "Подтверждение речи, слово активации или tap_to_talk"
+    follow_up --> sleep: "Тихое истечение followUpWindowMs или аппаратный Mute"
     follow_up --> offline: "Обрыв WSS"
 ```
 
@@ -100,5 +101,5 @@ stateDiagram-v2
 | `listen` | `NEARIC_DEMO_MODE_LISTEN` | Живая амплитуда речи владельца (9 полос) | Включена (`500 мс` пребуфер + поток `20 мс` кадров) |
 | `work` | `NEARIC_DEMO_MODE_WORK` | Мягкая индикация ожидания / клипа `WaitingClip` | Фоновый контроль новой реплики |
 | `speak` | `NEARIC_DEMO_MODE_SPEAK` | Живая амплитуда голоса ответа из `audio_player` | Включён дуплексный контроль `ducking` / `barge-in` |
-| `follow_up` | `NEARIC_DEMO_MODE_LISTEN` | Готовность к ответной реплике (`7–10 с`) | Поток открывается мгновенно с пребуфером `500 мс` при `VAD` |
+| `follow_up` | `NEARIC_DEMO_MODE_LISTEN` | Готовность к ответной реплике (`3 с` по умолчанию) | Автостарт с пребуфером `500 мс` после защиты от эха и подтверждения речи по [FR-003](spec.md) |
 | `offline` | `NEARIC_DEMO_MODE_OFFLINE` | Явный статус отсутствия связи | Выключена |

@@ -40,9 +40,9 @@
 
 ## Phase 3: User Story 1 - Пробуждение голосом, касанием и живое продолжение диалога (Priority: P1) 🎯 MVP
 
-**Goal**: Локальное круглосуточное пробуждение (`0 байт` в сеть в покое), сохранение первых слогов через кольцевой пребуфер `500 мс`, окно продолжения диалога `7–10 с` без повтора имени и режим `Tap-to-Talk` (с резервом состояния `live_call` под Итерацию 2).
+**Goal**: Локальное круглосуточное пробуждение (`0 байт` в сеть в покое), сохранение первых слогов через кольцевой пребуфер `500 мс`, окно продолжения диалога `3 с` по умолчанию без повтора имени и режим `Tap-to-Talk` (с резервом состояния `live_call` под Итерацию 2).
 
-**Independent Test**: На `BOX-3B` подтвердить отсутствие исходящих аудио-кадров в `sleep`, слитное произнесение имени активации с запросом на `1,5 м`, продолжение диалога в окне `7–10 с` и запуск/остановку касанием экрана.
+**Independent Test**: На `BOX-3B` подтвердить отсутствие исходящих аудио-кадров в `sleep`, слитное произнесение имени активации с запросом на `1,5 м`, продолжение диалога в окне `3 с` по умолчанию и запуск/остановку касанием экрана.
 
 ### T003
 
@@ -50,13 +50,13 @@
 
 ### T004
 
-- [x] T004 [US1] **Реализовать режимы активации со споттером, окном `follow-up` (`7–10 с`) и касанием `Tap-to-Talk`.** Расширить `firmware/main/voice_presence.c`, привязать жест `Tap-to-Talk` на экране персонажа в `firmware/main/demo_ui.c` (сохраняя текстовые экраны чатов и сессий на демонстрационных моках в Итерации 1) и покрыть переходы хост-тестами в `tests/firmware/test_voice_presence.c` согласно `data-model.md` для `PresenceStateMachine.activationMode`, `PresenceStateMachine.followUpWindowMs`, `VoiceTurnState.triggerSource`.
+- [x] T004 [US1] **Реализовать режимы активации со споттером, окном `follow_up` (`3 с` по умолчанию) и касанием `Tap-to-Talk`.** Расширить `firmware/main/voice_presence.c`, привязать жест `Tap-to-Talk` на экране персонажа в `firmware/main/demo_ui.c` (сохраняя текстовые экраны чатов и сессий на демонстрационных моках в Итерации 1) и покрыть переходы хост-тестами в `tests/firmware/test_voice_presence.c` согласно `data-model.md` для `PresenceStateMachine.activationMode`, `PresenceStateMachine.followUpWindowMs`, `VoiceTurnState.triggerSource`.
 
 ### T009
 
 - [x] T009 [US1] **Изолировать бюджет внутренней памяти `DIRAM` в PSRAM, сделать споттер `TFLite Micro` нефатальным и публиковать диагностику старта `voiceInitStatus`.** Обновить `firmware/sdkconfig.defaults` и `firmware/sdkconfig` (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096`, `CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y`), перенести кольцевой референс `ref_ring` и структуры споттера во внешнюю PSRAM в `firmware/main/audio_duplex.c`, `firmware/main/wake_spotter.c` и `firmware/main/voice_stream_client.c`, обеспечить резервный старт микрофонного тракта `ESP-AFE` и независимую работу `Tap-to-Talk` / `Follow-up` / `WSS` при деградации споттера, раздельно рекламировать `voice_duplex_v1` и `wake_word_hotswap_tflite_v1` и передавать `voiceInitStatus` (`state`, `stage`, `errCode`, `freeInternalBytes`) в `firmware/main/service_runtime.c` и `firmware/main/service_sync.c` с покрытием хост-тестами в `tests/firmware/`.
 
-**Checkpoint**: Устройство пробуждается голосом и касанием без потери первых слогов и поддерживает живое продолжение беседы `7–10 с`.
+**Checkpoint**: Устройство пробуждается голосом и касанием без потери первых слогов и поддерживает живое продолжение беседы `3 с` по умолчанию.
 
 ---
 
@@ -90,13 +90,13 @@
 
 ## Phase 6: User Story 4 - Реакция ожидания в паузах, синхронизация 3D-персонажа и явные состояния связи (Priority: P2)
 
-**Goal**: Локальная невербальная звуковая реакция персонажа при паузе размышления агента свыше `700 мс`, синхронные позы 3D-героя и `VoiceBar` без просадки анимации и честная индикация потери связи (`offline`).
+**Goal**: Локальная невербальная звуковая реакция персонажа при паузе размышления агента свыше `350 мс`, синхронные позы 3D-героя и `VoiceBar` без просадки анимации и честная индикация потери связи (`offline`).
 
-**Independent Test**: Проверить отмену клипа ожидания при ответе `< 700 мс`, запуск клипа ровно на `700 мс` при долгой задаче, индикацию `offline` при обрыве сети и `30+` последовательных ходов с 3D-персонажем.
+**Independent Test**: При настройках по умолчанию проверить отмену клипа ожидания при ответе `< 350 мс`, запуск клипа ровно на `350 мс` при долгой задаче, индикацию `offline` при обрыве сети и `30+` последовательных ходов с 3D-персонажем.
 
 ### T007
 
-- [x] T007 [US4] **Встроить локальные клипы реакции ожидания по таймеру `700 мс` и синхронизировать 3D-персонажа, `VoiceBar` и индикацию `offline`.** Создать `firmware/main/voice_waiting_clips.h` и `firmware/main/voice_waiting_clips.c`, подключить таймер `700 мс` в `firmware/main/voice_presence.c` и синхронизацию поз/амплитуды/громкости в `firmware/main/hero_player.c`, `firmware/main/demo_ui.c` и `firmware/main/main.c` согласно `data-model.md` для `WaitingClip.clipId`, `WaitingClip.sampleRateHz`, `WaitingClip.durationMs`, `WaitingClip.loopable`, `PresenceStateMachine.waitCueDelayMs`.
+- [x] T007 [US4] **Встроить локальные клипы реакции ожидания по таймеру `350 мс` и синхронизировать 3D-персонажа, `VoiceBar` и индикацию `offline`.** Создать `firmware/main/voice_waiting_clips.h` и `firmware/main/voice_waiting_clips.c`, подключить таймер `350 мс` в `firmware/main/voice_presence.c` и синхронизацию поз/амплитуды/громкости в `firmware/main/hero_player.c`, `firmware/main/demo_ui.c` и `firmware/main/main.c` согласно `data-model.md` для `WaitingClip.clipId`, `WaitingClip.sampleRateHz`, `WaitingClip.durationMs`, `WaitingClip.loopable`, `PresenceStateMachine.waitCueDelayMs`.
 
 ### T010
 
@@ -108,7 +108,7 @@
 
 ### T012
 
-- [X] T012 [US1] [US4] **Добавить парные сигналы маримбы, сохранить вступление перед работой с документом и снизить нагрузку на PSRAM.** После T010 и T011 реализовать FR-010, FR-013 и FR-014 в `firmware/main/voice_earcon.c`, `firmware/main/audio_player.c`, `firmware/main/voice_stream_client.c`, `firmware/main/audio_duplex.c` и `firmware/main/voice_stream_wire.c`. Сохранить правила `data-model.md` для `PresenceStateMachine.state`, `VoiceTurnState.playbackStreamId` и `VoiceTurnState.playedMs`. Проверить сигналы, переходы и поля `boot` в `tests/firmware/`, дополнить `quickstart.md` и `docs/architecture/voice-core.md`.
+- [X] T012 [US1] [US4] **Добавить двухнотные сигналы микрофона, сохранить вступление перед работой с документом и снизить нагрузку на PSRAM.** После T010 и T011 реализовать FR-010, FR-013 и FR-014 в `firmware/main/voice_earcon.c`, `firmware/main/audio_player.c`, `firmware/main/voice_stream_client.c`, `firmware/main/audio_duplex.c` и `firmware/main/voice_stream_wire.c`. Сохранить правила `data-model.md` для `PresenceStateMachine.state`, `VoiceTurnState.playbackStreamId` и `VoiceTurnState.playedMs`. Проверить сигналы, переходы и поля `boot` в `tests/firmware/`, дополнить `quickstart.md` и `docs/architecture/voice-core.md`.
 
 ### T013
 
@@ -126,7 +126,14 @@
 
 - В `wake_spotter_tflm.cc` и `wake_spotter.c` окно выбирается по входу модели в пределах `32..64` кадров. Для `1.x` это `49×40` (`980 мс`), для `2.x` — `64×40` (`1280 мс`). Арена занимает `96 КиБ` в Octal PSRAM, пакет весов — до `120 КиБ`.
 - В `voice_stream_client.c` и `voice_stream_wire.c` сервис управляет диагностикой без перепрошивки через `voice.spotter.diag` (`enabled`, `ttlSec`) и `spotterDiagTtlSec` в `voice.ready`. По умолчанию она выключена (`0 байт` дополнительного трафика). При включении `voice.diag` с `event: "spotter_attempt"` передаёт `triggered`, `peakScore`, `secondScore`, `threshold`, `speechMs`, `evalFrames`, `sustPeakQ2`, `cleanRms`, `cleanPeak`, `speakerActive`.
-- В `0.1.2-rc.40` приёмная задача `esp_websocket_client` (`+6`), `LVGL` (`+4`) и `nearic_service` (`+3`) закреплены за `Core 0`, а `wake_spotter.c` применяет адаптивный шаг (`40 мс` в фоне и `60 мс` при активном динамике) с мгновенным переходом на `20 мс` и ретроспективной допроверкой пропущенных кадров из `rel_q2_history`.
+- В `0.1.2-rc.40` приёмная задача `esp_websocket_client` (`+6`), `LVGL` (`+4`) и `nearic_service` (`+3`) закреплены за `Core 0`, а споттер получил адаптивный шаг.
+
+Для `0.1.2-rc.44` уточнены проверки существующих задач.
+
+- T004 — проверить тихое окно `follow_up` (`2000..10000 мс`, по умолчанию `3000 мс`), защиту от эха по `state_entered_ms` в первые `500 мс`, подтверждение речи за 10 кадров с одним допустимым пропуском и немедленный выход в `sleep` при `Mute`.
+- T007 — проверить `waitCueDelayMs` на границах `200..1500 мс` и при значении по умолчанию `350 мс`.
+- T010 и T012 — проверить по FR-014 обе квинты без приглушения, остановку с `VoiceBar`, бесшумную отмену автоматического хода и неизменный вводный тон ответа.
+- T015 — проверить сокращение шага при активном динамике с `60 мс` до `40 мс` (`stride = 2`, как в фоне), мгновенный переход на `20 мс` и допроверку пропущенных кадров из `rel_q2_history`.
 
 **Checkpoint**: Все 4 пользовательские истории работают совместно с 3D-героем в рамках бюджета PSRAM (`~3,2 МиБ / 16 МиБ`).
 
@@ -160,6 +167,6 @@ Task: "T005 [US2] Реализовать A/B-хранилище моделей �
 
 ## Implementation Strategy
 
-1. **MVP (`T001..T004`)**: Дуплексный `I2S`/`ESP-AFE`, поток `WSS 20 мс`, базовый споттер «Nearic | Ниарик» с пребуфером `500 мс`, окно `7–10 с` и `Tap-to-Talk`.
-2. **Индивидуальность и живой дуплекс (`T005..T007`)**: Горячая смена пятёрки слов активации без OTA, *ducking* и *barge-in* `< 80 мс` с `playedMs`, реакция ожидания `700 мс` и синхронизация 3D-героя.
+1. **MVP (`T001..T004`)**: Дуплексный `I2S`/`ESP-AFE`, поток `WSS 20 мс`, базовый споттер «Nearic | Ниарик» с пребуфером `500 мс`, окно `3 с` по умолчанию и `Tap-to-Talk`.
+2. **Индивидуальность и живой дуплекс (`T005..T007`)**: Горячая смена пятёрки слов активации без OTA, *ducking* и *barge-in* `< 80 мс` с `playedMs`, реакция ожидания `350 мс` и синхронизация 3D-героя.
 3. **Аппаратная приёмка (`T008`)**: Подтверждение всех метрик `SC-001..SC-005` на реальном `BOX-3B`.

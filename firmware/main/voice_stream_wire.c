@@ -502,12 +502,12 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
     }
 
     const cJSON *fuw = cJSON_GetObjectItemCaseSensitive(root, "followUpWindowMs");
-    if (cJSON_IsNumber(fuw) && fuw->valuedouble >= 7000 && fuw->valuedouble <= 10000) {
+    if (cJSON_IsNumber(fuw) && fuw->valuedouble >= 2000 && fuw->valuedouble <= 10000) {
         out_event->follow_up_window_ms = (uint16_t)fuw->valuedouble;
         out_event->has_follow_up_window = true;
     }
     const cJSON *wcd = cJSON_GetObjectItemCaseSensitive(root, "waitCueDelayMs");
-    if (cJSON_IsNumber(wcd) && wcd->valuedouble >= 500 && wcd->valuedouble <= 1500) {
+    if (cJSON_IsNumber(wcd) && wcd->valuedouble >= 200 && wcd->valuedouble <= 1500) {
         out_event->wait_cue_delay_ms = (uint16_t)wcd->valuedouble;
         out_event->has_wait_cue_delay = true;
     }

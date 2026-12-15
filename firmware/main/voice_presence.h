@@ -6,12 +6,12 @@
 #include "demo_wire.h"
 #include "voice_stream_wire.h"
 
-#define NEARIC_VOICE_FOLLOWUP_MIN_MS 7000U
-#define NEARIC_VOICE_FOLLOWUP_DEFAULT_MS 8000U
+#define NEARIC_VOICE_FOLLOWUP_MIN_MS 2000U
+#define NEARIC_VOICE_FOLLOWUP_DEFAULT_MS 3000U
 #define NEARIC_VOICE_FOLLOWUP_MAX_MS 10000U
 
-#define NEARIC_VOICE_WAIT_CUE_MIN_MS 500U
-#define NEARIC_VOICE_WAIT_CUE_DEFAULT_MS 700U
+#define NEARIC_VOICE_WAIT_CUE_MIN_MS 200U
+#define NEARIC_VOICE_WAIT_CUE_DEFAULT_MS 350U
 #define NEARIC_VOICE_WAIT_CUE_MAX_MS 1500U
 
 #define NEARIC_VOICE_LISTEN_WATCHDOG_MS 45000U
@@ -109,7 +109,7 @@ bool nearic_presence_on_midwork_wake(nearic_presence_sm_t *sm,
                                      const char *new_turn_id,
                                      uint16_t preroll_ms);
 
-/* VAD speech onset during follow_up window (7-10 s) -> enters listen without repeating wake word. */
+/* Voice speech onset during follow_up window (2-10 s, 3 s default) -> enters listen without repeating wake word. */
 bool nearic_presence_on_followup_speech(nearic_presence_sm_t *sm,
                                         const char *turn_id,
                                         uint16_t preroll_ms);

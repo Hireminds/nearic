@@ -5,50 +5,64 @@
 #define SAMPLES_MS(ms) (16U * (ms))
 #define RADIANS(hz) (6.283185307f * (hz) / 16000.0f)
 
-/* Raised-cosine attack, exponential decay and a soft final taper. The extra
- * zero at each boundary also makes the first and last differences zero. */
-static float note(nearic_earcon_t cue, size_t i, size_t length, float omega, float peak)
+/* Raised-cosine attack, exponential decay, harmonic bell overtones and a soft final taper.
+ * Zero endpoints ensure the telescoping first-difference sums to exact zero DC across chunks. */
+static float note(size_t i,
+                  size_t length,
+                  float omega,
+                  float peak,
+                  size_t attack,
+                  size_t release,
+                  float decay,
+                  float h2,
+                  float h3)
 {
-    if (i <= 1 || i >= length - 1) return 0;
-    const size_t attack = SAMPLES_MS(7);
-    const size_t release = cue == NEARIC_EARCON_REPLY ? SAMPLES_MS(12) : SAMPLES_MS(14);
-    const float decay = cue == NEARIC_EARCON_REPLY ? 3.4f : 3.5f;
-    const float harmonic = cue == NEARIC_EARCON_REPLY ? 0.03f : 0.045f;
+    if (i <= 1 || i >= length - 1) return 0.0f;
     float envelope = i < attack
-        ? 0.5f - 0.5f * cosf(3.14159265f * i / attack)
-        : expf(-decay * (i - attack) / (length - attack));
+        ? 0.5f - 0.5f * cosf(3.14159265f * (float)i / (float)attack)
+        : expf(-decay * (float)(i - attack) / (float)(length - attack));
     if (i > length - release) {
-        envelope *= 0.5f - 0.5f * cosf(3.14159265f * (length - i) / release);
+        envelope *= 0.5f - 0.5f * cosf(3.14159265f * (float)(length - i) / (float)release);
     }
-    const float c = cosf(omega * i);
-    /* Differentiation roughly doubles the relative second harmonic. */
-    return (peak / omega) * envelope * (c + harmonic * (2.0f * c * c - 1.0f));
+    const float c1 = cosf(omega * (float)i);
+    const float c2 = cosf(2.0f * omega * (float)i);
+    const float c3 = cosf(3.0f * omega * (float)i);
+    return (peak / omega) * envelope * (c1 + 0.5f * h2 * c2 + (h3 / 3.0f) * c3);
 }
 
 static int32_t waveform(nearic_earcon_t cue, size_t i)
 {
     if (cue == NEARIC_EARCON_REPLY) {
-        return (int32_t)note(cue, i, SAMPLES_MS(80), RADIANS(554.37f), 3100);
+        return (int32_t)note(i, SAMPLES_MS(80), RADIANS(554.37f), 3100.0f,
+                             SAMPLES_MS(7), SAMPLES_MS(12), 3.4f, 0.06f, 0.0f);
     }
-    const float g4 = RADIANS(392.00f), c5 = RADIANS(523.25f);
-    float value;
     if (cue == NEARIC_EARCON_LISTEN) {
-        value = note(cue, i, SAMPLES_MS(56), g4, 10800);
-        if (i >= SAMPLES_MS(38)) {
-            value += note(cue, i - SAMPLES_MS(38), SAMPLES_MS(67), c5, 11500);
+        /* Bright ascending fifth G5 -> D6 (783.99 -> 1174.66 Hz, 235 ms) in the speaker's resonant band. */
+        const float g5 = RADIANS(783.99f), d6 = RADIANS(1174.66f);
+        float value = note(i, SAMPLES_MS(105), g5, 17500.0f,
+                           SAMPLES_MS(5), SAMPLES_MS(16), 2.4f, 0.24f, 0.08f);
+        if (i >= SAMPLES_MS(78)) {
+            value += note(i - SAMPLES_MS(78), SAMPLES_MS(157), d6, 19500.0f,
+                          SAMPLES_MS(5), SAMPLES_MS(18), 2.2f, 0.20f, 0.06f);
         }
-    } else {
-        value = note(cue, i, SAMPLES_MS(52), c5, 9200);
-        if (i >= SAMPLES_MS(36)) {
-            value += note(cue, i - SAMPLES_MS(36), SAMPLES_MS(64), g4, 8700);
-        }
+        return (int32_t)value;
+    }
+    /* Bright descending fifth C6 -> F5 (1046.50 -> 698.46 Hz, 225 ms) confirming microphone close. */
+    const float c6 = RADIANS(1046.50f), f5 = RADIANS(698.46f);
+    float value = note(i, SAMPLES_MS(100), c6, 16500.0f,
+                       SAMPLES_MS(5), SAMPLES_MS(16), 2.5f, 0.20f, 0.05f);
+    if (i >= SAMPLES_MS(76)) {
+        value += note(i - SAMPLES_MS(76), SAMPLES_MS(149), f5, 15500.0f,
+                      SAMPLES_MS(6), SAMPLES_MS(18), 2.4f, 0.24f, 0.06f);
     }
     return (int32_t)value;
 }
 
 size_t nearic_earcon_render(nearic_earcon_t cue, size_t offset, int16_t *out, size_t capacity)
 {
-    const size_t total = cue == NEARIC_EARCON_LISTEN ? SAMPLES_MS(105) : SAMPLES_MS(100);
+    const size_t total = cue == NEARIC_EARCON_LISTEN
+        ? SAMPLES_MS(235)
+        : (cue == NEARIC_EARCON_LISTEN_END ? SAMPLES_MS(225) : SAMPLES_MS(100));
     if (offset >= total) return 0;
     const size_t count = capacity < total - offset ? capacity : total - offset;
     /* Difference the quantized waveform. The sum telescopes to exactly zero

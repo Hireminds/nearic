@@ -562,6 +562,27 @@ bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter,
     return true;
 }
 
+uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotter)
+{
+    if (spotter == NULL || !spotter->initialized || spotter->frames_filled == 0U) {
+        return 0U;
+    }
+    const uint8_t *row = spotter->rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES - 1U];
+    uint8_t top[4] = {0, 0, 0, 0};
+    /* Mel bins 4..28 span ~250..3800 Hz (core human speech formants, excluding low hum and HF hiss). */
+    for (size_t m = 4U; m <= 28U && m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        uint8_t v = row[m];
+        for (size_t k = 0; k < 4U; ++k) {
+            if (v > top[k]) {
+                const uint8_t tmp = top[k];
+                top[k] = v;
+                v = tmp;
+            }
+        }
+    }
+    return (uint8_t)(((uint16_t)top[0] + (uint16_t)top[1] + (uint16_t)top[2] + (uint16_t)top[3] + 2U) / 4U);
+}
+
 #define SPOTTER_ZOOM_ARM_SCORE 18U
 #define SPOTTER_LOOKBACK_ARM_SCORE 20U
 #define SPOTTER_ZOOM_HOLD_FRAMES 6U
@@ -697,10 +718,10 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
         spotter->attempt_sust_peak_q2 = spotter->last_sust_peak_q2;
     }
 
-    /* Adaptive stride: coarse scan every 40 ms (stride=2) in background and every 60 ms (stride=3)
-     * during speaker playback, immediately zooming to 20 ms (stride=1) + retroactively checking
-     * skipped Mel frames in rel_q2_history whenever a wake candidate rises. */
-    const uint8_t coarse_stride = speaker_active ? 3U : 2U;
+    /* Adaptive stride: coarse scan every 40 ms (stride=2) both in background and during speaker
+     * playback so voice barge-in stays responsive, immediately zooming to 20 ms (stride=1) +
+     * retroactively checking skipped Mel frames in rel_q2_history whenever a wake candidate rises. */
+    const uint8_t coarse_stride = 2U;
     if (spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
         if (spotter->eval_phase > 0U) {
             --spotter->eval_phase;

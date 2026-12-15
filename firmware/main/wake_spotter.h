@@ -110,6 +110,9 @@ bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
 bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter,
                                       nearic_spotter_attempt_t *out_attempt);
 
+/* Latest 20 ms frame's top-4 speech-formant (250..3800 Hz) energy above room noise floor in Q2 dB (4 = 1.0 dB). */
+uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotter);
+
 /* C++ TFLite Micro MicroInterpreter bridge (wake_spotter_tflm.cc). */
 bool nearic_tflm_bind_model(const uint8_t *weights, size_t weights_len, uint8_t *arena, size_t arena_len);
 size_t nearic_tflm_input_frames(void);

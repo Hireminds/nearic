@@ -178,8 +178,9 @@ int main(void)
         fill_sine_pcm(tone, 900.0f, 6000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
     }
-    /* During speaker playback (speaker_active=true), low-score echo scans at 60 ms stride (8 of 24 frames = 33% load!). */
-    assert(g_eval_calls - eval_before_spk == 8);
+    /* During speaker playback (speaker_active=true), low-score echo scans at 40 ms stride (12 of 24 frames) for fast barge-in. */
+    assert(g_eval_calls - eval_before_spk == 12);
+    assert(nearic_wake_spotter_current_voice_q2(&spotter) >= 44U);
     for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
         assert(spotter.noise_floor_db[m] <= floor_before_echo[m] + 1e-4f);
     }
