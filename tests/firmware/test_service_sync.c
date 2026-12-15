@@ -14,7 +14,9 @@ static const char *response;
 static const nearic_volume_change_t *expected_volume_change;
 static const char *expected_wake_word_id;
 static const char *expected_voice_init_state;
+static const char *expected_hero_id;
 static bool reject_voice_init_once;
+static bool reject_active_hero_once;
 static int status = 200;
 static bool report_pending;
 static const char *rollback_reason;
@@ -84,12 +86,29 @@ esp_err_t nearic_https_post_json_with_rollback_reason(const nearic_update_endpoi
         *reply = NULL;
         return ESP_ERR_INVALID_RESPONSE;
     }
+    const cJSON *active_hero = cJSON_GetObjectItemCaseSensitive(request, "activeHero");
+    if (reject_active_hero_once && active_hero != NULL) {
+        reject_active_hero_once = false;
+        cJSON_Delete(request);
+        *http_status = 400;
+        *reply = NULL;
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     if (expected_voice_init_state != NULL) {
         assert(cJSON_IsObject(voice_init));
         assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(voice_init, "state")),
                       expected_voice_init_state) == 0);
     } else {
         assert(voice_init == NULL);
+    }
+    if (expected_hero_id != NULL) {
+        assert(cJSON_IsObject(active_hero));
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_hero, "heroId")),
+                      expected_hero_id) == 0);
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_hero, "status")),
+                      "synced") == 0);
+    } else {
+        assert(active_hero == NULL);
     }
     cJSON_Delete(request);
     *http_status = status;
@@ -256,5 +275,35 @@ int main(void)
     sync(&ota, &wake_input, "{\"registrationStatus\":\"registered\"}", ESP_OK);
     assert(!reject_voice_init_once);
     expected_wake_word_id = NULL;
+
+    /* Verify activeHero serialization, desiredHero parsing, and backward-compatible HTTP 400 fallback. */
+    nearic_hero_active_report_t hero = {
+        .hero_id = "explorer",
+        .version = "1.0.0",
+        .sync_status = NEARIC_HERO_SYNC_SYNCED,
+    };
+    assert(nearic_hero_decode_sha256_hex(
+        "0fbe942fbe5104378ff45eeb1afc0271dd5257d10ca8d4e6314434601da80959", hero.sha256));
+    expected_hero_id = "explorer";
+    nearic_service_sync_input_t hero_input = { .active_hero = &hero };
+    const nearic_service_sync_output_t hero_out = sync(
+        &ota, &hero_input,
+        "{\"registrationStatus\":\"registered\",\"desiredHero\":{"
+        "\"heroId\":\"gyrobot\",\"displayName\":\"Gyrobot\",\"version\":\"1.0.0\","
+        "\"sha256\":\"d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca\","
+        "\"sizeBytes\":681454,\"isBuiltinFallback\":false,"
+        "\"downloadPath\":\"/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp\"}}",
+        ESP_OK);
+    assert(hero_out.desired_hero.present);
+    assert(strcmp(hero_out.desired_hero.hero_id, "gyrobot") == 0);
+    assert(strcmp(hero_out.desired_hero.version, "1.0.0") == 0);
+    assert(hero_out.desired_hero.size_bytes == 681454U);
+    assert(!hero_out.desired_hero.is_builtin_fallback);
+    assert(strcmp(hero_out.desired_hero.download_path, "/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp") == 0);
+
+    expected_hero_id = NULL;
+    reject_active_hero_once = true;
+    sync(&ota, &hero_input, "{\"registrationStatus\":\"registered\"}", ESP_OK);
+    assert(!reject_active_hero_once);
     return 0;
 }

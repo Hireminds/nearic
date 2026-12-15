@@ -2114,7 +2114,6 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
     lv_obj_add_flag(hero_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(hero_btn, on_hero_clicked, LV_EVENT_CLICKED, NULL);
     ui.hero_img = lv_image_create(hero_btn);
-    lv_obj_center(ui.hero_img);
     lv_obj_remove_flag(ui.hero_img, LV_OBJ_FLAG_CLICKABLE);
     nearic_hero_player_init(ui.hero_img);
 

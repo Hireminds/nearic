@@ -49717,3 +49717,89 @@ const nearic_hero_clip_t *nearic_hero_clip_get(nearic_hero_clip_id_t id)
     }
     return &hero_clips[id];
 }
+
+/* SHA-256 of canonical explorer-1.0.0.nhp: 0fbe942fbe5104378ff45eeb1afc0271dd5257d10ca8d4e6314434601da80959 */
+static const nearic_hero_pack_view_t builtin_explorer_pack = {
+    .hero_id = "explorer",
+    .version = "1.0.0",
+    .sha256 = {
+        0x0f, 0xbe, 0x94, 0x2f, 0xbe, 0x51, 0x04, 0x37,
+        0x8f, 0xf4, 0x5e, 0xeb, 0x1a, 0xfc, 0x02, 0x71,
+        0xdd, 0x52, 0x57, 0xd1, 0x0c, 0xa8, 0xd4, 0xe6,
+        0x31, 0x44, 0x34, 0x60, 0x1d, 0xa8, 0x09, 0x59,
+    },
+    .width = NEARIC_HERO_W,
+    .height = NEARIC_HERO_H,
+    .crop_x = NEARIC_HERO_EXPLORER_CROP_X,
+    .crop_y = NEARIC_HERO_EXPLORER_CROP_Y,
+    .clip_count = NEARIC_CLIP_COUNT,
+    .audio_speak_clip = NEARIC_CLIP_SPEAK,
+    .mode_clip = {
+        NEARIC_CLIP_SLEEP,       /* IDLE */
+        NEARIC_CLIP_LISTEN,      /* LISTEN */
+        NEARIC_CLIP_WORK,        /* WORK */
+        NEARIC_CLIP_SPEAK,       /* SPEAK */
+        NEARIC_CLIP_ASK,         /* ASK */
+        NEARIC_CLIP_ASK,         /* BUSY */
+        NEARIC_CLIP_ALERT_ENTER, /* ALERT */
+        NEARIC_CLIP_OFFLINE,     /* OFFLINE */
+    },
+    .is_builtin = true,
+    .clips = {
+        [NEARIC_CLIP_SLEEP] = {
+            .frame_count = 16, .fps = 10, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
+            .next_clip = NEARIC_CLIP_SLEEP, .palette_rgb565 = clip_sleep_pal,
+            .deflate_data = clip_sleep_data, .deflate_size = sizeof(clip_sleep_data), .raw_size = 385728,
+        },
+        [NEARIC_CLIP_LISTEN] = {
+            .frame_count = 16, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
+            .next_clip = NEARIC_CLIP_LISTEN, .palette_rgb565 = clip_listen_pal,
+            .deflate_data = clip_listen_data, .deflate_size = sizeof(clip_listen_data), .raw_size = 385728,
+        },
+        [NEARIC_CLIP_WORK] = {
+            .frame_count = 18, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
+            .next_clip = NEARIC_CLIP_WORK, .palette_rgb565 = clip_work_pal,
+            .deflate_data = clip_work_data, .deflate_size = sizeof(clip_work_data), .raw_size = 433944,
+        },
+        [NEARIC_CLIP_SPEAK] = {
+            .frame_count = 16, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
+            .next_clip = NEARIC_CLIP_SPEAK, .palette_rgb565 = clip_speak_pal,
+            .deflate_data = clip_speak_data, .deflate_size = sizeof(clip_speak_data), .raw_size = 385728,
+        },
+        [NEARIC_CLIP_ASK] = {
+            .frame_count = 16, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_ASK_GROUP,
+            .next_clip = NEARIC_CLIP_ASK_PEEK, .palette_rgb565 = clip_ask_pal,
+            .deflate_data = clip_ask_data, .deflate_size = sizeof(clip_ask_data), .raw_size = 385728,
+        },
+        [NEARIC_CLIP_ASK_PEEK] = {
+            .frame_count = 18, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_ASK_GROUP,
+            .next_clip = NEARIC_CLIP_ASK_BOUNCE, .palette_rgb565 = clip_ask_peek_pal,
+            .deflate_data = clip_ask_peek_data, .deflate_size = sizeof(clip_ask_peek_data), .raw_size = 433944,
+        },
+        [NEARIC_CLIP_ASK_BOUNCE] = {
+            .frame_count = 16, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_ASK_GROUP,
+            .next_clip = NEARIC_CLIP_ASK, .palette_rgb565 = clip_ask_bounce_pal,
+            .deflate_data = clip_ask_bounce_data, .deflate_size = sizeof(clip_ask_bounce_data), .raw_size = 385728,
+        },
+        [NEARIC_CLIP_ALERT_ENTER] = {
+            .frame_count = 10, .fps = 14, .flags = NEARIC_HERO_CLIP_FLAG_ALERT_GROUP,
+            .next_clip = NEARIC_CLIP_ALERT, .palette_rgb565 = clip_alert_enter_pal,
+            .deflate_data = clip_alert_enter_data, .deflate_size = sizeof(clip_alert_enter_data), .raw_size = 241080,
+        },
+        [NEARIC_CLIP_ALERT] = {
+            .frame_count = 24, .fps = 14, .flags = NEARIC_HERO_CLIP_FLAG_LOOP | NEARIC_HERO_CLIP_FLAG_ALERT_GROUP,
+            .next_clip = NEARIC_CLIP_ALERT, .palette_rgb565 = clip_alert_pal,
+            .deflate_data = clip_alert_data, .deflate_size = sizeof(clip_alert_data), .raw_size = 578592,
+        },
+        [NEARIC_CLIP_OFFLINE] = {
+            .frame_count = 1, .fps = 1, .flags = 0,
+            .next_clip = NEARIC_CLIP_OFFLINE, .palette_rgb565 = clip_offline_pal,
+            .deflate_data = clip_offline_data, .deflate_size = sizeof(clip_offline_data), .raw_size = 24108,
+        },
+    },
+};
+
+const nearic_hero_pack_view_t *nearic_hero_builtin_explorer_pack(void)
+{
+    return &builtin_explorer_pack;
+}

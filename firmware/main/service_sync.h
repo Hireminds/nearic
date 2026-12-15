@@ -2,6 +2,7 @@
 
 #include "cJSON.h"
 #include "demo_wire.h"
+#include "hero_pack.h"
 #include "registration.h"
 #include "update_download.h"
 #include "volume_state.h"
@@ -34,6 +35,7 @@ typedef struct {
     const nearic_volume_change_t *volume_change;
     const nearic_demo_answer_t *demo_answer;
     const nearic_active_wake_report_t *active_wake_word;
+    const nearic_hero_active_report_t *active_hero;
     const nearic_voice_sync_status_t *voice_init_status;
     uint32_t demo_revision;
     uint32_t demo_wait_ms;
@@ -47,6 +49,7 @@ typedef struct {
     nearic_volume_snapshot_t volume;
     bool volume_available;
     nearic_demo_state_t demo_state;
+    nearic_hero_desired_t desired_hero;
     int http_status;
     int file_status;
     esp_err_t ota_error;

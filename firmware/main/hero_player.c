@@ -6,12 +6,12 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "hero_clips.h"
+#include "hero_pack.h"
+#include "hero_store.h"
 #include "miniz.h"
-
-enum {
-    MAX_CLIP_FRAMES = 24,
-};
+#include "service_runtime.h"
+#include "voice_presence.h"
+#include "voice_stream_client.h"
 
 static const char tag[] = "nearic_hero";
 
@@ -22,35 +22,106 @@ static tinfl_decompressor *decomp;
 static lv_image_dsc_t frame_dsc;
 static bool initialized;
 
-static nearic_hero_clip_id_t active_clip = NEARIC_CLIP_COUNT;
-static const nearic_hero_clip_t *active_spec;
+static uint32_t active_generation;
+static uint16_t active_w;
+static uint16_t active_h;
+static size_t active_pixels;
+static uint8_t active_clip_idx = UINT8_MAX;
+static uint8_t active_frame_count;
+static uint8_t active_fps;
+static uint8_t active_flags;
+static uint8_t active_next_clip;
+static uint16_t active_palette[256];
 static uint8_t current_frame;
 static int64_t next_frame_us;
 
+static nearic_demo_mode_t desired_mode = NEARIC_DEMO_MODE_IDLE;
+static bool desired_audio_playing;
+
 static void render_current_frame(void)
 {
-    if (!initialized || active_spec == NULL || target_img == NULL) {
+    if (!initialized || target_img == NULL || active_pixels == 0U || active_frame_count == 0U) {
         return;
     }
-    const uint8_t *src = indices_buf + (size_t)current_frame * NEARIC_HERO_PIXELS;
-    const uint16_t *pal = active_spec->palette_rgb565;
+    const uint8_t *src = indices_buf + (size_t)current_frame * active_pixels;
     uint16_t *dst = frame_rgb565;
-    for (size_t i = 0; i < NEARIC_HERO_PIXELS; ++i) {
-        dst[i] = pal[src[i]];
+    for (size_t i = 0; i < active_pixels; ++i) {
+        dst[i] = active_palette[src[i]];
     }
     lv_obj_invalidate(target_img);
 }
 
-static bool load_clip(nearic_hero_clip_id_t clip_id)
+static uint8_t select_clip_index(const nearic_hero_pack_view_t *pack,
+                                 nearic_demo_mode_t mode,
+                                 bool audio_playing,
+                                 uint8_t current_idx,
+                                 bool force_reload)
 {
-    const nearic_hero_clip_t *spec = nearic_hero_clip_get(clip_id);
-    if (spec == NULL || spec->frame_count == 0 || spec->frame_count > MAX_CLIP_FRAMES || decomp == NULL) {
+    if (audio_playing && pack->audio_speak_clip < pack->clip_count) {
+        return pack->audio_speak_clip;
+    }
+    const unsigned mode_idx = ((unsigned)mode < NEARIC_HERO_MODE_COUNT)
+        ? (unsigned)mode
+        : (unsigned)NEARIC_DEMO_MODE_IDLE;
+    uint8_t target = pack->mode_clip[mode_idx];
+    if (target >= pack->clip_count) {
+        target = 0U;
+    }
+    if (!force_reload && current_idx < pack->clip_count) {
+        const uint8_t cur_flags = pack->clips[current_idx].flags;
+        if ((mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_BUSY) &&
+            (cur_flags & NEARIC_HERO_CLIP_FLAG_ASK_GROUP) != 0U) {
+            return current_idx;
+        }
+        if (mode == NEARIC_DEMO_MODE_ALERT &&
+            (cur_flags & NEARIC_HERO_CLIP_FLAG_ALERT_GROUP) != 0U) {
+            return current_idx;
+        }
+    }
+    return target;
+}
+
+static void apply_pack_geometry(const nearic_hero_pack_view_t *pack)
+{
+    active_w = pack->width;
+    active_h = pack->height;
+    active_pixels = (size_t)pack->width * (size_t)pack->height;
+    frame_dsc = (lv_image_dsc_t){
+        .header = {
+            .magic = LV_IMAGE_HEADER_MAGIC,
+            .cf = LV_COLOR_FORMAT_RGB565,
+            .w = pack->width,
+            .h = pack->height,
+            .stride = (uint32_t)pack->width * 2U,
+        },
+        .data_size = (uint32_t)(active_pixels * sizeof(uint16_t)),
+        .data = (const uint8_t *)frame_rgb565,
+    };
+    if (target_img != NULL) {
+        lv_obj_set_pos(target_img, (int32_t)pack->crop_x, (int32_t)pack->crop_y);
+        lv_obj_set_size(target_img, pack->width, pack->height);
+        /* Force LVGL to refresh image header dimensions even though &frame_dsc pointer is reused. */
+        lv_image_set_src(target_img, NULL);
+        lv_image_set_src(target_img, &frame_dsc);
+    }
+}
+
+static bool load_clip_from_pack(const nearic_hero_pack_view_t *pack, uint32_t pack_gen, uint8_t clip_idx)
+{
+    if (pack == NULL || clip_idx >= pack->clip_count || decomp == NULL) {
         return false;
     }
-    const size_t max_bytes = (size_t)MAX_CLIP_FRAMES * NEARIC_HERO_PIXELS;
-    if (spec->raw_size > max_bytes) {
+    const nearic_hero_clip_view_t *spec = &pack->clips[clip_idx];
+    if (spec->frame_count == 0U || spec->frame_count > NEARIC_HERO_MAX_CLIP_FRAMES) {
         return false;
     }
+    const size_t pixels = (size_t)pack->width * (size_t)pack->height;
+    const size_t max_bytes = (size_t)NEARIC_HERO_MAX_CLIP_FRAMES * (size_t)NEARIC_HERO_MAX_PIXELS;
+    if (pixels == 0U || pixels > NEARIC_HERO_MAX_PIXELS || spec->raw_size > max_bytes ||
+        spec->raw_size != (uint32_t)((size_t)spec->frame_count * pixels)) {
+        return false;
+    }
+
     // Use the heap-allocated decompressor (~11 KB) instead of tinfl_decompress_mem_to_mem,
     // which places tinfl_decompressor on the caller's stack and overflows app_main/LVGL stacks.
     tinfl_init(decomp);
@@ -62,17 +133,36 @@ static bool load_clip(nearic_hero_clip_id_t clip_id)
         indices_buf, indices_buf, &out_bytes,
         TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
     if (status != TINFL_STATUS_DONE || out_bytes < spec->raw_size) {
-        ESP_LOGW(tag, "Failed to decompress hero clip %d (status=%d, out=%u, expected=%u)",
-                 (int)clip_id, (int)status, (unsigned)out_bytes, (unsigned)spec->raw_size);
+        ESP_LOGW(tag, "Failed to decompress hero=%s clip=%u (status=%d, out=%u, expected=%u)",
+                 pack->hero_id, (unsigned)clip_idx, (int)status, (unsigned)out_bytes, (unsigned)spec->raw_size);
         return false;
     }
-    active_clip = clip_id;
-    active_spec = spec;
-    current_frame = 0;
-    const int64_t interval_us = spec->fps > 0 ? (INT64_C(1000000) / spec->fps) : INT64_C(1000000);
+
+    if (active_generation != pack_gen || active_w != pack->width || active_h != pack->height) {
+        apply_pack_geometry(pack);
+    }
+    active_generation = pack_gen;
+    active_clip_idx = clip_idx;
+    active_frame_count = spec->frame_count;
+    active_fps = spec->fps;
+    active_flags = spec->flags;
+    active_next_clip = spec->next_clip < pack->clip_count ? spec->next_clip : clip_idx;
+    memcpy(active_palette, spec->palette_rgb565, sizeof(active_palette));
+    current_frame = 0U;
+    const int64_t interval_us = active_fps > 0U ? (INT64_C(1000000) / active_fps) : INT64_C(1000000);
     next_frame_us = esp_timer_get_time() + interval_us;
     render_current_frame();
     return true;
+}
+
+static void notify_hero_switched(void)
+{
+    nearic_hero_active_report_t report = {0};
+    if (nearic_hero_runtime_get_report(&report)) {
+        ESP_LOGI(tag, "Activated hero pack: %s@%s", report.hero_id, report.version);
+        nearic_voice_stream_client_notify_hero_status(&report);
+        nearic_service_runtime_wake();
+    }
 }
 
 bool nearic_hero_player_init(lv_obj_t *img)
@@ -81,10 +171,14 @@ bool nearic_hero_player_init(lv_obj_t *img)
         return false;
     }
     target_img = img;
+    if (nearic_hero_runtime_init() != ESP_OK) {
+        ESP_LOGE(tag, "Hero store initialization failed");
+        return false;
+    }
     if (!initialized) {
-        indices_buf = heap_caps_malloc((size_t)MAX_CLIP_FRAMES * NEARIC_HERO_PIXELS,
+        indices_buf = heap_caps_malloc((size_t)NEARIC_HERO_MAX_CLIP_FRAMES * (size_t)NEARIC_HERO_MAX_PIXELS,
                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        frame_rgb565 = heap_caps_malloc((size_t)NEARIC_HERO_PIXELS * sizeof(uint16_t),
+        frame_rgb565 = heap_caps_malloc((size_t)NEARIC_HERO_MAX_PIXELS * sizeof(uint16_t),
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         decomp = heap_caps_malloc(sizeof(tinfl_decompressor),
                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -98,91 +192,96 @@ bool nearic_hero_player_init(lv_obj_t *img)
             decomp = NULL;
             return false;
         }
-        frame_dsc = (lv_image_dsc_t){
-            .header = {
-                .magic = LV_IMAGE_HEADER_MAGIC,
-                .cf = LV_COLOR_FORMAT_RGB565,
-                .w = NEARIC_HERO_W,
-                .h = NEARIC_HERO_H,
-                .stride = NEARIC_HERO_W * 2,
-            },
-            .data_size = (uint32_t)(NEARIC_HERO_PIXELS * sizeof(uint16_t)),
-            .data = (const uint8_t *)frame_rgb565,
-        };
         initialized = true;
     }
-    lv_image_set_src(target_img, &frame_dsc);
-    return load_clip(NEARIC_CLIP_SLEEP);
-}
 
-static bool is_ask_clip(nearic_hero_clip_id_t clip)
-{
-    return clip == NEARIC_CLIP_ASK || clip == NEARIC_CLIP_ASK_PEEK || clip == NEARIC_CLIP_ASK_BOUNCE;
-}
-
-static bool is_alert_clip(nearic_hero_clip_id_t clip)
-{
-    return clip == NEARIC_CLIP_ALERT_ENTER || clip == NEARIC_CLIP_ALERT;
+    uint32_t gen = 0U;
+    const nearic_hero_pack_view_t *pack = nearic_hero_runtime_acquire_for_render(false, &gen, NULL);
+    if (pack == NULL) {
+        return false;
+    }
+    const uint8_t start_clip = select_clip_index(pack, desired_mode, desired_audio_playing, UINT8_MAX, true);
+    const bool ok = load_clip_from_pack(pack, gen, start_clip);
+    nearic_hero_runtime_release_render();
+    return ok;
 }
 
 void nearic_hero_player_set_state(nearic_demo_mode_t mode, bool audio_playing)
 {
+    desired_mode = mode;
+    desired_audio_playing = audio_playing;
     if (!initialized) {
         return;
     }
-    if (audio_playing) {
-        if (active_clip != NEARIC_CLIP_SPEAK) {
-            load_clip(NEARIC_CLIP_SPEAK);
-        }
+
+    uint32_t gen = 0U;
+    bool switched = false;
+    const bool allow_commit = !nearic_voice_presence_ota_locked();
+    const nearic_hero_pack_view_t *pack = nearic_hero_runtime_acquire_for_render(allow_commit, &gen, &switched);
+    if (pack == NULL) {
         return;
     }
+    const bool pack_changed = (gen != active_generation) || (active_clip_idx == UINT8_MAX);
+    const uint8_t target = select_clip_index(pack, mode, audio_playing, active_clip_idx, pack_changed);
+    if (pack_changed || target != active_clip_idx) {
+        (void)load_clip_from_pack(pack, gen, target);
+    }
+    nearic_hero_runtime_release_render();
 
-    switch (mode) {
-    case NEARIC_DEMO_MODE_LISTEN:
-        if (active_clip != NEARIC_CLIP_LISTEN) load_clip(NEARIC_CLIP_LISTEN);
-        break;
-    case NEARIC_DEMO_MODE_WORK:
-        if (active_clip != NEARIC_CLIP_WORK) load_clip(NEARIC_CLIP_WORK);
-        break;
-    case NEARIC_DEMO_MODE_SPEAK:
-        if (active_clip != NEARIC_CLIP_SPEAK) load_clip(NEARIC_CLIP_SPEAK);
-        break;
-    case NEARIC_DEMO_MODE_ASK:
-    case NEARIC_DEMO_MODE_BUSY:
-        if (!is_ask_clip(active_clip)) load_clip(NEARIC_CLIP_ASK);
-        break;
-    case NEARIC_DEMO_MODE_ALERT:
-        if (!is_alert_clip(active_clip)) load_clip(NEARIC_CLIP_ALERT_ENTER);
-        break;
-    case NEARIC_DEMO_MODE_OFFLINE:
-        if (active_clip != NEARIC_CLIP_OFFLINE) load_clip(NEARIC_CLIP_OFFLINE);
-        break;
-    case NEARIC_DEMO_MODE_IDLE:
-    default:
-        if (active_clip != NEARIC_CLIP_SLEEP) load_clip(NEARIC_CLIP_SLEEP);
-        break;
+    if (switched) {
+        notify_hero_switched();
     }
 }
 
 void nearic_hero_player_tick(void)
 {
-    if (!initialized || active_spec == NULL || active_spec->frame_count <= 1) {
+    if (!initialized) {
+        return;
+    }
+
+    uint32_t gen = 0U;
+    bool switched = false;
+    const bool allow_commit = !nearic_voice_presence_ota_locked();
+    const nearic_hero_pack_view_t *pack = nearic_hero_runtime_acquire_for_render(allow_commit, &gen, &switched);
+    if (pack != NULL) {
+        if (gen != active_generation || active_clip_idx == UINT8_MAX) {
+            const uint8_t target = select_clip_index(pack, desired_mode, desired_audio_playing, UINT8_MAX, true);
+            (void)load_clip_from_pack(pack, gen, target);
+            nearic_hero_runtime_release_render();
+            if (switched) {
+                notify_hero_switched();
+            }
+            return;
+        }
+        nearic_hero_runtime_release_render();
+        if (switched) {
+            notify_hero_switched();
+        }
+    }
+
+    if (active_frame_count <= 1U) {
         return;
     }
     const int64_t now = esp_timer_get_time();
     if (now < next_frame_us) {
         return;
     }
-    const int64_t interval_us = active_spec->fps > 0 ? (INT64_C(1000000) / active_spec->fps) : INT64_C(100000);
+    const int64_t interval_us = active_fps > 0U ? (INT64_C(1000000) / active_fps) : INT64_C(100000);
     next_frame_us = now + interval_us;
 
-    if (current_frame + 1 < active_spec->frame_count) {
+    if (current_frame + 1U < active_frame_count) {
         ++current_frame;
         render_current_frame();
-    } else if (active_spec->loop) {
-        current_frame = 0;
+    } else if ((active_flags & NEARIC_HERO_CLIP_FLAG_LOOP) != 0U) {
+        current_frame = 0U;
         render_current_frame();
-    } else if (active_spec->next_clip != active_clip) {
-        load_clip(active_spec->next_clip);
+    } else if (active_next_clip != active_clip_idx) {
+        const nearic_hero_pack_view_t *cur = nearic_hero_runtime_acquire_for_render(false, &gen, NULL);
+        if (cur != NULL) {
+            if (gen == active_generation) {
+                (void)load_clip_from_pack(cur, gen, active_next_clip);
+            }
+            nearic_hero_runtime_release_render();
+        }
     }
 }

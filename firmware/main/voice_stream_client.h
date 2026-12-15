@@ -5,6 +5,7 @@
 
 #include "device_https.h"
 #include "esp_err.h"
+#include "hero_pack.h"
 #include "voice_presence.h"
 #include "wake_word_store.h"
 
@@ -31,3 +32,6 @@ bool nearic_voice_stream_client_tap_to_talk(void);
 
 /* Explicitly cancel any active LISTEN / WORK / SPEAK / FOLLOW_UP voice turn (VoiceBar stop button). */
 bool nearic_voice_stream_client_cancel_turn(void);
+
+/* Push a hero.status update over the active voice WSS session when connected. */
+void nearic_voice_stream_client_notify_hero_status(const nearic_hero_active_report_t *report);

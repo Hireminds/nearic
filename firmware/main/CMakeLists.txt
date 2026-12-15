@@ -6,7 +6,7 @@ idf_component_register(
          "usb_preparation.c" "station_usb_tx.c" "station_measurement.c" "audio_volume.c" "volume_state.c" "volume_wire.c"
          "audio_player.c" "audio_duplex.c" "voice_preroll.c" "wake_word_store.c" "wake_spotter.c" "wake_spotter_tflm.cc"
          "voice_waiting_clips.c" "voice_earcon.c" "voice_presence.c" "voice_stream_wire.c" "voice_stream_client.c"
-         "demo_wire.c" "demo_runtime.c" "demo_ui.c" "hero_clips.c" "hero_player.c" "lvgl_mem.c"
+         "demo_wire.c" "demo_runtime.c" "demo_ui.c" "hero_pack.c" "hero_store.c" "hero_clips.c" "hero_player.c" "lvgl_mem.c"
          "box_ui/box_ui.c" "box_ui/volume.c"
          "box_ui/box_font_badge.c" "box_ui/box_font_body.c" "box_ui/box_font_control.c"
          "box_ui/box_font_heading.c" "box_ui/box_font_label.c" "box_ui/box_font_title.c"
