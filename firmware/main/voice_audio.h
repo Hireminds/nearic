@@ -167,27 +167,25 @@ static inline bool nearic_pcm320_rms_ge(const int16_t pcm[320], uint32_t min_rms
     return sum_sq >= (uint64_t)min_rms * (uint64_t)min_rms * 320ULL;
 }
 
-/* Advances follow-up speech onset streak only on sustained human voice energy above room noise floor,
- * bridging at most a single 20 ms inter-syllable consonant closure once speech onset is underway. */
+/* A consonant can interrupt VAD or energy. A gap never counts as a voiced frame. */
 static inline uint16_t nearic_voice_followup_speech_step(uint16_t streak,
-                                                         bool *grace_used,
+                                                         uint8_t *gap_frames,
                                                          bool vad_speech,
                                                          bool voice_energy,
                                                          bool hw_muted,
                                                          uint64_t elapsed_ms)
 {
-    if (hw_muted || elapsed_ms < VOICE_FOLLOWUP_ECHO_HOLDOFF_MS) {
-        if (grace_used != NULL) *grace_used = false;
-        return 0;
+    if (!hw_muted && elapsed_ms >= VOICE_FOLLOWUP_ECHO_HOLDOFF_MS) {
+        if (vad_speech && voice_energy) {
+            *gap_frames = 0;
+            return streak + 1U;
+        }
+        if (streak >= 3U && *gap_frames < 3U) {
+            ++*gap_frames;
+            return streak;
+        }
     }
-    if (vad_speech && voice_energy) {
-        return streak + 1U;
-    }
-    if (streak >= 3U && vad_speech && grace_used != NULL && !*grace_used) {
-        *grace_used = true;
-        return streak;
-    }
-    if (grace_used != NULL) *grace_used = false;
+    *gap_frames = 0;
     return 0;
 }
 

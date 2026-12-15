@@ -110,7 +110,15 @@ int main(void)
     assert(sm.state == NEARIC_PRESENCE_FOLLOW_UP && sm.ota_locked && sm.state_entered_ms == 17000);
     nearic_presence_tick(&sm, 19999, &act);
     assert(!act.entered_sleep && sm.state == NEARIC_PRESENCE_FOLLOW_UP);
+    sm.followup_pending = 1;
     nearic_presence_tick(&sm, 20000, &act);
+    assert(!act.entered_sleep && sm.state == NEARIC_PRESENCE_FOLLOW_UP);
+    sm.followup_pending = 0;
+    sm.followup_vad_streak = 3;
+    nearic_presence_tick(&sm, 20020, &act);
+    assert(!act.entered_sleep && sm.state == NEARIC_PRESENCE_FOLLOW_UP);
+    sm.followup_vad_streak = 0;
+    nearic_presence_tick(&sm, 20040, &act);
     assert(act.entered_sleep && act.follow_up_expired && sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
 
     /* 10. Tap-to-Talk mode: tap starts listen, second tap finishes utterance into work, disconnect -> offline! */

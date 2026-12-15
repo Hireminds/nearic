@@ -260,6 +260,9 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
         if (ok && diag->afe_type != NULL) {
             ok = cJSON_AddStringToObject(root, "afeType", diag->afe_type) != NULL;
         }
+        if (ok && diag->afe_mode != NULL) {
+            ok = cJSON_AddStringToObject(root, "afeMode", diag->afe_mode) != NULL;
+        }
     } else if (diag->event == NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT) {
         ok = ok &&
             cJSON_AddBoolToObject(root, "triggered", diag->spotter_hit) &&
@@ -303,6 +306,12 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
                 cJSON_AddNumberToObject(root, "playedMs", diag->played_ms) &&
                 cJSON_AddNumberToObject(root, "vadStreak", diag->vad_streak);
         }
+    }
+    if (diag->event != NEARIC_VOICE_DIAG_BOOT) {
+        ok = ok && cJSON_AddNumberToObject(root, "captureMs", diag->capture_ms) &&
+            cJSON_AddNumberToObject(root, "capturedFrames", diag->captured_frames) &&
+            cJSON_AddNumberToObject(root, "processedFrames", diag->processed_frames) &&
+            cJSON_AddNumberToObject(root, "spotterDrops", diag->spotter_drops);
     }
     char *out = ok ? cJSON_PrintUnformatted(root) : NULL;
     cJSON_Delete(root);
