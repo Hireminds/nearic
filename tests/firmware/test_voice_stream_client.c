@@ -1,6 +1,7 @@
 #define NEARIC_CUSTOM_SEMPHR_STUB
 #include <assert.h>
 #include <setjmp.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "audio_duplex.h"
@@ -60,6 +61,10 @@ static bool notified, tx_notified, fail_psram, hw_muted = true;
 static unsigned boot_count, turn_end_count, spotter_attempt_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
 static unsigned hero_assign_count, hero_status_sent_count, service_wake_count;
 static char last_assigned_hero[32];
+static unsigned turn_start_count;
+static bool last_turn_start_has_interrupted;
+static char last_turn_start_id[37];
+static uint16_t stub_ref_rms;
 static bool spotter_matches = true;
 static bool last_spotter_speaker_active;
 static nearic_spotter_attempt_t stub_attempt;
@@ -178,6 +183,13 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "status")), "synced") == 0);
         ++hero_status_sent_count;
     }
+    if (!strcmp(type, "voice.turn.start")) {
+        ++turn_start_count;
+        last_turn_start_has_interrupted = cJSON_IsObject(cJSON_GetObjectItem(message, "interrupted"));
+        const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(message, "turnId"));
+        memset(last_turn_start_id, 0, sizeof(last_turn_start_id));
+        if (tid != NULL) strncpy(last_turn_start_id, tid, sizeof(last_turn_start_id) - 1U);
+    }
     cJSON_Delete(message);
     return len;
 }
@@ -268,7 +280,8 @@ void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool 
     if (out) *out = (nearic_audio_duplex_stats_t){0};
 }
 void nearic_audio_duplex_get_mic_levels(uint8_t levels[9]) { (void)levels; }
-void nearic_audio_duplex_reset_playback_ref(void) {}
+void nearic_audio_duplex_reset_playback_ref(void) { stub_ref_rms = 0; }
+uint16_t nearic_audio_duplex_get_ref_rms(void) { return stub_ref_rms; }
 void nearic_audio_duplex_push_playback_ref(const int16_t *pcm, size_t n, bool cue)
 {
     (void)pcm;
@@ -512,6 +525,85 @@ int main(int argc, char **argv)
     on_frame((int16_t[320]){0}, false, 0, NULL);
     assert(state() == NEARIC_PRESENCE_SLEEP);
     hw_muted = false;
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+
+    /* Soft voice barge-in during SPEAK without wake word:
+     * 1) pure speaker echo (clean_rms = 1135, ref_rms = 3600) sends 0 uplink frames;
+     * 2) double-talk user speech opens soft barge_in (no `interrupted`, speaker stays in SPEAK),
+     *    and server `voice.turn.cancelled` closes uplink quietly without stopping playback + arms 1.2 s cooldown;
+     * 3) after cooldown, server `voice.playback.stop` stops playback and promotes soft barge_in to LISTEN -> WORK. */
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":15}");
+    frame(15, 5, false);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
+    spotter_matches = false;
+    stub_voice_q2 = 64;
+    stub_ref_rms = 3600;
+    int16_t echo_only[320], double_talk[320];
+    for (size_t i = 0; i < 320U; ++i) {
+        echo_only[i] = (i & 1U) ? 1135 : -1135;
+        double_talk[i] = (i & 1U) ? 2200 : -2200;
+    }
+    const unsigned bin_echo_before = bin_sent_count;
+    const unsigned starts_echo_before = turn_start_count;
+    for (unsigned f = 0; f < 14; ++f) {
+        on_frame(echo_only, true, 1135, NULL);
+    }
+    tick();
+    assert(bin_sent_count == bin_echo_before && turn_start_count == starts_echo_before);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
+
+    for (unsigned f = 0; f < VOICE_SOFT_BARGE_ACTIVE_FRAMES; ++f) {
+        on_frame(double_talk, true, 2200, NULL);
+    }
+    tick();
+    assert(turn_start_count == starts_echo_before + 1 && !last_turn_start_has_interrupted);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
+    const unsigned bin_after_soft_open = bin_sent_count;
+    on_frame(double_talk, true, 2200, NULL);
+    on_frame(double_talk, true, 2200, NULL);
+    tick();
+    assert(bin_sent_count == bin_after_soft_open + 2);
+
+    char cancel_soft_msg[128];
+    snprintf(cancel_soft_msg, sizeof(cancel_soft_msg),
+             "{\"type\":\"voice.turn.cancelled\",\"turnId\":\"%s\",\"reason\":\"empty_cancelled\"}",
+             last_turn_start_id);
+    json(cancel_soft_msg);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
+
+    /* Cooldown blocks immediate re-trigger within 1200 ms. */
+    now_ms += 400;
+    for (unsigned f = 0; f < 12; ++f) {
+        on_frame(double_talk, true, 2200, NULL);
+    }
+    tick();
+    assert(turn_start_count == starts_echo_before + 1);
+
+    /* Past cooldown, confirmed barge-in (`voice.playback.stop`) promotes soft turn to LISTEN -> WORK on EOU. */
+    now_ms += 1000;
+    for (unsigned f = 0; f < VOICE_SOFT_BARGE_ACTIVE_FRAMES; ++f) {
+        on_frame(double_talk, true, 2200, NULL);
+    }
+    tick();
+    assert(turn_start_count == starts_echo_before + 2 && !last_turn_start_has_interrupted);
+    assert(state() == NEARIC_PRESENCE_SPEAK);
+    json("{\"type\":\"voice.playback.stop\",\"playbackStreamId\":15,\"reason\":\"barge_in\"}");
+    assert(state() == NEARIC_PRESENCE_LISTEN && !nearic_audio_player_voice_stream_busy(15));
+    const unsigned bin_in_listen = bin_sent_count;
+    on_frame(double_talk, true, 2200, NULL);
+    tick();
+    assert(bin_sent_count == bin_in_listen + 1);
+    char eou_soft_msg[128];
+    snprintf(eou_soft_msg, sizeof(eou_soft_msg), "{\"type\":\"voice.turn.eou\",\"turnId\":\"%s\"}", last_turn_start_id);
+    json(eou_soft_msg);
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    assert(state() == NEARIC_PRESENCE_WORK);
+    assert(nearic_voice_stream_client_cancel_turn());
+    drain();
+    stub_ref_rms = 0;
+    spotter_matches = true;
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 
     /* During SPEAK, non-spotter VAD frames must not emit orphan uplink packets, and a

@@ -29,6 +29,9 @@ void nearic_audio_duplex_get_mic_levels(uint8_t out_levels[9]);
 
 void nearic_audio_duplex_reset_playback_ref(void);
 
+/* Latest 16-bit RMS of the AEC playback reference channel (MIC3 hardware loopback or sw_ref). */
+uint16_t nearic_audio_duplex_get_ref_rms(void);
+
 typedef struct {
     uint32_t raw_rms[4], raw_peak[4];
     uint32_t clean_rms, clean_peak, vad_frames;

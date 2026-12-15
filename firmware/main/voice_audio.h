@@ -12,6 +12,14 @@
 #define VOICE_FOLLOWUP_MIN_VOICE_Q2 44U    /* +11.0 dB above per-band room noise floor in speech formants */
 #define VOICE_FOLLOWUP_MIN_PCM_RMS 110U    /* -49.4 dBFS floor rejects post-playback AFE VAD hangover on silence */
 
+#define VOICE_SOFT_BARGE_QUIET_REF_RMS 220U    /* Inter-phrase TTS pause or low-volume playback reference */
+#define VOICE_SOFT_BARGE_QUIET_CLEAN_RMS 220U  /* Near-end RMS floor when speaker output is quiet */
+#define VOICE_SOFT_BARGE_QUIET_FRAMES 8U       /* Eight 20 ms frames (160 ms) during inter-phrase TTS pauses */
+#define VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS 480U /* Near-end post-AEC RMS floor during active TTS playback */
+#define VOICE_SOFT_BARGE_MIN_RATIO_PCT 58U     /* clean_rms >= 0.58 * ref_rms (~2x pure BOX-3B speaker echo 0.31x) */
+#define VOICE_SOFT_BARGE_ACTIVE_FRAMES 9U      /* Nine 20 ms frames (180 ms) of double-talk voice energy */
+#define VOICE_SOFT_BARGE_COOLDOWN_MS 1200U     /* Holdoff after a server-cancelled soft barge-in attempt */
+
 typedef struct {
     uint64_t squares;
     uint32_t peak;
@@ -131,6 +139,18 @@ static inline uint16_t nearic_voice_followup_vad_streak(uint16_t streak, bool sp
     return streak + 1U;
 }
 
+static inline uint16_t nearic_pcm320_rms(const int16_t pcm[320])
+{
+    if (pcm == NULL) return 0;
+    uint64_t sum_sq = 0;
+    for (size_t i = 0; i < 320U; ++i) {
+        const int32_t s = pcm[i];
+        sum_sq += (uint64_t)(s * s);
+    }
+    const uint32_t rms = (uint32_t)sqrt((double)sum_sq / 320.0);
+    return (uint16_t)(rms > 65535U ? 65535U : rms);
+}
+
 static inline bool nearic_pcm320_rms_ge(const int16_t pcm[320], uint32_t min_rms)
 {
     if (pcm == NULL) return false;
@@ -164,4 +184,42 @@ static inline uint16_t nearic_voice_followup_speech_step(uint16_t streak,
     }
     if (grace_used != NULL) *grace_used = false;
     return 0;
+}
+
+/* Advances background soft barge-in streak during SPEAK only when post-AEC voice energy clearly
+ * exceeds the residual speaker echo envelope (clean_rms >= 0.58 * ref_rms during loud playback),
+ * bridging at most a single 20 ms stop-consonant dip once speech onset is underway. */
+static inline bool nearic_voice_soft_barge_step(uint16_t *streak,
+                                                bool *grace_used,
+                                                bool vad_speech,
+                                                bool voice_energy,
+                                                bool hw_muted,
+                                                uint16_t clean_rms,
+                                                uint16_t ref_rms,
+                                                bool in_cooldown)
+{
+    if (streak == NULL) return false;
+    if (hw_muted || in_cooldown) {
+        *streak = 0;
+        if (grace_used != NULL) *grace_used = false;
+        return false;
+    }
+    const bool quiet_ref = ref_rms < VOICE_SOFT_BARGE_QUIET_REF_RMS;
+    const bool double_talk = quiet_ref
+        ? (clean_rms >= VOICE_SOFT_BARGE_QUIET_CLEAN_RMS)
+        : (clean_rms >= VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS &&
+           (uint32_t)clean_rms * 100U >= (uint32_t)ref_rms * VOICE_SOFT_BARGE_MIN_RATIO_PCT);
+    const uint16_t needed = quiet_ref ? VOICE_SOFT_BARGE_QUIET_FRAMES : VOICE_SOFT_BARGE_ACTIVE_FRAMES;
+
+    if (vad_speech && voice_energy && double_talk) {
+        *streak = (uint16_t)(*streak + 1U);
+        return *streak >= needed;
+    }
+    if (*streak >= 3U && vad_speech && grace_used != NULL && !*grace_used) {
+        *grace_used = true;
+        return false;
+    }
+    *streak = 0;
+    if (grace_used != NULL) *grace_used = false;
+    return false;
 }

@@ -82,10 +82,12 @@
 
 Немедленно при срабатывании споттера, `tap_to_talk`, подтверждении речи в `follow_up` по [FR-003](../spec.md) или локальном `barge_in` устройство отправляет `voice.turn.start` (по которому сервис мгновенно прогревает STT, TTS и канал коннектора), а следом выгружает `25` бинарных кадров пребуфера (`500 мс`, флаг `bit 1 = 1`) и живой поток:
 
+Пример жёсткого перебивания по имени в `0.1.2-rc.46`. BOX уже остановил ответ и передаёт позицию в `interrupted`.
+
 ```json
 {
   "type": "voice.turn.start",
-  "turnId": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "turnId": "<turnId>",
   "turnSlot": 14,
   "trigger": "barge_in",
   "prerollMs": 500,
@@ -99,16 +101,26 @@
 
 Для обычного старта из `sleep` или `follow_up` поле `interrupted` равно `null`.
 
+При мягком перебивании в `spotter_followup` с включённым микрофоном BOX отправляет `voice.turn.start` с `trigger: "barge_in"` и `prerollMs: 500`. Поле `interrupted` **отсутствует**. В `speak` продолжается прежний поток ответа, параллельно BOX передаёт PCM после AEC кадрами по `20 мс`. Если срабатывает споттер, BOX локально сбрасывает звук примерно за `40 мс`, подаёт `listen` и продолжает тот же `turnId` в `listen` без второго `voice.turn.start`.
+
 ### 3.4. Реакция поддакивания, перебивания и воспроизведения (`Service <-> BOX`)
 
 - **`Service -> BOX`: `voice.playback.duck`** — `{ "type": "voice.playback.duck", "playbackStreamId": 13, "gainPermille": 280, "holdMs": 450 }` — мягкое приглушение без сброса буфера при коротком подтверждении («угу», «понял»).
-- **`Service -> BOX`: `voice.playback.stop`** — `{ "type": "voice.playback.stop", "playbackStreamId": 13, "reason": "barge_in" }` — принудительная очистка буфера динамика быстрее `80 мс`, когда серверный STT классифицировал перебивание. Устройство не останавливает ответ по серии кадров VAD: локально во время `speak` перебивание вызывают только споттер слова активации и касание экрана.
+- **`Service -> BOX`: `voice.playback.stop`** — `{ "type": "voice.playback.stop", "playbackStreamId": 13, "reason": "barge_in" }` — сервис подтверждает обращение или команду остановки/паузы. BOX сбрасывает указанный поток быстрее `80 мс`, сообщает `voice.playback.progress` с фактическим `playedMs` и `finished: false` и продолжает фоновый ход в `listen`.
 - **`Service -> BOX`: `voice.playback.start` / `voice.playback.end`** — открывает и завершает поток `downlink` с новым `playbackStreamId` (`turn_slot`). При приходе первого аудио-кадра устройство мгновенно останавливает локальный `WaitingClip` и переводит героя в `speak`.
 - **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
 - **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 350 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `waitCueDelayMs` до `WaitingClip`.
 - **`Service -> BOX`** — команда `voice.turn.document_work` включает `work_keys_loop` сразу или после EOF и вывода последнего кадра текущего вступления. Вступление считается промежуточным даже при `final: true` в `voice.playback.end`.
 
-При `voice.turn.cancelled` во время диктовки устройство подаёт сигнал завершения для явного хода (`wake_word`, `barge_in`, `tap_to_talk`). Отмена пустой или неадресованной реплики с источником `follow_up` проходит бесшумно. Само открытие и тихое истечение окна не создают `voice.turn.start`.
+| Событие при фоновом захвате в `speak` | Действие BOX |
+|---|---|
+| `voice.turn.cancelled` для фонового `turnId` | Закрыть отправку, удалить неотправленный PCM этого хода, запретить мягкие попытки на `1200 мс`. Ответ продолжается без сигнала. |
+| `voice.turn.eou` для фонового `turnId` | Подать `listen_end` и перейти сразу в `work` с таймером ожидания. |
+| После конца потока доиграл последний кадр | Продолжить тот же ход в `listen` без открытия `follow_up`. |
+
+Если за `voice.playback.stop` сразу следует `voice.turn.cancelled` для команды «стоп», BOX уже в `listen` и переходит в `sleep` с сигналом `listen_end`. В `listen` отмена `wake_word`, `barge_in` или `tap_to_talk` завершает диктовку со звуком. Отмена пустого или неадресованного `follow_up` бесшумна. Открытие и тихое истечение окна не создают `voice.turn.start`.
+
+После одного слова активации сервис ждёт продолжения до `6 с`. Для пустого хода действуют отдельные тайм-ауты от старта хода — `7 с` для `wake_word` и `tap_to_talk`, `3 с` для `follow_up`, `3,5 с` для мягкого `barge_in`. По промежуточному результату распознавания (`interim`) серверная проверка адресованности речи (DDSD) может отправить `voice.turn.cancelled` ещё во время захвата, до EOU.
 
 Локальные сигналы диктовки и ответа не требуют сообщений WSS. В `playedMs` и
 `interrupted.playedMs` входят только отсчёты ответа. До начала речи, включая
