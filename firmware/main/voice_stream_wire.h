@@ -59,6 +59,9 @@ typedef struct {
     uint32_t peak_score, second_score, threshold_scaled;
     uint32_t speech_ms, eval_frames, sust_peak_q2;
     bool speaker_active;
+    const char *afe_type;       /* Boot: "FD" full-duplex AEC with residual echo suppression, or "SR". */
+    uint32_t sb_max_pct;        /* Turn end: highest near-end/speaker level ratio (percent) seen while speaking. */
+    uint32_t sb_voice_frames;   /* Turn end: 20 ms frames with voice energy over own playback. */
 } nearic_voice_diag_t;
 
 typedef struct {
@@ -96,6 +99,7 @@ typedef enum {
     NEARIC_VOICE_SERVER_PLAYBACK_STOP,
     NEARIC_VOICE_SERVER_SPOTTER_DIAG,
     NEARIC_VOICE_SERVER_ERROR,
+    NEARIC_VOICE_SERVER_TURN_HEARD,
 } nearic_voice_server_event_kind_t;
 
 typedef struct {
@@ -112,6 +116,7 @@ typedef struct {
     uint16_t hold_ms;
     bool is_final_playback;
     bool has_final_playback;
+    bool is_cue_playback; /* Short system cue (wait reaction) rather than agent speech. */
     char clip_id[24];
     char reason[48];
     nearic_voice_desired_wake_t desired_wake;

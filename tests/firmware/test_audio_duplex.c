@@ -18,7 +18,8 @@ static afe_config_t config;
 
 afe_config_t *afe_config_init(const char *format, void *models, int type, afe_mode_t mode)
 {
-    assert(!strcmp(format, "RMNN") && !models && type == AFE_TYPE_SR && mode == AFE_MODE_HIGH_PERF);
+    /* Full-duplex AEC (residual echo suppression) is requested first. */
+    assert(!strcmp(format, "RMNN") && !models && type == AFE_TYPE_FD && mode == AFE_MODE_HIGH_PERF);
     return &config;
 }
 
@@ -122,6 +123,7 @@ int main(int argc, char **argv)
     fail_psram = argc == 2 && !strcmp(argv[1], "--fail-psram");
     assert(nearic_audio_duplex_start(NULL, NULL) == ESP_OK);
     assert(psram_attempts == 1 && internal_attempts == (unsigned)fail_psram);
+    assert(!strcmp(nearic_audio_duplex_get_metadata().afe_type, "FD"));
     if (setjmp(done) == 0) feed_task(feed_buffer);
     assert(recoveries == 3 && block == 35);
     nearic_audio_duplex_reset_playback_ref();

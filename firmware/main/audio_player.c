@@ -75,6 +75,9 @@ nearic_audio_player_stats_t nearic_audio_player_take_diag_stats(bool reset)
     return snapshot;
 }
 
+/* Speech peak limiter state; owned by the audio worker. */
+static uint32_t peak_limit_gain_q15 = 32768U;
+
 static bool write_mono(esp_codec_dev_handle_t speaker, const int16_t *mono, size_t samples, bool earcon)
 {
     /* Serialize reference insertion with flush, never hold the queue mutex across DAC I/O. */
@@ -381,8 +384,10 @@ static void play_stream(esp_codec_dev_handle_t speaker,
 
         const size_t play_n = samples - start;
         const uint32_t goal_duck = atomic_load(&target_duck_permille);
+        const bool limit_peaks = nearic_audio_volume_level() >= VOICE_PEAK_LIMIT_MIN_VOLUME;
         for (size_t i = 0; i < play_n; ++i) {
-            out_mono[i] = apply_duck_sample(mono[start + i], &cur_duck, goal_duck);
+            const int16_t ducked = apply_duck_sample(mono[start + i], &cur_duck, goal_duck);
+            out_mono[i] = limit_peaks ? nearic_voice_peak_limit_sample(&peak_limit_gain_q15, ducked) : ducked;
         }
         if (visual_started && !atomic_load(&stop_requested)) {
             update_levels_from_chunk(out_mono, play_n);
