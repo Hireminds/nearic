@@ -41,6 +41,7 @@ typedef struct {
     const nearic_hero_pack_view_t *staged_pack;
     uint32_t active_generation;
     bool initialized;
+    bool persisted_checked;
 
     bool flash_valid;
     char flash_hero_id[32];
@@ -57,6 +58,8 @@ typedef struct {
     nearic_hero_cache_entry_t cache[NEARIC_HERO_CACHE_MAX_SLOTS];
 } nearic_hero_store_t;
 
+esp_err_t nearic_hero_store_init_builtin(nearic_hero_store_t *store, const nearic_hero_store_hal_t *custom_hal);
+void nearic_hero_store_load_persisted(nearic_hero_store_t *store);
 esp_err_t nearic_hero_store_init(nearic_hero_store_t *store, const nearic_hero_store_hal_t *custom_hal);
 void nearic_hero_store_deinit(nearic_hero_store_t *store);
 
@@ -95,6 +98,7 @@ bool nearic_hero_store_commit_staged(nearic_hero_store_t *store);
 
 /* Global thread-safe runtime wrappers used by hero_player, service_runtime, and voice_stream_client. */
 esp_err_t nearic_hero_runtime_init(void);
+void nearic_hero_runtime_load_persisted(void);
 bool nearic_hero_runtime_ready(void);
 void nearic_hero_runtime_set_desired(const nearic_hero_desired_t *desired, bool voice_busy);
 bool nearic_hero_runtime_has_pending_work(void);

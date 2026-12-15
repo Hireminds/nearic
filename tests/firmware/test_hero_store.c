@@ -13,6 +13,7 @@ typedef struct {
     bool has_nvs;
     unsigned flash_writes;
     unsigned nvs_saves;
+    unsigned nvs_loads;
     bool fail_flash_write;
 } mock_hw_t;
 
@@ -68,6 +69,7 @@ static esp_err_t mock_meta_save(const void *blob, size_t len, void *ctx)
 static esp_err_t mock_meta_load(void *blob, size_t max_len, size_t *out_len, void *ctx)
 {
     mock_hw_t *hw = ctx;
+    hw->nvs_loads++;
     if (!hw->has_nvs) {
         return ESP_ERR_NOT_FOUND;
     }
@@ -288,6 +290,21 @@ int main(void)
     }
     assert(used_slots == NEARIC_HERO_CACHE_MAX_SLOTS);
     assert(strcmp(nearic_hero_store_get_active(&store)->hero_id, "h5") == 0);
+
+    /* 10. Two-phase boot: init_builtin performs 0 NVS/Flash reads, load_persisted restores after NVS init. */
+    nearic_hero_store_deinit(&store);
+    const unsigned loads_before = hw.nvs_loads;
+    assert(nearic_hero_store_init_builtin(&store, &hal) == ESP_OK);
+    assert(hw.nvs_loads == loads_before);
+    assert(strcmp(nearic_hero_store_get_active(&store)->hero_id, "explorer") == 0);
+    assert(nearic_hero_store_get_generation(&store) == 1U);
+    nearic_hero_store_load_persisted(&store);
+    assert(hw.nvs_loads == loads_before + 1U);
+    assert(strcmp(nearic_hero_store_get_active(&store)->hero_id, "h5") == 0);
+    assert(nearic_hero_store_get_generation(&store) == 2U);
+    /* Second call is idempotent (0 extra NVS reads). */
+    nearic_hero_store_load_persisted(&store);
+    assert(hw.nvs_loads == loads_before + 1U);
 
     nearic_hero_store_deinit(&store);
     free(gyro_bytes);

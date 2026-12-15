@@ -43,7 +43,7 @@ jobs:
             -lm -o "$RUNNER_TEMP/nearic-service-sync-test"
           "$RUNNER_TEMP/nearic-service-sync-test"
           cc "${flags[@]}" tests/firmware/test_hero_pack.c firmware/main/hero_pack.c \
-            -o "$RUNNER_TEMP/nearic-hero-pack-test"
+            firmware/main/hero_clips.c -o "$RUNNER_TEMP/nearic-hero-pack-test"
           "$RUNNER_TEMP/nearic-hero-pack-test"
           cc "${flags[@]}" tests/firmware/test_demo_wire.c firmware/main/demo_wire.c "$cjson_dir/cJSON.c" \
             -lm -o "$RUNNER_TEMP/nearic-demo-wire-test"
