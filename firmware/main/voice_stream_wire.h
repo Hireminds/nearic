@@ -59,6 +59,8 @@ typedef struct {
     uint32_t peak_score, second_score, threshold_scaled;
     uint32_t speech_ms, eval_frames, sust_peak_q2;
     bool speaker_active;
+    const char *afe_mode;
+    uint32_t capture_ms, captured_frames, processed_frames, spotter_drops;
     const char *afe_type;       /* Boot: "FD" full-duplex AEC with residual echo suppression, or "SR". */
     uint32_t sb_max_pct;        /* Turn end: highest near-end/speaker level ratio (percent) seen while speaking. */
     uint32_t sb_voice_frames;   /* Turn end: 20 ms frames with voice energy over own playback. */

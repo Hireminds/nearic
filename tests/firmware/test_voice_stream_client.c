@@ -54,8 +54,11 @@ void vSemaphoreDelete(SemaphoreHandle_t lock) { (void)lock; }
 
 /* Drive the real WSS callback, control task and player one scheduling step at a time. */
 esp_event_handler_t ws_handler;
-static TaskFunction_t control, audio, tx;
-static nearic_audio_duplex_frame_cb_t on_frame;
+static TaskFunction_t control, audio, tx, spotter_worker;
+static nearic_audio_duplex_frame_cb_t capture_frame;
+static bool in_spotter_worker, spotter_notified;
+static unsigned spotter_calls, spotter_external, spotter_internal, preroll_sent;
+static int16_t detected_sample, last_tx_sample;
 static jmp_buf idle;
 static bool notified, tx_notified, fail_psram, hw_muted = true;
 static unsigned boot_count, turn_end_count, spotter_attempt_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
@@ -89,6 +92,12 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
         *task = &audio;
     } else if (strcmp(name, "nearic_voice_ctl") == 0) {
         control = fn;
+    } else if (strcmp(name, "nearic_spotter") == 0) {
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 4);
+        assert(fail_psram && spotter_external == 1);
+        ++spotter_internal;
+        spotter_worker = fn;
+        *task = &spotter_worker;
     } else if (strcmp(name, "nearic_voice_tx") == 0) {
         assert(bytes == 6144 && core == 0);
         assert(fail_psram && tx_psram_attempts == 1 && tx_internal_attempts == 0);
@@ -103,6 +112,15 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
                                     unsigned priority, TaskHandle_t *task, int core, unsigned caps)
 {
     (void)ctx; (void)priority;
+    if (!strcmp(name, "nearic_spotter")) {
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 4);
+        assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        ++spotter_external;
+        if (fail_psram) return pdFAIL;
+        spotter_worker = fn;
+        *task = &spotter_worker;
+        return pdPASS;
+    }
     assert(!strcmp(name, "nearic_voice_tx") && bytes == 6144 && core == 0);
     assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     assert(tx_psram_attempts == 0 && tx_internal_attempts == 0);
@@ -116,12 +134,13 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
 void xTaskNotifyGive(TaskHandle_t task)
 {
     if (task == &audio) notified = true;
+    if (task == &spotter_worker) spotter_notified = true;
     if (task == &tx) tx_notified = true;
 }
 uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
 {
     assert(clear && (ticks == portMAX_DELAY || ticks == pdMS_TO_TICKS(100)));
-    bool *ready = ticks == portMAX_DELAY ? &notified : &tx_notified;
+    bool *ready = in_spotter_worker ? &spotter_notified : ticks == portMAX_DELAY ? &notified : &tx_notified;
     if (!*ready) longjmp(idle, 1);
     *ready = false;
     return 1;
@@ -137,6 +156,10 @@ esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_clie
 int esp_websocket_client_send_bin(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks)
 {
     assert(client && data && len > 0 && ticks == pdMS_TO_TICKS(5000));
+    nearic_voice_wire_frame_t frame;
+    assert(nearic_voice_wire_decode_frame((const uint8_t *)data, len, &frame));
+    if (frame.direction_flags & NEARIC_VOICE_FLAG_PREROLL) ++preroll_sent;
+    memcpy(&last_tx_sample, frame.payload, sizeof(last_tx_sample));
     ++bin_sent_count;
     return len;
 }
@@ -154,6 +177,8 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
     if (!strcmp(type, "voice.diag") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "event")), "boot")) {
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "minFreeInt")) == 17000);
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "resetReason")) == 4);
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "afeMode")), "LOW_COST"));
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "afeType")), "FD"));
         ++boot_count;
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "wsConnects")) == boot_count);
         assert(cJSON_IsTrue(cJSON_GetObjectItem(message, "hwMuted")) == hw_muted);
@@ -176,6 +201,9 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "cleanRms")) == 410);
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "cleanPeak")) == 2150);
         assert(cJSON_IsFalse(cJSON_GetObjectItem(message, "speakerActive")));
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "spotterDrops")) >= 4);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "capturedFrames")) >
+               cJSON_GetNumberValue(cJSON_GetObjectItem(message, "processedFrames")));
         ++spotter_attempt_count;
     }
     if (!strcmp(type, "voice.playback.progress") &&
@@ -211,7 +239,15 @@ void nearic_service_runtime_wake(void)
 {
     ++service_wake_count;
 }
-void vTaskDelay(TickType_t ticks) { assert(ticks == pdMS_TO_TICKS(50)); longjmp(idle, 1); }
+void vTaskDelay(TickType_t ticks)
+{
+    if (in_spotter_worker) {
+        assert(ticks == 1);
+        return;
+    }
+    assert(ticks == pdMS_TO_TICKS(50));
+    longjmp(idle, 1);
+}
 TickType_t xTaskGetTickCount(void) { return (TickType_t)now_ms; }
 int64_t esp_timer_get_time(void) { return now_ms * 1000; }
 void esp_fill_random(void *data, size_t len) { memset(data, 1, len); }
@@ -233,7 +269,7 @@ esp_err_t nearic_https_get_binary(const nearic_update_endpoint_t *ep, const char
 esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t cb, void *ctx)
 {
     (void)ctx;
-    on_frame = cb;
+    capture_frame = cb;
     return ESP_OK;
 }
 esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_word_store_t *store)
@@ -246,6 +282,9 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter, const 
                                           bool vad, bool speaker_active, uint8_t *score)
 {
     (void)spotter; (void)pcm; (void)score;
+    assert(in_spotter_worker);
+    ++spotter_calls;
+    detected_sample = pcm[0];
     last_spotter_speaker_active = speaker_active;
     if (spotter_hook != NULL) {
         void (*fn)(void) = spotter_hook;
@@ -279,7 +318,8 @@ uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotte
 }
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
-    return (nearic_audio_duplex_metadata_t){.afe_format = "RMNM", .afe_channels = 4};
+    return (nearic_audio_duplex_metadata_t){.afe_format = "RMNN", .afe_channels = 4,
+                                             .afe_type = "FD", .afe_mode = "LOW_COST"};
 }
 void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool reset)
 {
@@ -325,6 +365,19 @@ static void tick(void)
     if (setjmp(idle) == 0) tx(NULL);
 }
 
+static void drain_spotter(void)
+{
+    in_spotter_worker = true;
+    if (setjmp(idle) == 0) spotter_worker(NULL);
+    in_spotter_worker = false;
+}
+
+static void on_frame(const int16_t pcm[320], bool vad, uint32_t peak, void *ctx)
+{
+    capture_frame(pcm, vad, peak, ctx);
+    drain_spotter();
+}
+
 static void drain(void)
 {
     written = cue_samples = 0;
@@ -360,6 +413,12 @@ static void frame(uint16_t stream, uint8_t value, bool eof)
         NEARIC_VOICE_CODEC_PCM_S16LE_16K, stream, value, pcm, sizeof(pcm), packet, sizeof(packet));
     assert(len == sizeof(packet));
     receive(2, packet, len);
+}
+
+static void capture_during_spotter(void)
+{
+    capture_frame((int16_t[320]){16}, false, 0, NULL);
+    capture_frame((int16_t[320]){17}, false, 0, NULL);
 }
 
 static void inject_concurrent_downlink_during_spotter(void)
@@ -459,6 +518,7 @@ int main(int argc, char **argv)
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
     tick();
     assert(boot_count == 1 && tx_psram_attempts == 1 && tx_internal_attempts == (unsigned)fail_psram);
+    assert(spotter_worker && spotter_external == 1 && spotter_internal == (unsigned)fail_psram);
     hw_muted = false;
     mic_recoveries = 1;
     test_listen_end();
@@ -503,7 +563,7 @@ int main(int argc, char **argv)
     }
 
     /* Silent FOLLOW_UP: opens only after 500 ms echo holdoff + 200 ms human voice energy (no ON chime),
-     * cancels silently without OFF chime on ignored/empty turn, and exits immediately if Hardware Mute is pressed. */
+     * closes with one OFF chime on empty turn, and exits immediately if Hardware Mute is pressed. */
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
     tick();
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":13}");
@@ -545,6 +605,53 @@ int main(int argc, char **argv)
     expect_cue(NEARIC_EARCON_LISTEN_END);
     assert(state() == NEARIC_PRESENCE_SLEEP);
 
+    /* Voice starts at 2.9 s. Even if the control tick wins, in-window PCM owns
+     * the onset. A 60 ms consonant gap spans the deadline without another timeout. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":33}");
+    frame(33, 9, true);
+    drain();
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    const unsigned starts_before_edge = turn_start_count;
+    now_ms += 2900;
+    for (unsigned i = 0; i < 5; ++i, now_ms += 20) capture_frame(voiced_frame, true, 240, NULL);
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    drain_spotter();
+    for (unsigned i = 0; i < 3; ++i, now_ms += 20) {
+        on_frame((int16_t[320]){0}, false, 0, NULL);
+        tick();
+        assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    }
+    const unsigned before_edge = bin_sent_count, preroll_edge = preroll_sent;
+    for (unsigned i = 0; i < 5; ++i) capture_frame(voiced_frame, true, 240, NULL);
+    for (int i = 1; i <= 6; ++i) capture_frame((int16_t[320]){i}, false, 0, NULL);
+    drain_spotter();
+    tick();
+    assert(state() == NEARIC_PRESENCE_LISTEN && turn_start_count == starts_before_edge + 1);
+    assert(last_turn_start_preroll_ms == 260 && preroll_sent == preroll_edge + 13);
+    assert(bin_sent_count == before_edge + 19 && last_tx_sample == 6);
+    drain();
+    assert(!cue_samples);
+    json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"empty_cancelled\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+
+    /* Unconfirmed noise cannot start another window. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":34}");
+    frame(34, 9, true);
+    drain();
+    tick();
+    now_ms += 2980;
+    on_frame(voiced_frame, true, 240, NULL);
+    now_ms += 20;
+    on_frame((int16_t[320]){0}, false, 0, NULL);
+    tick();
+    assert(state() == NEARIC_PRESENCE_SLEEP && turn_start_count == starts_before_edge + 1);
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    tick();
+    drain();
+    assert(!cue_samples);
+
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":14}");
     frame(14, 6, true);
     drain();
@@ -554,6 +661,24 @@ int main(int argc, char **argv)
     on_frame((int16_t[320]){0}, false, 0, NULL);
     assert(state() == NEARIC_PRESENCE_SLEEP);
     hw_muted = false;
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+
+    /* A full detector ring and concurrent fetch must not lose an in-flight
+     * wake or truncate the 500 ms preceding it. */
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    for (int i = 0; i < 25; ++i) on_frame((int16_t[320]){0}, false, 0, NULL);
+    spotter_matches = true;
+    spotter_hook = capture_during_spotter;
+    const unsigned before_overlap = bin_sent_count, pre_overlap = preroll_sent;
+    capture_frame(voiced_frame, true, 240, NULL);
+    for (int i = 1; i <= 15; ++i) capture_frame((int16_t[320]){i}, false, 0, NULL);
+    drain_spotter();
+    tick();
+    assert(state() == NEARIC_PRESENCE_LISTEN && last_turn_start_preroll_ms == 500);
+    assert(bin_sent_count == before_overlap + 42 && preroll_sent == pre_overlap + 25);
+    assert(last_tx_sample == 17);
+    expect_cue(NEARIC_EARCON_LISTEN);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 
     /* Soft voice barge-in during SPEAK without wake word:
@@ -590,10 +715,14 @@ int main(int argc, char **argv)
     assert(turn_start_count == starts_echo_before + 1 && !last_turn_start_has_interrupted);
     assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
     const unsigned bin_after_soft_open = bin_sent_count;
-    on_frame(double_talk, true, 2900, NULL);
-    on_frame(double_talk, true, 2900, NULL);
+    /* Stall inference beyond ring capacity. Active uplink continues independently. */
+    const unsigned before_stall = spotter_calls;
+    for (int f = 1; f <= 20; ++f) capture_frame((int16_t[320]){f}, false, 0, NULL);
     tick();
-    assert(bin_sent_count == bin_after_soft_open + 2);
+    assert(bin_sent_count == bin_after_soft_open + 20 && last_tx_sample == 20);
+    assert(spotter_calls == before_stall);
+    drain_spotter();
+    assert(spotter_calls == before_stall + 16 && detected_sample == 20);
 
     char cancel_soft_msg[128];
     snprintf(cancel_soft_msg, sizeof(cancel_soft_msg),
@@ -624,6 +753,11 @@ int main(int argc, char **argv)
     on_frame(double_talk, true, 2900, NULL);
     tick();
     assert(bin_sent_count == bin_in_listen + 1);
+    hw_muted = true;
+    capture_frame(double_talk, true, 2900, NULL);
+    tick();
+    assert(bin_sent_count == bin_in_listen + 2 && !last_tx_sample && !spotter_notified);
+    hw_muted = false;
     char eou_soft_msg[128];
     snprintf(eou_soft_msg, sizeof(eou_soft_msg), "{\"type\":\"voice.turn.eou\",\"turnId\":\"%s\"}", last_turn_start_id);
     json(eou_soft_msg);

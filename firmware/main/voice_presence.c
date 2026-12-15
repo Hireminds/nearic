@@ -6,9 +6,20 @@ static void refresh_ota_lock(nearic_presence_sm_t *sm)
 {
     sm->ota_locked = (sm->state != NEARIC_PRESENCE_SLEEP && sm->state != NEARIC_PRESENCE_OFFLINE);
     if (sm->tracked_watchdog_state != sm->state) {
+        ++sm->detection_epoch;
+        sm->followup_vad_streak = 0;
+        sm->followup_gap_frames = 0;
+        sm->followup_pending = 0;
         sm->tracked_watchdog_state = sm->state;
         sm->state_entered_ms = 0;
     }
+}
+
+void nearic_presence_enter(nearic_presence_sm_t *sm, nearic_presence_state_t state, uint64_t now_ms)
+{
+    sm->state = state;
+    refresh_ota_lock(sm);
+    sm->state_entered_ms = now_ms;
 }
 
 static void assign_turn_id(nearic_voice_turn_state_t *turn, const char *turn_id)
@@ -85,6 +96,7 @@ bool nearic_presence_set_activation_mode(nearic_presence_sm_t *sm, nearic_voice_
     if (mode == NEARIC_VOICE_MODE_LIVE_CALL) {
         return false;
     }
+    if (sm->activation_mode != mode) ++sm->detection_epoch;
     sm->activation_mode = mode;
     if (mode == NEARIC_VOICE_MODE_TAP_TO_TALK && sm->state == NEARIC_PRESENCE_FOLLOW_UP) {
         sm->state = NEARIC_PRESENCE_SLEEP;
@@ -308,6 +320,7 @@ bool nearic_presence_on_playback_audio_start_ex(nearic_presence_sm_t *sm,
     sm->wait_cue_armed = false;
     sm->wait_cue_playing = false;
     if (sm->turn.playback_stream_id != playback_stream_id) {
+        if (sm->state == NEARIC_PRESENCE_SPEAK) ++sm->detection_epoch;
         sm->turn.playback_stream_id = playback_stream_id;
         sm->turn.played_ms = 0;
     }
@@ -481,7 +494,8 @@ void nearic_presence_tick(nearic_presence_sm_t *sm,
     }
 
     if (sm->state == NEARIC_PRESENCE_FOLLOW_UP && sm->follow_up_deadline_ms > 0 &&
-        now_ms >= sm->follow_up_deadline_ms) {
+        now_ms >= sm->follow_up_deadline_ms &&
+        sm->followup_pending == 0 && sm->followup_vad_streak == 0) {
         sm->follow_up_deadline_ms = 0;
         sm->state = NEARIC_PRESENCE_SLEEP;
         refresh_ota_lock(sm);

@@ -73,6 +73,10 @@ typedef struct {
     bool wait_cue_playing;
     uint64_t duck_restore_deadline_ms;
     uint64_t follow_up_deadline_ms;
+    uint32_t detection_epoch;  /* Invalidates queued/in-flight decisions across transitions. */
+    uint16_t followup_vad_streak;
+    uint8_t followup_gap_frames;
+    uint8_t followup_pending;  /* Frames captured inside the window, including one in flight. */
     uint64_t state_entered_ms;
     nearic_presence_state_t tracked_watchdog_state;
 } nearic_presence_sm_t;
@@ -88,6 +92,7 @@ typedef struct {
 } nearic_presence_tick_actions_t;
 
 void nearic_presence_init(nearic_presence_sm_t *sm);
+void nearic_presence_enter(nearic_presence_sm_t *sm, nearic_presence_state_t state, uint64_t now_ms);
 
 /* Configure runtime parameters within data-model.md validation bounds. */
 bool nearic_presence_set_activation_mode(nearic_presence_sm_t *sm, nearic_voice_activation_mode_t mode);

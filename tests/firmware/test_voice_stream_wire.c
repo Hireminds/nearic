@@ -21,7 +21,7 @@ static void test_diag(void)
 {
     nearic_voice_diag_t d = {
         .event = NEARIC_VOICE_DIAG_BOOT, .fw = "0.1.0", .tick_hz = 100,
-        .afe_format = "RMNM", .afe_channels = 4, .free_int = 54817, .feed_alive = true,
+        .afe_format = "RMNN", .afe_channels = 4, .free_int = 54817, .feed_alive = true,
         .min_free_int = 17824, .reset_reason = 4,
         .hw_muted = true, .mic_recoveries = 7, .ws_connects = 3,
         .turn_id = "test-turn", .trigger = NEARIC_VOICE_TRIGGER_TAP_TO_TALK,
@@ -29,13 +29,17 @@ static void test_diag(void)
         .vad_frames = 16, .rx_frames = 17, .rx_errors = 18, .tx_sent = 19,
         .tx_dropped = 20, .tx_errors = 21, .downlink_frames = 22, .ring_underruns = 23,
         .inserted_silence_ms = 240, .dac_write_errors = 25, .stream_id = 70001,
-        .played_ms = 4200, .vad_streak = 22, .afe_type = "FD", .sb_max_pct = 83, .sb_voice_frames = 41,
+        .played_ms = 4200, .vad_streak = 22, .afe_type = "FD", .afe_mode = "LOW_COST", .sb_max_pct = 83, .sb_voice_frames = 41,
     };
     check_diag(&d,
         "{\"type\":\"voice.diag\",\"event\":\"boot\",\"fw\":\"0.1.0\",\"tickHz\":100,"
-        "\"afeFormat\":\"RMNM\",\"afeChannels\":4,\"freeInt\":54817,\"feedAlive\":true,"
-        "\"minFreeInt\":17824,\"resetReason\":4,\"fetchAlive\":false,\"afeType\":\"FD\","
+        "\"afeFormat\":\"RMNN\",\"afeChannels\":4,\"freeInt\":54817,\"feedAlive\":true,"
+        "\"minFreeInt\":17824,\"resetReason\":4,\"fetchAlive\":false,\"afeType\":\"FD\",\"afeMode\":\"LOW_COST\","
         "\"hwMuted\":true,\"micRecoveries\":7,\"wsConnects\":3}");
+    d.capture_ms = 1200;
+    d.captured_frames = 60;
+    d.processed_frames = 55;
+    d.spotter_drops = 2;
     d.hw_muted = false;
     d.event = NEARIC_VOICE_DIAG_TURN_END;
     check_diag(&d,
@@ -44,19 +48,22 @@ static void test_diag(void)
         "\"cleanPeak\":32768,\"ringUnderruns\":23,\"trigger\":\"tap_to_talk\",\"vadFrames\":16,"
         "\"rxFrames\":17,\"rxErrors\":18,\"txSent\":19,\"txDropped\":20,"
         "\"txErrors\":21,\"downlinkFrames\":22,\"insertedSilenceMs\":240,\"dacWriteErrors\":25,"
-        "\"sbMaxPct\":83,\"sbVoiceFrames\":41,\"hwMuted\":false,\"micRecoveries\":7}");
+        "\"sbMaxPct\":83,\"sbVoiceFrames\":41,\"hwMuted\":false,\"micRecoveries\":7,"
+        "\"captureMs\":1200,\"capturedFrames\":60,\"processedFrames\":55,\"spotterDrops\":2}");
     d.event = NEARIC_VOICE_DIAG_BARGE_IN;
     check_diag(&d,
         "{\"type\":\"voice.diag\",\"event\":\"barge_in\",\"turnId\":\"test-turn\",\"rawRms0\":10,"
         "\"rawRms1\":11,\"rawRms2\":12,\"rawRms3\":13,\"cleanRms\":14,"
         "\"cleanPeak\":32768,\"ringUnderruns\":23,\"streamId\":70001,\"reason\":\"vad_streak\","
-        "\"playedMs\":4200,\"vadStreak\":22}");
+        "\"playedMs\":4200,\"vadStreak\":22,"
+        "\"captureMs\":1200,\"capturedFrames\":60,\"processedFrames\":55,\"spotterDrops\":2}");
     d.spotter_hit = true;
     check_diag(&d,
         "{\"type\":\"voice.diag\",\"event\":\"barge_in\",\"turnId\":\"test-turn\",\"rawRms0\":10,"
         "\"rawRms1\":11,\"rawRms2\":12,\"rawRms3\":13,\"cleanRms\":14,"
         "\"cleanPeak\":32768,\"ringUnderruns\":23,\"streamId\":70001,\"reason\":\"spotter\","
-        "\"playedMs\":4200,\"vadStreak\":22}");
+        "\"playedMs\":4200,\"vadStreak\":22,"
+        "\"captureMs\":1200,\"capturedFrames\":60,\"processedFrames\":55,\"spotterDrops\":2}");
     d.turn_id[0] = '\0';
     assert(nearic_voice_wire_encode_diag(&d) == NULL);
     d.event = (nearic_voice_diag_event_t)99;

@@ -18,7 +18,7 @@
 #define DUPLEX_OUT_FRAME_SAMPLES 320 /* Exact 20 ms frame for spotter, pre-roll & WSS */
 #define REF_RING_SAMPLES 8192        /* 512 ms fallback playback reference ring (allocated in PSRAM) */
 #define FEED_STACK_BYTES 6144
-#define FETCH_STACK_BYTES 16384 /* PSRAM stack; gives ample headroom for FFT + TFLM + ESP-NN */
+#define FETCH_STACK_BYTES 16384 /* PSRAM first, internal SRAM fallback */
 
 static const char tag[] = "nearic_duplex";
 
@@ -73,7 +73,7 @@ void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool 
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
     return (nearic_audio_duplex_metadata_t){
-        .afe_format = afe_input_channels == 4 ? "RMNM" : "MR",
+        .afe_format = afe_input_channels == 4 ? "RMNN" : "MR",
         .afe_channels = afe_input_channels,
         .afe_mode = afe_mode_name,
         .afe_type = afe_type_name,
@@ -280,14 +280,14 @@ static void duplex_fetch_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static bool try_create_afe(const char *format, afe_type_t type, afe_mode_t mode, bool enable_se)
+static bool try_create_afe(const char *format, afe_type_t type)
 {
-    afe_config_t *cfg = afe_config_init(format, NULL, type, mode);
+    afe_config_t *cfg = afe_config_init(format, NULL, type, AFE_MODE_LOW_COST);
     if (cfg == NULL) {
         return false;
     }
     cfg->aec_init = true;
-    cfg->se_init = enable_se;
+    cfg->se_init = false;
     cfg->ns_init = true;
     cfg->afe_ns_mode = AFE_NS_MODE_WEBRTC;
     cfg->vad_init = true;
@@ -299,15 +299,20 @@ static bool try_create_afe(const char *format, afe_type_t type, afe_mode_t mode,
     cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
     cfg->afe_perferred_core = 1;
     cfg->afe_perferred_priority = tskIDLE_PRIORITY + 5;
-    cfg = afe_config_check(cfg);
-
-    afe_iface = esp_afe_handle_from_config(cfg);
-    afe_data = (afe_iface != NULL) ? afe_iface->create_from_config(cfg) : NULL;
-    afe_config_free(cfg);
-    if (afe_data == NULL) return false;
-    afe_mode_name = mode == AFE_MODE_HIGH_PERF ? "HIGH_PERF" : "LOW_COST";
-    afe_type_name = type == AFE_TYPE_FD ? "FD" : "SR";
-    return true;
+    afe_config_t *checked = afe_config_check(cfg);
+    if (checked == NULL) {
+        afe_config_free(cfg);
+        return false;
+    }
+    afe_iface = esp_afe_handle_from_config(checked);
+    afe_data = (afe_iface != NULL) ? afe_iface->create_from_config(checked) : NULL;
+    if (afe_data != NULL) {
+        /* ESP-SR may resolve conflicting settings during configuration checks. */
+        afe_mode_name = checked->afe_mode == AFE_MODE_HIGH_PERF ? "HIGH_PERF" : "LOW_COST";
+        afe_type_name = checked->afe_type == AFE_TYPE_FD ? "FD" : "SR";
+    }
+    afe_config_free(checked);
+    return afe_data != NULL;
 }
 
 esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, void *user_ctx)
@@ -337,20 +342,17 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
      * slot 1: omnidirectional MIC1 with MIC2 failover in nearic_prepare_afe_block,
      * slots 2..3: ignored). Selecting 1-mic "RMNN" routes to esp_afe_sr_1mic, which:
      *   1) disables the narrow 65 mm frontal MASE beamformer for true 360-degree pickup,
-     *   2) runs real WebRTC NS (`webrtc_process`) alongside HIGH_PERF AEC + VAD, and
+     *   2) runs WebRTC NS alongside LOW_COST AEC + VAD, and
      *   3) avoids esp-sr 2.6.2's multi-mic `esp_aec3_hps16fft_process(..., out=NULL)`
      *      NULL-memcpy panic when `se_init == false` on 2-mic "RMNM".
-     * Fall back to LOW_COST / "MR" if internal SRAM is fragmented so duplex never fails to boot.
+     * The last fallback repacks the same microphone and reference into "MR".
      */
     afe_input_channels = 4;
     /* Full-duplex AEC adds residual (nonlinear) echo suppression after the linear filter, so the BOX's own
      * speech is removed from the microphone while it talks. Speech-recognition AEC remains the fallback. */
-    if (!try_create_afe("RMNN", AFE_TYPE_FD, AFE_MODE_HIGH_PERF, false) &&
-        !try_create_afe("RMNN", AFE_TYPE_FD, AFE_MODE_LOW_COST, false) &&
-        !try_create_afe("RMNN", AFE_TYPE_SR, AFE_MODE_HIGH_PERF, false) &&
-        !try_create_afe("RMNN", AFE_TYPE_SR, AFE_MODE_LOW_COST, false)) {
+    if (!try_create_afe("RMNN", AFE_TYPE_FD) && !try_create_afe("RMNN", AFE_TYPE_SR)) {
         afe_input_channels = 2;
-        if (!try_create_afe("MR", AFE_TYPE_SR, AFE_MODE_LOW_COST, false)) {
+        if (!try_create_afe("MR", AFE_TYPE_SR)) {
             ESP_LOGW(tag, "ESP-AFE initialization failed (free_int=%u)",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             return ESP_ERR_NO_MEM;

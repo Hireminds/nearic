@@ -13,7 +13,7 @@ typedef void (*nearic_audio_duplex_frame_cb_t)(const int16_t clean_pcm_320[320],
 
 /*
  * Initialize full-duplex 16 kHz ES7210 (2 microphones) + ES8311 playback reference
- * with ESP-AFE (AEC + 2-mic MASE/SE + moderate WebRTC NS + VAD) pinned to Core 1.
+ * with ESP-AFE (one active capsule + reference, LOW_COST AEC, WebRTC NS and VAD) on Core 1.
  * Moderate WebRTC NS is chosen deliberately over aggressive neural gating so soft
  * unvoiced English consonants ("mcp", "git", "branch", "ssh") survive into STT.
  */
