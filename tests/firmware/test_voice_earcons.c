@@ -14,8 +14,8 @@
 #include "voice_earcon.h"
 
 #define FRAME 320U
-#define LISTEN_SAMPLES (105U * 16U)
-#define LISTEN_END_SAMPLES (100U * 16U)
+#define LISTEN_SAMPLES (235U * 16U)
+#define LISTEN_END_SAMPLES (225U * 16U)
 #define REPLY_SAMPLES (80U * 16U)
 #define PREFIX_SAMPLES (REPLY_SAMPLES + 20U * 16U)
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -176,22 +176,25 @@ static void play_short_stream(uint32_t stream, uint32_t turn, size_t count)
 int main(void)
 {
     assert(nearic_audio_player_init() == ESP_OK);
+    /* Active ducking must never muffle microphone open/close cues. */
+    nearic_audio_player_set_duck_gain(280);
     nearic_audio_player_play_listen_earcon();
     run_worker();
     assert(cue_samples == LISTEN_SAMPLES);
-    check_tone(output, LISTEN_SAMPLES, 10500, 12800);
+    check_tone(output, LISTEN_SAMPLES, 20000, 23500);
     check_chunks(NEARIC_EARCON_LISTEN, output, LISTEN_SAMPLES);
-    unsigned low = cycles(output + 5 * 16), high = cycles(output + 50 * 16);
-    assert(low >= 11 && low <= 12 && high >= 15 && high <= 16);
+    unsigned low = cycles(output + 10 * 16), high = cycles(output + 110 * 16);
+    assert(low >= 23 && low <= 25 && high >= 34 && high <= 36);
 
     nearic_audio_player_play_listen_end_earcon();
     run_worker();
+    nearic_audio_player_set_duck_gain(1000);
     assert(cue_samples == LISTEN_END_SAMPLES);
-    check_tone(output, LISTEN_END_SAMPLES, 8200, 10400);
+    check_tone(output, LISTEN_END_SAMPLES, 17000, 19800);
     check_chunks(NEARIC_EARCON_LISTEN_END, output, LISTEN_END_SAMPLES);
-    high = cycles(output + 5 * 16);
-    low = cycles(output + 50 * 16);
-    assert(high >= 15 && high <= 16 && low >= 11 && low <= 12);
+    high = cycles(output + 10 * 16);
+    low = cycles(output + 110 * 16);
+    assert(high >= 30 && high <= 32 && low >= 20 && low <= 22);
 
     /* A local wait clip is neither speech nor a reply cue. */
     queue_wait();

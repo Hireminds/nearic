@@ -61,15 +61,16 @@ int main(void)
     nearic_presence_tick(&sm, 1950, &act);
     assert(act.restore_duck_gain && sm.duck_gain_permille == 1000);
 
-    /* 6. Playback finishes -> follow_up window (8000 ms), otaLocked stays true during follow_up! */
+    /* 6. Playback finishes -> follow_up window (3000 ms), preserves state_entered_ms, otaLocked stays true! */
     nearic_presence_update_played_ms(&sm, 3400);
     assert(nearic_presence_on_playback_finished(&sm, 7, 3420, 5000));
     assert(sm.state == NEARIC_PRESENCE_FOLLOW_UP);
+    assert(sm.state_entered_ms == 5000);
     assert(sm.ota_locked);
     assert(!nearic_presence_allow_uplink(&sm));
 
     assert(!nearic_presence_cue_listen(&sm, false));
-    /* Follow-up speech at t=9000 ms (within 8000 ms window) starts new turn WITHOUT wake word! */
+    /* Follow-up speech at t=6500 ms (within 3000 ms window) starts new turn WITHOUT wake word! */
     assert(nearic_presence_on_followup_speech(&sm, "22222222-2222-4222-8222-222222222222", 500));
     assert(sm.state == NEARIC_PRESENCE_LISTEN);
     assert(sm.turn.trigger_source == NEARIC_VOICE_TRIGGER_FOLLOW_UP);
@@ -102,14 +103,14 @@ int main(void)
     /* Stale packets from old stream 8 must be rejected immediately! */
     assert(!nearic_presence_accept_downlink_frame(&sm, 8));
 
-    /* 9. Complete turn -> 8000 ms follow_up expires in silence -> returns to sleep and unlocks OTA! */
-    assert(nearic_presence_on_eou(&sm, 700, 15000));
+    /* 9. Complete turn -> 3000 ms follow_up expires in silence -> returns to sleep and unlocks OTA! */
+    assert(nearic_presence_on_eou(&sm, 350, 15000));
     assert(nearic_presence_on_playback_audio_start(&sm, 9, &stop_wait));
     assert(nearic_presence_on_playback_finished(&sm, 9, 1200, 17000));
-    assert(sm.state == NEARIC_PRESENCE_FOLLOW_UP && sm.ota_locked);
-    nearic_presence_tick(&sm, 24999, &act);
+    assert(sm.state == NEARIC_PRESENCE_FOLLOW_UP && sm.ota_locked && sm.state_entered_ms == 17000);
+    nearic_presence_tick(&sm, 19999, &act);
     assert(!act.entered_sleep && sm.state == NEARIC_PRESENCE_FOLLOW_UP);
-    nearic_presence_tick(&sm, 25000, &act);
+    nearic_presence_tick(&sm, 20000, &act);
     assert(act.entered_sleep && sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
 
     /* 10. Tap-to-Talk mode: tap starts listen, second tap finishes utterance into work, disconnect -> offline! */

@@ -422,6 +422,9 @@ bool nearic_presence_on_playback_finished(nearic_presence_sm_t *sm,
         sm->follow_up_deadline_ms = 0;
     }
     refresh_ota_lock(sm);
+    if (sm->state == NEARIC_PRESENCE_FOLLOW_UP && now_ms > 0) {
+        sm->state_entered_ms = now_ms;
+    }
     return true;
 }
 

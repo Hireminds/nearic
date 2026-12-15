@@ -60,8 +60,8 @@
 {
   "type": "voice.ready",
   "codec": "pcm_s16le_16k",
-  "followUpWindowMs": 8000,
-  "waitCueDelayMs": 700,
+  "followUpWindowMs": 3000,
+  "waitCueDelayMs": 350,
   "desiredWakeWord": {
     "wordId": "tamagent",
     "displayName": "Тамагент",
@@ -74,11 +74,13 @@
 }
 ```
 
+В `0.1.2-rc.44` устройство должно принимать `followUpWindowMs` в пределах `2000..10000 мс` и `waitCueDelayMs` в пределах `200..1500 мс`. В примере указаны значения по умолчанию. Диапазон задержки действует также для `voice.turn.eou`.
+
 Если `desiredWakeWord.wordId` или `sha256` отличается от активного `WakeWordModel`, устройство скачивает пакет по HTTPS (`GET <downloadPath>`), сверяет `SHA-256` и размер `8192..122880` байт, сохраняет в свободный A/B-слот и применяет сразу (в `sleep`) либо по завершении текущего хода (`stagedPending = true`), подтверждая кадром `voice.wake_word.activated`.
 
 ### 3.3. Старт реплики или голосового перебивания (`BOX -> Service`: `voice.turn.start`)
 
-Немедленно при срабатывании споттера, `tap_to_talk`, речи в `follow_up` или локальном `barge_in` устройство отправляет `voice.turn.start` (по которому сервис мгновенно прогревает STT, TTS и канал коннектора), а следом выгружает `25` бинарных кадров пребуфера (`500 мс`, флаг `bit 1 = 1`) и живой поток:
+Немедленно при срабатывании споттера, `tap_to_talk`, подтверждении речи в `follow_up` по [FR-003](../spec.md) или локальном `barge_in` устройство отправляет `voice.turn.start` (по которому сервис мгновенно прогревает STT, TTS и канал коннектора), а следом выгружает `25` бинарных кадров пребуфера (`500 мс`, флаг `bit 1 = 1`) и живой поток:
 
 ```json
 {
@@ -103,8 +105,10 @@
 - **`Service -> BOX`: `voice.playback.stop`** — `{ "type": "voice.playback.stop", "playbackStreamId": 13, "reason": "barge_in" }` — принудительная очистка буфера динамика быстрее `80 мс`, когда серверный STT классифицировал перебивание. Устройство не останавливает ответ по серии кадров VAD: локально во время `speak` перебивание вызывают только споттер слова активации и касание экрана.
 - **`Service -> BOX`: `voice.playback.start` / `voice.playback.end`** — открывает и завершает поток `downlink` с новым `playbackStreamId` (`turn_slot`). При приходе первого аудио-кадра устройство мгновенно останавливает локальный `WaitingClip` и переводит героя в `speak`.
 - **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
-- **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 700 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `700 мс` до `WaitingClip`.
+- **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 350 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и запускает локальный отсчёт `waitCueDelayMs` до `WaitingClip`.
 - **`Service -> BOX`** — команда `voice.turn.document_work` включает `work_keys_loop` сразу или после EOF и вывода последнего кадра текущего вступления. Вступление считается промежуточным даже при `final: true` в `voice.playback.end`.
+
+При `voice.turn.cancelled` во время диктовки устройство подаёт сигнал завершения для явного хода (`wake_word`, `barge_in`, `tap_to_talk`). Отмена пустой или неадресованной реплики с источником `follow_up` проходит бесшумно. Само открытие и тихое истечение окна не создают `voice.turn.start`.
 
 Локальные сигналы диктовки и ответа не требуют сообщений WSS. В `playedMs` и
 `interrupted.playedMs` входят только отсчёты ответа. До начала речи, включая

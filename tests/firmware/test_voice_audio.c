@@ -162,6 +162,43 @@ static void test_followup_echo_holdoff(void)
     assert(streak == 2);
     assert(nearic_voice_followup_vad_streak(streak, true, 540) == 3);
     assert(nearic_voice_followup_vad_streak(streak, false, 540) == 0);
+
+    /* 200 ms human-voice gate rejects Mute, echo holdoff, post-playback VAD hangover on quiet air,
+     * and 60 ms mouse/key clicks while bridging a single 20 ms consonant dip. */
+    int16_t quiet[320] = {0};
+    int16_t voiced[320];
+    for (size_t i = 0; i < 320U; ++i) voiced[i] = (i & 1U) ? 180 : -180;
+    assert(!nearic_pcm320_rms_ge(quiet, VOICE_FOLLOWUP_MIN_PCM_RMS));
+    assert(nearic_pcm320_rms_ge(voiced, VOICE_FOLLOWUP_MIN_PCM_RMS));
+
+    bool grace = false;
+    streak = 0;
+    /*VAD hangover without voice energy stays at 0 even past 500 ms. */
+    for (unsigned ms = 500; ms <= 700; ms += 20) {
+        streak = nearic_voice_followup_speech_step(streak, &grace, true, false, false, ms);
+        assert(streak == 0);
+    }
+    /* 60 ms transient click resets cleanly before reaching 10 frames (200 ms). */
+    for (unsigned f = 0; f < 3; ++f) {
+        streak = nearic_voice_followup_speech_step(streak, &grace, true, true, false, 600 + f * 20);
+    }
+    assert(streak == 3);
+    streak = nearic_voice_followup_speech_step(streak, &grace, false, false, false, 660);
+    assert(streak == 0 && !grace);
+
+    /* Real 200 ms speech onset with one 20 ms stop-consonant dip reaches VOICE_FOLLOWUP_SPEECH_FRAMES (10). */
+    for (unsigned f = 0; f < 5; ++f) {
+        streak = nearic_voice_followup_speech_step(streak, &grace, true, true, false, 700 + f * 20);
+    }
+    assert(streak == 5);
+    streak = nearic_voice_followup_speech_step(streak, &grace, true, false, false, 800); /* 1-frame dip */
+    assert(streak == 5 && grace);
+    for (unsigned f = 0; f < 5; ++f) {
+        streak = nearic_voice_followup_speech_step(streak, &grace, true, true, false, 820 + f * 20);
+    }
+    assert(streak == VOICE_FOLLOWUP_SPEECH_FRAMES);
+    /* Hardware Mute immediately zeroes streak. */
+    assert(nearic_voice_followup_speech_step(streak, &grace, true, true, true, 950) == 0 && !grace);
 }
 
 static void test_tx(void)

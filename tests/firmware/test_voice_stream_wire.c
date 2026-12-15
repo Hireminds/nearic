@@ -146,21 +146,27 @@ int main(void)
     cJSON_Delete(prog_json);
     cJSON_free(prog);
 
-    /* 3. Inbound voice.ready (desiredWakeWord), voice.playback.duck (280 permille), voice.playback.stop. */
+    /* 3. Inbound voice.ready (desiredWakeWord, 3s followUpWindowMs, 350ms waitCueDelayMs), voice.playback.duck (280 permille), voice.playback.stop. */
     nearic_voice_server_event_t ev;
     assert(nearic_voice_wire_parse_server_event(
-        "{\"type\":\"voice.ready\",\"codec\":\"pcm_s16le_16k\",\"followUpWindowMs\":8000,"
-        "\"waitCueDelayMs\":700,\"activationMode\":\"spotter_followup\","
+        "{\"type\":\"voice.ready\",\"codec\":\"pcm_s16le_16k\",\"followUpWindowMs\":3000,"
+        "\"waitCueDelayMs\":350,\"activationMode\":\"spotter_followup\","
         "\"desiredWakeWord\":{\"wordId\":\"claw\",\"displayName\":\"Claw\",\"version\":\"1.0.0\","
         "\"sha256\":\"8d0fb56597345b77f8e5597371924eb4bd968be8cd3324320fe132d1decdfb3a\","
         "\"sizeBytes\":61440,\"downloadPath\":\"/device/v1/voice/wake-words/claw/1.0.0.tflite\","
         "\"thresholdScaled\":82}}", &ev));
     assert(ev.kind == NEARIC_VOICE_SERVER_READY);
-    assert(ev.has_follow_up_window && ev.follow_up_window_ms == 8000);
-    assert(ev.has_wait_cue_delay && ev.wait_cue_delay_ms == 700);
+    assert(ev.has_follow_up_window && ev.follow_up_window_ms == 3000);
+    assert(ev.has_wait_cue_delay && ev.wait_cue_delay_ms == 350);
     assert(ev.desired_wake.present);
     assert(strcmp(ev.desired_wake.word_id, "claw") == 0);
     assert(ev.desired_wake.size_bytes == 61440);
+
+    assert(nearic_voice_wire_parse_server_event(
+        "{\"type\":\"voice.ready\",\"codec\":\"pcm_s16le_16k\",\"followUpWindowMs\":1500,"
+        "\"waitCueDelayMs\":100}", &ev));
+    assert(!ev.has_follow_up_window);
+    assert(!ev.has_wait_cue_delay);
 
     assert(nearic_voice_wire_parse_server_event(
         "{\"type\":\"voice.playback.duck\",\"playbackStreamId\":13,\"gainPermille\":280,\"holdMs\":450}", &ev));

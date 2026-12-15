@@ -34,7 +34,6 @@
 #define VOICE_PONG_TIMEOUT_SEC 12
 #define VOICE_WS_SEND_TIMEOUT_MS 5000
 #define VOICE_PROGRESS_REPORT_MS 400
-#define VOICE_FOLLOWUP_SPEECH_FRAMES 3U  /* 60 ms post-AEC speech onset continues dialogue in follow-up */
 
 #define VOICE_TX_QUEUE_CAP 96U
 #define VOICE_TEXT_REASSEMBLY_MAX 8192U
@@ -124,6 +123,7 @@ static bool downlink_eof_seen;
 static bool document_work_pending = false;
 static uint64_t last_progress_sent_ms;
 static uint16_t followup_vad_streak;
+static bool followup_vad_grace_used;
 
 /* RX reassembly buffers in PSRAM (owned exclusively by esp_websocket_client event task). */
 static char *text_reassembly;
@@ -508,15 +508,18 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     const bool diag_armed = connected && (spotter_diag_until_ms > now_monotonic_ms());
     xSemaphoreGive(voice_lock);
 
+    const bool hw_muted = nearic_audio_volume_is_hw_muted();
+
     /* Run FFT + TFLite Micro outside voice_lock so WebSocket RX audio frames and keepalive
      * pongs never wait behind spotter inference on ESP32-S3 PSRAM. */
     bool spotter_hit = false;
+    uint8_t current_voice_q2 = 0;
+    const bool spotter_ready = spotter_lock != NULL && atomic_load(&spotter_available) && g_spotter != NULL;
     nearic_spotter_attempt_t finished_attempt = {0};
     bool has_attempt = false;
     const bool run_spotter =
-        spotter_lock != NULL &&
-        atomic_load(&spotter_available) &&
-        g_spotter != NULL &&
+        !hw_muted &&
+        spotter_ready &&
         (st == NEARIC_PRESENCE_FOLLOW_UP ||
          st == NEARIC_PRESENCE_SPEAK ||
          (connected &&
@@ -528,6 +531,7 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
         if (g_spotter != NULL) {
             spotter_hit = nearic_wake_spotter_process_frame_ex(
                 g_spotter, clean_pcm_320, vad_speech, speaker_active, NULL);
+            current_voice_q2 = nearic_wake_spotter_current_voice_q2(g_spotter);
             has_attempt = nearic_wake_spotter_take_attempt(g_spotter, &finished_attempt);
         }
         xSemaphoreGive(spotter_lock);
@@ -558,12 +562,17 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
         return;
     }
 
+    const bool has_pcm_floor = nearic_pcm320_rms_ge(clean_pcm_320, VOICE_FOLLOWUP_MIN_PCM_RMS);
+    const bool followup_voice_energy = has_pcm_floor &&
+        (!spotter_ready || current_voice_q2 >= VOICE_FOLLOWUP_MIN_VOICE_Q2);
+
     uint32_t listen_turn = 0;
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     const nearic_presence_state_t cur_st = g_presence.state;
 
     if (cur_st == NEARIC_PRESENCE_SLEEP) {
         followup_vad_streak = 0;
+        followup_vad_grace_used = false;
         if (spotter_hit &&
             g_presence.wss_connected &&
             g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
@@ -575,6 +584,7 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
         }
     } else if (cur_st == NEARIC_PRESENCE_WORK) {
         followup_vad_streak = 0;
+        followup_vad_grace_used = false;
         if (spotter_hit &&
             g_presence.wss_connected &&
             g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
@@ -586,19 +596,40 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
             }
         }
     } else if (cur_st == NEARIC_PRESENCE_FOLLOW_UP) {
-        /* Only automatic VAD onset needs protection from the speaker's echo tail. */
-        followup_vad_streak = nearic_voice_followup_vad_streak(
-            followup_vad_streak, vad_speech, now_monotonic_ms() - g_presence.state_entered_ms);
-        if (g_presence.wss_connected && (spotter_hit || followup_vad_streak >= VOICE_FOLLOWUP_SPEECH_FRAMES)) {
+        if (hw_muted) {
             followup_vad_streak = 0;
-            char turn_id[37];
-            generate_uuid_v4(turn_id);
-            if (nearic_presence_on_followup_speech(&g_presence, turn_id, 500U)) {
-                listen_turn = transmit_turn_start_and_preroll_locked(spotter_hit);
+            followup_vad_grace_used = false;
+            g_presence.follow_up_deadline_ms = 0;
+            g_presence.state = NEARIC_PRESENCE_SLEEP;
+            g_presence.ota_locked = false;
+        } else {
+            const uint64_t elapsed_ms = g_presence.state_entered_ms > 0
+                ? (now_monotonic_ms() - g_presence.state_entered_ms)
+                : 0ULL;
+            followup_vad_streak = nearic_voice_followup_speech_step(
+                followup_vad_streak,
+                &followup_vad_grace_used,
+                vad_speech,
+                followup_voice_energy,
+                hw_muted,
+                elapsed_ms);
+            if (g_presence.wss_connected && (spotter_hit || followup_vad_streak >= VOICE_FOLLOWUP_SPEECH_FRAMES)) {
+                followup_vad_streak = 0;
+                followup_vad_grace_used = false;
+                char turn_id[37];
+                generate_uuid_v4(turn_id);
+                if (spotter_hit) {
+                    if (nearic_presence_on_wake_word(&g_presence, turn_id, 500U)) {
+                        listen_turn = transmit_turn_start_and_preroll_locked(true);
+                    }
+                } else if (nearic_presence_on_followup_speech(&g_presence, turn_id, 500U)) {
+                    listen_turn = transmit_turn_start_and_preroll_locked(false);
+                }
             }
         }
     } else if (cur_st == NEARIC_PRESENCE_SPEAK) {
         followup_vad_streak = 0;
+        followup_vad_grace_used = false;
         /* Local barge-in fires only on the wake-word spotter. Raw post-AEC VAD/peak during
          * playback is dominated by speaker echo at high volume and caused self-barge-in;
          * screen tap and server voice.playback.stop remain the other immediate stop paths. */
@@ -731,7 +762,10 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
     case NEARIC_VOICE_SERVER_TURN_CANCELLED:
         purge_unsent_tx_pcm();
         reset_downlink_locked();
-        fx->play_listen_end_earcon = g_presence.state == NEARIC_PRESENCE_LISTEN;
+        /* Silent automatic FOLLOW_UP turns (which never played an ON cue) cancel silently;
+         * explicit wake_word, barge_in, and tap_to_talk turns always confirm microphone close. */
+        fx->play_listen_end_earcon = g_presence.state == NEARIC_PRESENCE_LISTEN &&
+            g_presence.turn.trigger_source != NEARIC_VOICE_TRIGGER_FOLLOW_UP;
         /* A late cancellation acknowledgement must not silence the watchdog cue. */
         fx->stop_player = !fx->play_listen_end_earcon && g_presence.state != NEARIC_PRESENCE_SLEEP;
         nearic_presence_on_turn_cancelled(&g_presence);
@@ -1338,8 +1372,15 @@ static void voice_control_worker(void *arg)
                 if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
                     start_document_work_locked();
                 } else if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
-                    g_presence.state_entered_ms = now_ms;
+                    if (nearic_audio_volume_is_hw_muted()) {
+                        g_presence.follow_up_deadline_ms = 0;
+                        g_presence.state = NEARIC_PRESENCE_SLEEP;
+                        g_presence.ota_locked = false;
+                    } else {
+                        g_presence.state_entered_ms = now_ms;
+                    }
                     followup_vad_streak = 0;
+                    followup_vad_grace_used = false;
                 }
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(current_stream_id, final_ms, true));
                 if (g_presence.turn.playback_is_final) report_turn_end_locked(true);
@@ -1598,12 +1639,16 @@ bool nearic_voice_stream_client_cancel_turn(void)
         return false;
     }
     bool cancelled = false;
+    bool play_close_cue = false;
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     if (g_presence.wss_connected) {
         char prev_turn_id[37];
         memcpy(prev_turn_id, g_presence.turn.turn_id, sizeof(prev_turn_id));
+        const bool was_cued_listen = g_presence.state == NEARIC_PRESENCE_LISTEN &&
+            g_presence.turn.trigger_source != NEARIC_VOICE_TRIGGER_FOLLOW_UP;
         const bool send_cancel = nearic_presence_cancel_turn(&g_presence);
         cancelled = true;
+        play_close_cue = was_cued_listen;
         purge_unsent_tx_pcm();
         reset_downlink_locked();
         if (send_cancel && prev_turn_id[0] != '\0') {
@@ -1615,6 +1660,9 @@ bool nearic_voice_stream_client_cancel_turn(void)
 
     if (cancelled) {
         nearic_audio_player_stop();
+        if (play_close_cue) {
+            nearic_audio_player_play_listen_end_earcon();
+        }
     }
     return cancelled;
 }

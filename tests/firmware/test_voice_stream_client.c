@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "hero_store.h"
 #include "service_runtime.h"
+#include "voice_audio.h"
 #include "voice_earcon.h"
 #include "voice_stream_client.h"
 #include "wake_spotter.h"
@@ -240,6 +241,8 @@ bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter, const int
 {
     return nearic_wake_spotter_process_frame_ex(spotter, pcm, vad, false, score);
 }
+static uint8_t stub_voice_q2 = 64;
+
 bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter, nearic_spotter_attempt_t *out)
 {
     (void)spotter;
@@ -249,6 +252,11 @@ bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter, nearic_spo
     *out = stub_attempt;
     memset(&stub_attempt, 0, sizeof(stub_attempt));
     return true;
+}
+uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotter)
+{
+    (void)spotter;
+    return stub_voice_q2;
 }
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
@@ -307,8 +315,8 @@ static void drain(void)
 
 static void expect_cue(nearic_earcon_t cue)
 {
-    int16_t expected[1680];
-    size_t samples = nearic_earcon_render(cue, 0, expected, 1680);
+    int16_t expected[3760];
+    size_t samples = nearic_earcon_render(cue, 0, expected, 3760);
     drain();
     assert(cue_samples == samples && !memcmp(output, expected, samples * 2));
 }
@@ -456,7 +464,7 @@ int main(int argc, char **argv)
     tick();
     assert(state() == NEARIC_PRESENCE_LISTEN);
     expect_cue(NEARIC_EARCON_LISTEN);
-    assert(written == 1680 + 320 && volume_level == 20);
+    assert(written == 3760 + 320 && volume_level == 20);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
     assert(turn_end_count > 0 && state() == NEARIC_PRESENCE_OFFLINE);
     for (unsigned n = 2; n <= 3; ++n) {
@@ -465,6 +473,46 @@ int main(int argc, char **argv)
         assert(boot_count == n);
         ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
     }
+
+    /* Silent FOLLOW_UP: opens only after 500 ms echo holdoff + 200 ms human voice energy (no ON chime),
+     * cancels silently without OFF chime on ignored/empty turn, and exits immediately if Hardware Mute is pressed. */
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":13}");
+    frame(13, 9, true);
+    drain();
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    int16_t voiced_frame[320];
+    for (size_t i = 0; i < 320U; ++i) voiced_frame[i] = (i & 1U) ? 240 : -240;
+    now_ms += 520;
+    spotter_matches = false;
+    stub_voice_q2 = 12;
+    for (unsigned f = 0; f < 12; ++f) {
+        on_frame(voiced_frame, true, 240, NULL);
+    }
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    stub_voice_q2 = 64;
+    for (unsigned f = 0; f < VOICE_FOLLOWUP_SPEECH_FRAMES; ++f) {
+        on_frame(voiced_frame, true, 240, NULL);
+    }
+    assert(state() == NEARIC_PRESENCE_LISTEN);
+    drain();
+    assert(cue_samples == 0);
+    json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"empty_cancelled\"}");
+    drain();
+    assert(state() == NEARIC_PRESENCE_SLEEP && cue_samples == 0);
+
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":14}");
+    frame(14, 6, true);
+    drain();
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    hw_muted = true;
+    on_frame((int16_t[320]){0}, false, 0, NULL);
+    assert(state() == NEARIC_PRESENCE_SLEEP);
+    hw_muted = false;
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 
     /* During SPEAK, non-spotter VAD frames must not emit orphan uplink packets, and a
      * completed speech buffer (EOF already received) must finish playing across WS disconnect. */

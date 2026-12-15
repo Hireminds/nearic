@@ -8,6 +8,9 @@
 #define VOICE_STREAM_PREBUFFER_BYTES 9600U /* Fifteen 20 ms frames (300 ms) absorb TTS proxy/Wi-Fi jitter */
 #define VOICE_STREAM_REBUFFER_BYTES 12800U /* Twenty 20 ms frames (400 ms) prevent underrun stutter loops */
 #define VOICE_FOLLOWUP_ECHO_HOLDOFF_MS 500U
+#define VOICE_FOLLOWUP_SPEECH_FRAMES 10U   /* Ten 20 ms frames (200 ms) of real human voice energy */
+#define VOICE_FOLLOWUP_MIN_VOICE_Q2 44U    /* +11.0 dB above per-band room noise floor in speech formants */
+#define VOICE_FOLLOWUP_MIN_PCM_RMS 110U    /* -49.4 dBFS floor rejects post-playback AFE VAD hangover on silence */
 
 typedef struct {
     uint64_t squares;
@@ -126,4 +129,39 @@ static inline uint16_t nearic_voice_followup_vad_streak(uint16_t streak, bool sp
 {
     if (!speech || elapsed_ms < VOICE_FOLLOWUP_ECHO_HOLDOFF_MS) return 0;
     return streak + 1U;
+}
+
+static inline bool nearic_pcm320_rms_ge(const int16_t pcm[320], uint32_t min_rms)
+{
+    if (pcm == NULL) return false;
+    uint64_t sum_sq = 0;
+    for (size_t i = 0; i < 320U; ++i) {
+        const int32_t s = pcm[i];
+        sum_sq += (uint64_t)(s * s);
+    }
+    return sum_sq >= (uint64_t)min_rms * (uint64_t)min_rms * 320ULL;
+}
+
+/* Advances follow-up speech onset streak only on sustained human voice energy above room noise floor,
+ * bridging at most a single 20 ms inter-syllable consonant closure once speech onset is underway. */
+static inline uint16_t nearic_voice_followup_speech_step(uint16_t streak,
+                                                         bool *grace_used,
+                                                         bool vad_speech,
+                                                         bool voice_energy,
+                                                         bool hw_muted,
+                                                         uint64_t elapsed_ms)
+{
+    if (hw_muted || elapsed_ms < VOICE_FOLLOWUP_ECHO_HOLDOFF_MS) {
+        if (grace_used != NULL) *grace_used = false;
+        return 0;
+    }
+    if (vad_speech && voice_energy) {
+        return streak + 1U;
+    }
+    if (streak >= 3U && vad_speech && grace_used != NULL && !*grace_used) {
+        *grace_used = true;
+        return streak;
+    }
+    if (grace_used != NULL) *grace_used = false;
+    return 0;
 }
