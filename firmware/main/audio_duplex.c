@@ -32,6 +32,7 @@ static int afe_input_channels = 4;
 static size_t feed_samples;
 static atomic_bool feed_alive, fetch_alive;
 static const char *afe_mode_name;
+static const char *afe_type_name;
 
 typedef struct {
     nearic_signal_energy_t raw[4], clean;
@@ -75,6 +76,7 @@ nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
         .afe_format = afe_input_channels == 4 ? "RMNM" : "MR",
         .afe_channels = afe_input_channels,
         .afe_mode = afe_mode_name,
+        .afe_type = afe_type_name,
         .feed_alive = atomic_load(&feed_alive),
         .fetch_alive = atomic_load(&fetch_alive),
     };
@@ -278,9 +280,9 @@ static void duplex_fetch_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static bool try_create_afe(const char *format, afe_mode_t mode, bool enable_se)
+static bool try_create_afe(const char *format, afe_type_t type, afe_mode_t mode, bool enable_se)
 {
-    afe_config_t *cfg = afe_config_init(format, NULL, AFE_TYPE_SR, mode);
+    afe_config_t *cfg = afe_config_init(format, NULL, type, mode);
     if (cfg == NULL) {
         return false;
     }
@@ -304,6 +306,7 @@ static bool try_create_afe(const char *format, afe_mode_t mode, bool enable_se)
     afe_config_free(cfg);
     if (afe_data == NULL) return false;
     afe_mode_name = mode == AFE_MODE_HIGH_PERF ? "HIGH_PERF" : "LOW_COST";
+    afe_type_name = type == AFE_TYPE_FD ? "FD" : "SR";
     return true;
 }
 
@@ -340,10 +343,14 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
      * Fall back to LOW_COST / "MR" if internal SRAM is fragmented so duplex never fails to boot.
      */
     afe_input_channels = 4;
-    if (!try_create_afe("RMNN", AFE_MODE_HIGH_PERF, false) &&
-        !try_create_afe("RMNN", AFE_MODE_LOW_COST, false)) {
+    /* Full-duplex AEC adds residual (nonlinear) echo suppression after the linear filter, so the BOX's own
+     * speech is removed from the microphone while it talks. Speech-recognition AEC remains the fallback. */
+    if (!try_create_afe("RMNN", AFE_TYPE_FD, AFE_MODE_HIGH_PERF, false) &&
+        !try_create_afe("RMNN", AFE_TYPE_FD, AFE_MODE_LOW_COST, false) &&
+        !try_create_afe("RMNN", AFE_TYPE_SR, AFE_MODE_HIGH_PERF, false) &&
+        !try_create_afe("RMNN", AFE_TYPE_SR, AFE_MODE_LOW_COST, false)) {
         afe_input_channels = 2;
-        if (!try_create_afe("MR", AFE_MODE_LOW_COST, false)) {
+        if (!try_create_afe("MR", AFE_TYPE_SR, AFE_MODE_LOW_COST, false)) {
             ESP_LOGW(tag, "ESP-AFE initialization failed (free_int=%u)",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             return ESP_ERR_NO_MEM;

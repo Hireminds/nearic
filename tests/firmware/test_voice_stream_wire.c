@@ -29,12 +29,12 @@ static void test_diag(void)
         .vad_frames = 16, .rx_frames = 17, .rx_errors = 18, .tx_sent = 19,
         .tx_dropped = 20, .tx_errors = 21, .downlink_frames = 22, .ring_underruns = 23,
         .inserted_silence_ms = 240, .dac_write_errors = 25, .stream_id = 70001,
-        .played_ms = 4200, .vad_streak = 22,
+        .played_ms = 4200, .vad_streak = 22, .afe_type = "FD", .sb_max_pct = 83, .sb_voice_frames = 41,
     };
     check_diag(&d,
         "{\"type\":\"voice.diag\",\"event\":\"boot\",\"fw\":\"0.1.0\",\"tickHz\":100,"
         "\"afeFormat\":\"RMNM\",\"afeChannels\":4,\"freeInt\":54817,\"feedAlive\":true,"
-        "\"minFreeInt\":17824,\"resetReason\":4,\"fetchAlive\":false,"
+        "\"minFreeInt\":17824,\"resetReason\":4,\"fetchAlive\":false,\"afeType\":\"FD\","
         "\"hwMuted\":true,\"micRecoveries\":7,\"wsConnects\":3}");
     d.hw_muted = false;
     d.event = NEARIC_VOICE_DIAG_TURN_END;
@@ -44,7 +44,7 @@ static void test_diag(void)
         "\"cleanPeak\":32768,\"ringUnderruns\":23,\"trigger\":\"tap_to_talk\",\"vadFrames\":16,"
         "\"rxFrames\":17,\"rxErrors\":18,\"txSent\":19,\"txDropped\":20,"
         "\"txErrors\":21,\"downlinkFrames\":22,\"insertedSilenceMs\":240,\"dacWriteErrors\":25,"
-        "\"hwMuted\":false,\"micRecoveries\":7}");
+        "\"sbMaxPct\":83,\"sbVoiceFrames\":41,\"hwMuted\":false,\"micRecoveries\":7}");
     d.event = NEARIC_VOICE_DIAG_BARGE_IN;
     check_diag(&d,
         "{\"type\":\"voice.diag\",\"event\":\"barge_in\",\"turnId\":\"test-turn\",\"rawRms0\":10,"

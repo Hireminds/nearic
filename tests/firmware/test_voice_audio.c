@@ -211,20 +211,20 @@ static void test_soft_barge_double_talk(void)
     uint16_t streak = 0;
     bool grace = false;
 
-    /* Pure BOX-3B loudspeaker echo during TTS (ref_rms = 3631, clean_rms = 1135 -> 0.31x < 0.78x) never triggers. */
+    /* Pure BOX-3B loudspeaker echo during TTS (ref_rms = 3631, clean_rms = 1135 -> 0.31x < 0.60x) never triggers. */
     for (unsigned f = 0; f < 25; ++f) {
         assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 1135, 3631, false));
         assert(streak == 0);
     }
 
-    /* Live echo residue at high volume (held ref 7374, clean 2568 -> 0.35x) and the old 0.61x margin never trigger. */
+    /* Live echo residue at high volume (held ref 7374, clean 2568 -> 0.35x) and 0.53x never trigger. */
     for (unsigned f = 0; f < 25; ++f) {
         assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2568, 7374, false));
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 1900, 3600, false));
         assert(streak == 0);
     }
 
-    /* Near-end double-talk (clean_rms = 2900 vs ref_rms = 3600 -> 0.81x >= 0.78x) triggers in 9 frames,
+    /* Near-end double-talk (clean_rms = 2900 vs ref_rms = 3600 -> 0.81x >= 0.60x) triggers in 9 frames,
      * bridging a single 20 ms stop-consonant dip once streak >= 3. */
     for (unsigned f = 0; f < 4; ++f) {
         assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2900, 3600, false));
@@ -250,6 +250,21 @@ static void test_soft_barge_double_talk(void)
         const bool hit = nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 260, 120, false);
         assert(hit == (f == VOICE_SOFT_BARGE_QUIET_FRAMES));
     }
+}
+
+static void test_peak_limiter(void)
+{
+    uint32_t gain = 32768U;
+    /* Quiet and normal speech passes untouched. */
+    assert(nearic_voice_peak_limit_sample(&gain, 12000) == 12000 && gain == 32768U);
+    assert(nearic_voice_peak_limit_sample(&gain, -20000) == -20000);
+    /* A full-scale peak is softened to the -3 dBFS threshold at once. */
+    const int16_t limited = nearic_voice_peak_limit_sample(&gain, 32767);
+    assert(limited <= VOICE_PEAK_LIMIT_THRESHOLD && limited >= VOICE_PEAK_LIMIT_THRESHOLD - 2);
+    assert(nearic_voice_peak_limit_sample(&gain, -32768) >= -VOICE_PEAK_LIMIT_THRESHOLD - 1);
+    /* Gain recovers within ~0.3 s of ordinary speech. */
+    for (unsigned i = 0; i < 6000U; ++i) (void)nearic_voice_peak_limit_sample(&gain, 8000);
+    assert(gain > 32000U);
 }
 
 static void test_ref_envelope(void)
@@ -288,6 +303,7 @@ int main(void)
     test_followup_echo_holdoff();
     test_soft_barge_double_talk();
     test_ref_envelope();
+    test_peak_limiter();
     test_tx();
     return 0;
 }

@@ -84,6 +84,7 @@ typedef struct {
     bool restore_duck_gain;
     bool watchdog_timed_out;
     bool listen_cap_reached;
+    bool follow_up_expired; /* The window after a reply closed without speech. */
 } nearic_presence_tick_actions_t;
 
 void nearic_presence_init(nearic_presence_sm_t *sm);

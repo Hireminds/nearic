@@ -257,6 +257,9 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
             cJSON_AddNumberToObject(root, "resetReason", diag->reset_reason) &&
             cJSON_AddBoolToObject(root, "feedAlive", diag->feed_alive) &&
             cJSON_AddBoolToObject(root, "fetchAlive", diag->fetch_alive);
+        if (ok && diag->afe_type != NULL) {
+            ok = cJSON_AddStringToObject(root, "afeType", diag->afe_type) != NULL;
+        }
     } else if (diag->event == NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT) {
         ok = ok &&
             cJSON_AddBoolToObject(root, "triggered", diag->spotter_hit) &&
@@ -290,7 +293,9 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
                 cJSON_AddNumberToObject(root, "txErrors", diag->tx_errors) &&
                 cJSON_AddNumberToObject(root, "downlinkFrames", diag->downlink_frames) &&
                 cJSON_AddNumberToObject(root, "insertedSilenceMs", diag->inserted_silence_ms) &&
-                cJSON_AddNumberToObject(root, "dacWriteErrors", diag->dac_write_errors);
+                cJSON_AddNumberToObject(root, "dacWriteErrors", diag->dac_write_errors) &&
+                cJSON_AddNumberToObject(root, "sbMaxPct", diag->sb_max_pct) &&
+                cJSON_AddNumberToObject(root, "sbVoiceFrames", diag->sb_voice_frames);
         } else {
             ok = ok &&
                 cJSON_AddNumberToObject(root, "streamId", diag->stream_id) &&
@@ -516,6 +521,7 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
         out_event->has_activation_mode = true;
     }
 
+    out_event->is_cue_playback = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "cue"));
     out_event->is_final_playback = true;
     const cJSON *final_item = cJSON_GetObjectItemCaseSensitive(root, "final");
     if (cJSON_IsBool(final_item)) {
@@ -562,6 +568,8 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
     } else if (strcmp(type, "voice.turn.cancelled") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_TURN_CANCELLED;
         copy_json_str(root, "reason", out_event->reason, sizeof(out_event->reason));
+    } else if (strcmp(type, "voice.turn.heard") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_TURN_HEARD;
     } else if (strcmp(type, "voice.playback.start") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_PLAYBACK_START;
     } else if (strcmp(type, "voice.playback.end") == 0) {

@@ -486,6 +486,7 @@ void nearic_presence_tick(nearic_presence_sm_t *sm,
         sm->state = NEARIC_PRESENCE_SLEEP;
         refresh_ota_lock(sm);
         act.entered_sleep = true;
+        act.follow_up_expired = true;
     }
 
     if (out_actions != NULL) {

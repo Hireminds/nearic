@@ -132,10 +132,15 @@ typedef struct {
     uint32_t tx_seq;
     uint16_t streak;
     bool grace_used;
+    bool heard; /* Nearic Service recognised real words in this background capture. */
     uint64_t cooldown_until_ms;
 } soft_barge_state_t;
 
 static soft_barge_state_t g_soft_barge;
+static bool active_playback_is_cue;
+/* Near-end over own playback statistics for the current turn diagnostic. */
+static uint32_t sb_stat_max_pct;
+static uint32_t sb_stat_voice_frames;
 
 /* RX reassembly buffers in PSRAM (owned exclusively by esp_websocket_client event task). */
 static char *text_reassembly;
@@ -362,7 +367,11 @@ static void report_turn_locked(nearic_voice_diag_event_t event, bool spotter_hit
         .played_ms = played_ms,
         .vad_streak = 0, /* SPEAK barge-in is spotter-only; field kept for wire compatibility */
         .spotter_hit = spotter_hit,
+        .sb_max_pct = sb_stat_max_pct,
+        .sb_voice_frames = sb_stat_voice_frames,
     };
+    sb_stat_max_pct = 0;
+    sb_stat_voice_frames = 0;
     memcpy(diag.turn_id, g_presence.turn.turn_id, sizeof(diag.turn_id));
     memcpy(diag.raw_rms, capture.raw_rms, sizeof(diag.raw_rms));
     enqueue_diag_locked(diag);
@@ -437,6 +446,7 @@ static void clear_soft_barge_locked(bool reset_cooldown)
     g_soft_barge.tx_seq = 0;
     g_soft_barge.streak = 0;
     g_soft_barge.grace_used = false;
+    g_soft_barge.heard = false;
     if (reset_cooldown) {
         g_soft_barge.cooldown_until_ms = 0;
     }
@@ -771,6 +781,12 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     } else if (cur_st == NEARIC_PRESENCE_SPEAK) {
         followup_vad_streak = 0;
         followup_vad_grace_used = false;
+        if (vad_speech && followup_voice_energy && !hw_muted) {
+            const uint32_t pct = ref_rms > 0 ? ((uint32_t)clean_rms * 100U) / ref_rms : 999U;
+            const uint32_t capped = pct > 999U ? 999U : pct;
+            if (capped > sb_stat_max_pct) sb_stat_max_pct = capped;
+            ++sb_stat_voice_frames;
+        }
         /* Hard wake-word spotter flushes speaker locally in ~40 ms; non-wake near-end speech
          * above the AEC reference profile opens background soft barge-in so Nearic Service can
          * filter self-echo/chatter without cutting off playback prematurely. */
@@ -798,10 +814,10 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
             }
         } else if (!g_soft_barge.active &&
                    g_presence.wss_connected &&
-                   g_presence.turn.playback_is_final &&
+                   !active_playback_is_cue &&
                    g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
-            /* Short wait reactions and lead-ins are only interrupted by the wake word: their own sound is
-             * the most common source of a false voice barge-in. */
+            /* Short system cues (wait reactions) are interrupted only by the wake word or tap; agent speech,
+             * including progress lead-ins, accepts a voice barge-in. */
             const uint64_t now_ms = now_monotonic_ms();
             const bool in_cooldown = now_ms < g_soft_barge.cooldown_until_ms;
             if (nearic_voice_soft_barge_step(
@@ -959,8 +975,8 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         reset_downlink_locked();
         /* Silent automatic FOLLOW_UP turns (which never played an ON cue) cancel silently;
          * explicit wake_word, barge_in, and tap_to_talk turns always confirm microphone close. */
-        fx->play_listen_end_earcon = g_presence.state == NEARIC_PRESENCE_LISTEN &&
-            g_presence.turn.trigger_source != NEARIC_VOICE_TRIGGER_FOLLOW_UP;
+        /* Every visible LISTEN closes audibly, including an automatic follow-up that heard no words. */
+        fx->play_listen_end_earcon = g_presence.state == NEARIC_PRESENCE_LISTEN;
         /* A late cancellation acknowledgement must not silence the watchdog cue. */
         fx->stop_player = !fx->play_listen_end_earcon && g_presence.state != NEARIC_PRESENCE_SLEEP;
         nearic_presence_on_turn_cancelled(&g_presence);
@@ -1007,8 +1023,20 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         start_document_work_locked();
         break;
 
+    case NEARIC_VOICE_SERVER_TURN_HEARD:
+        if (g_soft_barge.active && (ev.turn_id[0] == '\0' || strcmp(ev.turn_id, g_soft_barge.turn_id) == 0)) {
+            g_soft_barge.heard = true;
+        }
+        break;
+
     case NEARIC_VOICE_SERVER_PLAYBACK_START:
+        if (ev.playback_stream_id != 0 && g_presence.state == NEARIC_PRESENCE_LISTEN) {
+            /* The person is talking right now: an older answer must not take the microphone away. */
+            ignored_downlink_slot = (uint16_t)(ev.playback_stream_id & 0xFFFFU);
+            break;
+        }
         if (ev.playback_stream_id != 0) {
+            active_playback_is_cue = ev.is_cue_playback;
             document_work_pending = false;
             select_server_turn_locked(&ev);
             bool stop_wait = false;
@@ -1214,6 +1242,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
             .reset_reason = (int32_t)esp_reset_reason(),
             .feed_alive = meta.feed_alive,
             .fetch_alive = meta.fetch_alive,
+            .afe_type = meta.afe_type,
         });
         xSemaphoreGive(voice_lock);
         return;
@@ -1554,6 +1583,10 @@ static void voice_control_worker(void *arg)
         const bool was_listening = g_presence.state == NEARIC_PRESENCE_LISTEN;
         nearic_presence_tick(&g_presence, now_ms, &act);
 
+        if (act.follow_up_expired) {
+            /* Audible end of the listening window after a reply, so silence never looks like a hang. */
+            nearic_audio_player_play_listen_end_earcon();
+        }
         if (act.listen_cap_reached) {
             document_work_pending = false;
             enqueue_tx_json_owned(nearic_voice_wire_encode_turn_audio_end(g_presence.turn.turn_id));
@@ -1593,8 +1626,15 @@ static void voice_control_worker(void *arg)
                 if (finished_was_final) report_turn_end_locked(true);
                 /* Nearic Service never confirmed speech in the background probe while the reply was playing,
                  * so it must not surface as a visible LISTEN with an already half-spent silence timer. */
-                if (had_soft_barge) discard_soft_barge_locked(now_ms);
-                if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
+                if (had_soft_barge && g_soft_barge.heard) {
+                    /* The person is already talking: keep the capture as a visible LISTEN turn. */
+                    promote_soft_barge_to_listen_locked(now_ms);
+                } else if (had_soft_barge) {
+                    discard_soft_barge_locked(now_ms);
+                }
+                if (g_presence.state == NEARIC_PRESENCE_LISTEN) {
+                    /* Promoted above. */
+                } else if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
                     start_document_work_locked();
                 } else if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
                     nearic_audio_duplex_reset_playback_ref();

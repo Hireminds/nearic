@@ -41,6 +41,7 @@ typedef struct {
 typedef struct {
     const char *afe_format;
     const char *afe_mode;
+    const char *afe_type;
     unsigned afe_channels;
     bool feed_alive, fetch_alive;
 } nearic_audio_duplex_metadata_t;

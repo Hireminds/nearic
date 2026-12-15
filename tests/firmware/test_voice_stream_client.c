@@ -540,9 +540,10 @@ int main(int argc, char **argv)
     assert(last_turn_start_preroll_ms == 240U);
     drain();
     assert(cue_samples == 0);
+    /* An automatic follow-up that heard no words now closes audibly, so silence never looks like a hang. */
     json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"empty_cancelled\"}");
-    drain();
-    assert(state() == NEARIC_PRESENCE_SLEEP && cue_samples == 0);
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    assert(state() == NEARIC_PRESENCE_SLEEP);
 
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":14}");
     frame(14, 6, true);
@@ -650,8 +651,41 @@ int main(int argc, char **argv)
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
     assert(turn_cancel_sent == cancels_before_end + 1);
 
-    /* Short wait reactions and lead-ins (final=false) never open a voice barge-in at all. */
-    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":17,\"final\":false}");
+    /* A background capture in which Nearic Service already heard words survives the natural end of the
+     * reply and becomes a visible LISTEN turn instead of being discarded. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":18,\"final\":false}");
+    frame(18, 10, false);
+    assert(state() == NEARIC_PRESENCE_SPEAK);
+    now_ms += 2000;
+    for (unsigned f = 0; f < VOICE_SOFT_BARGE_ACTIVE_FRAMES; ++f) {
+        on_frame(double_talk, true, 2900, NULL);
+    }
+    tick();
+    assert(turn_start_count == starts_echo_before + 4);
+    char heard_msg[128];
+    snprintf(heard_msg, sizeof(heard_msg), "{\"type\":\"voice.turn.heard\",\"turnId\":\"%s\"}", last_turn_start_id);
+    json(heard_msg);
+    const unsigned cancels_before_heard_end = turn_cancel_sent;
+    frame(18, 11, true);
+    drain();
+    tick();
+    tick();
+    assert(state() == NEARIC_PRESENCE_LISTEN);
+    assert(turn_cancel_sent == cancels_before_heard_end);
+    /* While the person talks, an older answer starting to play never takes the microphone away. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":19}");
+    frame(19, 12, false);
+    assert(state() == NEARIC_PRESENCE_LISTEN && !nearic_audio_player_voice_stream_busy(19));
+    char eou_heard_msg[128];
+    snprintf(eou_heard_msg, sizeof(eou_heard_msg), "{\"type\":\"voice.turn.eou\",\"turnId\":\"%s\"}", last_turn_start_id);
+    json(eou_heard_msg);
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    assert(state() == NEARIC_PRESENCE_WORK);
+    assert(nearic_voice_stream_client_cancel_turn());
+    drain();
+
+    /* Short system cues (cue=true) never open a voice barge-in at all. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":17,\"final\":false,\"cue\":true}");
     frame(17, 9, false);
     assert(state() == NEARIC_PRESENCE_SPEAK);
     now_ms += 2000;

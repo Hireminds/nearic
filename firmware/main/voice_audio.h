@@ -15,10 +15,13 @@
 #define VOICE_SOFT_BARGE_QUIET_REF_RMS 220U    /* Inter-phrase TTS pause or low-volume playback reference */
 #define VOICE_SOFT_BARGE_QUIET_CLEAN_RMS 220U  /* Near-end RMS floor when speaker output is quiet */
 #define VOICE_SOFT_BARGE_QUIET_FRAMES 8U       /* Eight 20 ms frames (160 ms) during inter-phrase TTS pauses */
-#define VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS 850U /* Near-end post-AEC RMS floor during active TTS playback */
-#define VOICE_SOFT_BARGE_MIN_RATIO_PCT 78U     /* clean_rms >= 0.78 * held ref (echo residue reached 0.35x live) */
+#define VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS 600U /* Near-end post-AEC RMS floor during active TTS playback */
+#define VOICE_SOFT_BARGE_MIN_RATIO_PCT 60U     /* clean_rms >= 0.60 * held ref; residual echo is suppressed by FD AEC */
 #define VOICE_REF_ENVELOPE_DECAY_NUM 3U        /* Held speaker level decays to 3/4 per 32 ms block (~390 ms to quiet) */
 #define VOICE_REF_ENVELOPE_DECAY_DEN 4U
+#define VOICE_PEAK_LIMIT_THRESHOLD 23170   /* -3 dBFS: only short speech peaks above it are softened */
+#define VOICE_PEAK_LIMIT_RELEASE_SHIFT 10U /* Gain recovers with a ~64 ms time constant at 16 kHz */
+#define VOICE_PEAK_LIMIT_MIN_VOLUME 70U    /* Upper volume range where the small speaker starts to distort */
 #define VOICE_SOFT_BARGE_ACTIVE_FRAMES 9U      /* Nine 20 ms frames (180 ms) of double-talk voice energy */
 #define VOICE_SOFT_BARGE_COOLDOWN_MS 1200U     /* Holdoff after a server-cancelled soft barge-in attempt */
 
@@ -186,6 +189,20 @@ static inline uint16_t nearic_voice_followup_speech_step(uint16_t streak,
     }
     if (grace_used != NULL) *grace_used = false;
     return 0;
+}
+
+/* Sample peak limiter: instant attack when a sample would exceed the threshold, smooth release.
+ * Average loudness and the volume setting are unchanged; only peaks above -3 dBFS are softened. */
+static inline int16_t nearic_voice_peak_limit_sample(uint32_t *gain_q15, int16_t sample)
+{
+    uint32_t gain = *gain_q15;
+    if (gain < 32768U) gain += ((32768U - gain) + (1U << VOICE_PEAK_LIMIT_RELEASE_SHIFT) - 1U) >> VOICE_PEAK_LIMIT_RELEASE_SHIFT;
+    const uint32_t mag = (uint32_t)(sample < 0 ? -(int32_t)sample : sample);
+    if (mag > 0U && ((uint64_t)mag * gain) > ((uint64_t)VOICE_PEAK_LIMIT_THRESHOLD << 15)) {
+        gain = (uint32_t)(((uint64_t)VOICE_PEAK_LIMIT_THRESHOLD << 15) / mag);
+    }
+    *gain_q15 = gain;
+    return (int16_t)(((int32_t)sample * (int32_t)gain) / 32768);
 }
 
 /* Peak-hold speaker reference level with exponential decay, updated once per DMA block. */
