@@ -125,6 +125,18 @@ static uint64_t last_progress_sent_ms;
 static uint16_t followup_vad_streak;
 static bool followup_vad_grace_used;
 
+typedef struct {
+    bool active;
+    char turn_id[37];
+    uint16_t turn_slot;
+    uint32_t tx_seq;
+    uint16_t streak;
+    bool grace_used;
+    uint64_t cooldown_until_ms;
+} soft_barge_state_t;
+
+static soft_barge_state_t g_soft_barge;
+
 /* RX reassembly buffers in PSRAM (owned exclusively by esp_websocket_client event task). */
 static char *text_reassembly;
 static size_t text_reassembly_len;
@@ -417,8 +429,101 @@ static void voice_ws_tx_worker(void *arg)
     }
 }
 
+static void clear_soft_barge_locked(bool reset_cooldown)
+{
+    g_soft_barge.active = false;
+    memset(g_soft_barge.turn_id, 0, sizeof(g_soft_barge.turn_id));
+    g_soft_barge.turn_slot = 0;
+    g_soft_barge.tx_seq = 0;
+    g_soft_barge.streak = 0;
+    g_soft_barge.grace_used = false;
+    if (reset_cooldown) {
+        g_soft_barge.cooldown_until_ms = 0;
+    }
+}
+
+static void start_soft_barge_locked(const char turn_id[37])
+{
+    purge_unsent_tx_pcm();
+    ++g_presence.next_turn_slot;
+    if (g_presence.next_turn_slot == 0) {
+        g_presence.next_turn_slot = 1;
+    }
+    clear_soft_barge_locked(false);
+    g_soft_barge.active = true;
+    memcpy(g_soft_barge.turn_id, turn_id, sizeof(g_soft_barge.turn_id) - 1U);
+    g_soft_barge.turn_id[sizeof(g_soft_barge.turn_id) - 1U] = '\0';
+    g_soft_barge.turn_slot = g_presence.next_turn_slot;
+    g_soft_barge.tx_seq = 0;
+
+    nearic_wake_word_model_t active_wake = {0};
+    const char *wake_word_id = "nearic";
+    if (atomic_load(&store_available)) {
+        nearic_wake_word_store_get_active(&g_store, &active_wake);
+        if (active_wake.word_id[0] != '\0') {
+            wake_word_id = active_wake.word_id;
+        }
+    }
+
+    uint16_t drained_ms = 0;
+    const size_t preroll_frames = (g_preroll_drain_buf != NULL)
+        ? nearic_voice_preroll_drain(&g_preroll, 500U, g_preroll_drain_buf,
+                                     NEARIC_VOICE_PREROLL_MIN_FRAMES, &drained_ms)
+        : 0;
+
+    /* Omit interrupted_stream_id (= 0) so Nearic Service keeps playback active until speech is verified. */
+    char *start_msg = nearic_voice_wire_encode_turn_start(
+        g_soft_barge.turn_id,
+        g_soft_barge.turn_slot,
+        NEARIC_VOICE_TRIGGER_BARGE_IN,
+        drained_ms,
+        wake_word_id,
+        0U,
+        0U);
+    enqueue_tx_json_owned(start_msg);
+
+    for (size_t i = 0; i < preroll_frames; ++i) {
+        enqueue_tx_pcm_frame(
+            NEARIC_VOICE_FLAG_PREROLL,
+            g_soft_barge.turn_slot,
+            g_soft_barge.tx_seq++,
+            g_preroll_drain_buf + (i * NEARIC_VOICE_FRAME_BYTES));
+    }
+}
+
+static void promote_soft_barge_to_listen_locked(uint64_t now_ms)
+{
+    if (!g_soft_barge.active) {
+        return;
+    }
+    memset(&g_presence.turn, 0, sizeof(g_presence.turn));
+    memcpy(g_presence.turn.turn_id, g_soft_barge.turn_id, sizeof(g_presence.turn.turn_id));
+    g_presence.turn.turn_slot = g_soft_barge.turn_slot;
+    g_presence.turn.trigger_source = NEARIC_VOICE_TRIGGER_BARGE_IN;
+    g_presence.turn.preroll_ms = 500U;
+    g_presence.turn.tx_seq = g_soft_barge.tx_seq;
+    g_presence.turn.playback_is_final = true;
+    g_presence.turn.outcome = NEARIC_TURN_OUTCOME_IN_PROGRESS;
+
+    g_presence.wait_cue_armed = false;
+    g_presence.wait_cue_playing = false;
+    g_presence.duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
+    g_presence.duck_restore_deadline_ms = 0;
+    g_presence.follow_up_deadline_ms = 0;
+    g_presence.state = NEARIC_PRESENCE_LISTEN;
+    g_presence.tracked_watchdog_state = NEARIC_PRESENCE_LISTEN;
+    g_presence.state_entered_ms = now_ms;
+    g_presence.ota_locked = true;
+    document_work_pending = false;
+    ignored_downlink_slot = 0;
+    ++reply_turn;
+    begin_diag_turn_locked();
+    clear_soft_barge_locked(false);
+}
+
 static uint32_t transmit_turn_start_and_preroll_locked(bool spotter_hit)
 {
+    clear_soft_barge_locked(false);
     purge_unsent_tx_pcm();
     begin_diag_turn_locked();
     ++reply_turn;
@@ -506,6 +611,13 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     const nearic_voice_activation_mode_t mode = g_presence.activation_mode;
     const bool wait_cue = g_presence.wait_cue_playing;
     const bool diag_armed = connected && (spotter_diag_until_ms > now_monotonic_ms());
+    const bool soft_barge_active_snap = (st == NEARIC_PRESENCE_SPEAK) && g_soft_barge.active;
+    const bool soft_barge_streaking = (st == NEARIC_PRESENCE_SPEAK) && (g_soft_barge.streak > 0);
+    if (soft_barge_active_snap && nearic_presence_allow_uplink(&g_presence)) {
+        const uint16_t slot = g_soft_barge.turn_slot;
+        const uint32_t seq = g_soft_barge.tx_seq++;
+        enqueue_tx_pcm_frame(0, slot, seq, (const uint8_t *)clean_pcm_320);
+    }
     xSemaphoreGive(voice_lock);
 
     const bool hw_muted = nearic_audio_volume_is_hw_muted();
@@ -558,13 +670,24 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
         xSemaphoreGive(voice_lock);
     }
 
-    if (!spotter_hit && st != NEARIC_PRESENCE_FOLLOW_UP && followup_vad_streak == 0) {
+    const bool check_speak_soft_barge =
+        (st == NEARIC_PRESENCE_SPEAK) &&
+        connected &&
+        mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP &&
+        !soft_barge_active_snap &&
+        (vad_speech || soft_barge_streaking || hw_muted);
+    if (!spotter_hit &&
+        st != NEARIC_PRESENCE_FOLLOW_UP &&
+        followup_vad_streak == 0 &&
+        !check_speak_soft_barge) {
         return;
     }
 
-    const bool has_pcm_floor = nearic_pcm320_rms_ge(clean_pcm_320, VOICE_FOLLOWUP_MIN_PCM_RMS);
+    const uint16_t clean_rms = nearic_pcm320_rms(clean_pcm_320);
+    const bool has_pcm_floor = clean_rms >= VOICE_FOLLOWUP_MIN_PCM_RMS;
     const bool followup_voice_energy = has_pcm_floor &&
         (!spotter_ready || current_voice_q2 >= VOICE_FOLLOWUP_MIN_VOICE_Q2);
+    const uint16_t ref_rms = (st == NEARIC_PRESENCE_SPEAK) ? nearic_audio_duplex_get_ref_rms() : 0U;
 
     uint32_t listen_turn = 0;
     xSemaphoreTake(voice_lock, portMAX_DELAY);
@@ -630,9 +753,9 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
     } else if (cur_st == NEARIC_PRESENCE_SPEAK) {
         followup_vad_streak = 0;
         followup_vad_grace_used = false;
-        /* Local barge-in fires only on the wake-word spotter. Raw post-AEC VAD/peak during
-         * playback is dominated by speaker echo at high volume and caused self-barge-in;
-         * screen tap and server voice.playback.stop remain the other immediate stop paths. */
+        /* Hard wake-word spotter flushes speaker locally in ~40 ms; non-wake near-end speech
+         * above the AEC reference profile opens background soft barge-in so Nearic Service can
+         * filter self-echo/chatter without cutting off playback prematurely. */
         if (spotter_hit && g_presence.wss_connected) {
             uint32_t tracked_id = 0;
             const uint32_t played = nearic_audio_player_flush_barge_in(&tracked_id);
@@ -640,10 +763,38 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
                 g_presence.turn.playback_stream_id, tracked_id, played);
             report_turn_locked(NEARIC_VOICE_DIAG_BARGE_IN, true, exact_played_ms);
             reset_downlink_locked();
-            char turn_id[37];
-            generate_uuid_v4(turn_id);
-            if (nearic_presence_on_barge_in(&g_presence, turn_id, exact_played_ms, 500U)) {
-                listen_turn = transmit_turn_start_and_preroll_locked(true);
+            if (g_soft_barge.active) {
+                if (g_presence.turn.playback_stream_id != 0) {
+                    enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(
+                        g_presence.turn.playback_stream_id, exact_played_ms, false));
+                    g_presence.turn.playback_stream_id = 0;
+                }
+                promote_soft_barge_to_listen_locked(now_monotonic_ms());
+                listen_turn = turn_generation;
+            } else {
+                char turn_id[37];
+                generate_uuid_v4(turn_id);
+                if (nearic_presence_on_barge_in(&g_presence, turn_id, exact_played_ms, 500U)) {
+                    listen_turn = transmit_turn_start_and_preroll_locked(true);
+                }
+            }
+        } else if (!g_soft_barge.active &&
+                   g_presence.wss_connected &&
+                   g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
+            const uint64_t now_ms = now_monotonic_ms();
+            const bool in_cooldown = now_ms < g_soft_barge.cooldown_until_ms;
+            if (nearic_voice_soft_barge_step(
+                    &g_soft_barge.streak,
+                    &g_soft_barge.grace_used,
+                    vad_speech,
+                    followup_voice_energy,
+                    hw_muted,
+                    clean_rms,
+                    ref_rms,
+                    in_cooldown)) {
+                char turn_id[37];
+                generate_uuid_v4(turn_id);
+                start_soft_barge_locked(turn_id);
             }
         }
     } else {
@@ -741,6 +892,21 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
 
     switch (ev.kind) {
     case NEARIC_VOICE_SERVER_TURN_EOU:
+        if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK &&
+            (ev.turn_id[0] == '\0' || strcmp(ev.turn_id, g_soft_barge.turn_id) == 0)) {
+            fx->stop_player = true;
+            fx->set_duck_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
+            reset_downlink_locked();
+            if (g_presence.turn.playback_stream_id != 0) {
+                uint32_t sid = 0;
+                const uint32_t played = nearic_audio_player_get_played_ms(&sid);
+                const uint32_t stream_id = g_presence.turn.playback_stream_id;
+                enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(
+                    stream_id, nearic_voice_played_ms(stream_id, sid, played), false));
+                g_presence.turn.playback_stream_id = 0;
+            }
+            promote_soft_barge_to_listen_locked(now_ms);
+        }
         if (nearic_presence_on_eou(&g_presence,
                                    ev.has_wait_cue_delay ? ev.wait_cue_delay_ms : g_presence.wait_cue_delay_ms,
                                    now_ms)) {
@@ -760,6 +926,14 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         break;
 
     case NEARIC_VOICE_SERVER_TURN_CANCELLED:
+        if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK &&
+            (ev.turn_id[0] == '\0' || strcmp(ev.turn_id, g_soft_barge.turn_id) == 0)) {
+            purge_unsent_tx_pcm();
+            clear_soft_barge_locked(false);
+            g_soft_barge.cooldown_until_ms = now_ms + VOICE_SOFT_BARGE_COOLDOWN_MS;
+            break;
+        }
+        clear_soft_barge_locked(false);
         purge_unsent_tx_pcm();
         reset_downlink_locked();
         /* Silent automatic FOLLOW_UP turns (which never played an ON cue) cancel silently;
@@ -773,6 +947,14 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         break;
 
     case NEARIC_VOICE_SERVER_ERROR:
+        if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK &&
+            ev.turn_id[0] != '\0' && strcmp(ev.turn_id, g_soft_barge.turn_id) == 0) {
+            purge_unsent_tx_pcm();
+            clear_soft_barge_locked(false);
+            g_soft_barge.cooldown_until_ms = now_ms + VOICE_SOFT_BARGE_COOLDOWN_MS;
+            break;
+        }
+        clear_soft_barge_locked(false);
         document_work_pending = false;
         purge_unsent_tx_pcm();
         if (g_presence.state == NEARIC_PRESENCE_LISTEN || g_presence.state == NEARIC_PRESENCE_WORK) {
@@ -841,6 +1023,7 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
     case NEARIC_VOICE_SERVER_PLAYBACK_STOP:
         if (ev.playback_stream_id == 0 || ev.playback_stream_id == g_presence.turn.playback_stream_id) {
             fx->stop_player = true;
+            fx->set_duck_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
             reset_downlink_locked();
             if (g_presence.turn.playback_stream_id != 0) {
                 uint32_t sid = 0;
@@ -851,8 +1034,13 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
                 g_presence.turn.playback_stream_id = 0;
             }
             if (g_presence.state == NEARIC_PRESENCE_SPEAK) {
-                g_presence.state = NEARIC_PRESENCE_WORK;
-                g_presence.state_entered_ms = now_ms;
+                if (g_soft_barge.active) {
+                    promote_soft_barge_to_listen_locked(now_ms);
+                } else {
+                    clear_soft_barge_locked(false);
+                    g_presence.state = NEARIC_PRESENCE_WORK;
+                    g_presence.state_entered_ms = now_ms;
+                }
             }
         }
         break;
@@ -980,6 +1168,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
             (void)esp_websocket_client_set_reconnect_timeout(ws_client, ws_backoff_ms);
         }
         nearic_presence_set_wss_connected(&g_presence, true);
+        clear_soft_barge_locked(true);
         nearic_wake_word_model_t active_wake = {0};
         const bool has_spotter = atomic_load(&spotter_available) && atomic_load(&store_available);
         if (has_spotter) {
@@ -1023,6 +1212,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
          * finish speaking the buffered tail smoothly while the socket reconnects in background. */
         const bool drain_completed_speech = downlink_eof_seen && active_player_token != 0;
         nearic_presence_set_wss_connected(&g_presence, false);
+        clear_soft_barge_locked(true);
         reset_downlink_locked();
         if (event_id == WEBSOCKET_EVENT_DISCONNECTED) {
             const int jitter = (int)(esp_random() % 250U);
@@ -1281,6 +1471,7 @@ static void manage_ws_lifecycle(void)
         purge_all_tx_items();
         xSemaphoreTake(voice_lock, portMAX_DELAY);
         nearic_presence_set_wss_connected(&g_presence, false);
+        clear_soft_barge_locked(true);
         reset_downlink_locked();
         xSemaphoreGive(voice_lock);
         if (!want) {
@@ -1367,23 +1558,30 @@ static void voice_control_worker(void *arg)
             if (downlink_eof_seen && !nearic_audio_player_voice_stream_busy(current_stream_id)) {
                 const uint32_t final_ms = g_presence.turn.played_ms;
                 const bool start_keyboard = document_work_pending;
+                const bool had_soft_barge = g_soft_barge.active;
+                const bool finished_was_final = g_presence.turn.playback_is_final;
                 reset_downlink_locked();
                 (void)nearic_presence_on_playback_finished(&g_presence, current_stream_id, final_ms, now_ms);
-                if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
-                    start_document_work_locked();
-                } else if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
-                    if (nearic_audio_volume_is_hw_muted()) {
-                        g_presence.follow_up_deadline_ms = 0;
-                        g_presence.state = NEARIC_PRESENCE_SLEEP;
-                        g_presence.ota_locked = false;
-                    } else {
-                        g_presence.state_entered_ms = now_ms;
-                    }
-                    followup_vad_streak = 0;
-                    followup_vad_grace_used = false;
-                }
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(current_stream_id, final_ms, true));
-                if (g_presence.turn.playback_is_final) report_turn_end_locked(true);
+                if (finished_was_final) report_turn_end_locked(true);
+                if (had_soft_barge) {
+                    promote_soft_barge_to_listen_locked(now_ms);
+                } else {
+                    clear_soft_barge_locked(false);
+                    if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
+                        start_document_work_locked();
+                    } else if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
+                        if (nearic_audio_volume_is_hw_muted()) {
+                            g_presence.follow_up_deadline_ms = 0;
+                            g_presence.state = NEARIC_PRESENCE_SLEEP;
+                            g_presence.ota_locked = false;
+                        } else {
+                            g_presence.state_entered_ms = now_ms;
+                        }
+                        followup_vad_streak = 0;
+                        followup_vad_grace_used = false;
+                    }
+                }
             } else if (now_ms >= last_progress_sent_ms + VOICE_PROGRESS_REPORT_MS) {
                 last_progress_sent_ms = now_ms;
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(
@@ -1618,6 +1816,10 @@ bool nearic_voice_stream_client_tap_to_talk(void)
             report_turn_end_locked(false);
             nearic_audio_player_play_listen_end_earcon();
         } else if (stopped) {
+            if (g_soft_barge.active && g_soft_barge.turn_id[0] != '\0') {
+                enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_soft_barge.turn_id));
+            }
+            clear_soft_barge_locked(false);
             purge_unsent_tx_pcm();
             reset_downlink_locked();
             enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_presence.turn.turn_id));
@@ -1649,6 +1851,10 @@ bool nearic_voice_stream_client_cancel_turn(void)
         const bool send_cancel = nearic_presence_cancel_turn(&g_presence);
         cancelled = true;
         play_close_cue = was_cued_listen;
+        if (g_soft_barge.active && g_soft_barge.turn_id[0] != '\0') {
+            enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_soft_barge.turn_id));
+        }
+        clear_soft_barge_locked(false);
         purge_unsent_tx_pcm();
         reset_downlink_locked();
         if (send_cancel && prev_turn_id[0] != '\0') {

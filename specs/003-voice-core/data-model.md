@@ -40,7 +40,7 @@
 
 ### `VoiceTurnState` (Голосовой ход устройства)
 
-Описывает один сквозной цикл речевого обмена от активации до завершения ответа, перебивания или обрыва связи.
+В `0.1.2-rc.46` состояние персонажа и захват речи могут меняться независимо. Во время мягкого перебивания в `speak` одновременно действуют `playbackStreamId` прежнего ответа и `turnId` нового хода. При переходе в `listen` или `work` идентификатор нового хода сохраняется. Отмена фонового хода в `speak` очищает его неотправленные кадры и на `1200 мс` запрещает только повторную мягкую попытку.
 
 | Поле (`Entity.field`) | Тип | Ограничения и правила валидации |
 |---|---|---|
@@ -48,9 +48,9 @@
 | `VoiceTurnState.triggerSource` | `enum` | Источник старта хода: `wake_word`, `follow_up`, `tap_to_talk`, `barge_in`. |
 | `VoiceTurnState.prerollMs` | `uint16_t` | Фактическая длительность выгруженного из кольцевого пребуфера аудио перед точкой детекции; не менее `500` мс (`500..1000` мс) для `wake_word` и `barge_in`, `0..500` мс для `tap_to_talk`. |
 | `VoiceTurnState.txSeq` | `uint32_t` | Монотонно возрастающий номер исходящего `20 мс` аудио-кадра внутри хода (`0..UINT32_MAX`). |
-| `VoiceTurnState.playbackStreamId` | `uint32_t` | Идентификатор активного входного аудио-потока ответа (`>= 1` при `speak`); при перебивании все кадры со старым `playbackStreamId` немедленно отбрасываются. |
+| `VoiceTurnState.playbackStreamId` | `uint32_t` | Идентификатор активного входного аудио-потока ответа (`>= 1` при `speak`); после остановки воспроизведения все кадры со старым `playbackStreamId` немедленно отбрасываются. |
 | `VoiceTurnState.playedMs` | `uint32_t` | Фактически воспроизведённая через ЦАП `ES8311` длительность текущего ответа в миллисекундах (`played_samples / 16`); монотонна `0..3600000` мс. |
-| `VoiceTurnState.interruptedStreamId` | `uint32_t` | `0`, если ход начат без перебивания; иначе `playbackStreamId` прерванного ответа, передаваемый сервису вместе с `interruptedAtMs`. |
+| `VoiceTurnState.interruptedStreamId` | `uint32_t` | `0`, если при старте хода звук не остановлен (включая мягкий `barge_in`); иначе `playbackStreamId` прерванного ответа, передаваемый сервису вместе с `interruptedAtMs`. |
 | `VoiceTurnState.interruptedAtMs` | `uint32_t` | Фактическая позиция `playedMs` прерванного ответа на момент очистки буфера динамика (`0`, если перебивания не было). |
 | `VoiceTurnState.outcome` | `enum` | Итог хода: `in_progress`, `completed`, `barge_in_interrupted`, `cancelled_by_tap`, `offline_aborted`. |
 
@@ -84,9 +84,13 @@ stateDiagram-v2
     work --> listen: "Встречная реплика / tap_to_talk"
     work --> offline: "Обрыв WSS"
     speak --> speak: "Короткое поддакивание -> duckGainPermille 280..1000"
-    speak --> listen: "Barge-in (< 80 мс сброс буфера + пребуфер 500 мс + playedMs)"
-    speak --> work: "Промежуточный поток доигран (при document_work включаются клавиши)"
-    speak --> follow_up: "Конец финального потока ответа (окно 2000..10000 мс)"
+    speak --> speak: "Фоновый barge_in или его отмена без остановки звука"
+    speak --> listen: "spotter_hit либо playback.stop при фоновом захвате"
+    speak --> listen: "Ответ доигран при фоновом захвате"
+    speak --> work: "EOU фонового хода + listen_end"
+    listen --> sleep: "Отмена после playback.stop + listen_end"
+    speak --> work: "Промежуточный поток доигран без фонового захвата (при document_work включаются клавиши)"
+    speak --> follow_up: "Конец финального потока ответа без фонового захвата (окно 2000..10000 мс)"
     speak --> offline: "Обрыв WSS"
     follow_up --> listen: "Подтверждение речи, слово активации или tap_to_talk"
     follow_up --> sleep: "Тихое истечение followUpWindowMs или аппаратный Mute"

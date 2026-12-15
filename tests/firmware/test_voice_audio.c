@@ -201,6 +201,50 @@ static void test_followup_echo_holdoff(void)
     assert(nearic_voice_followup_speech_step(streak, &grace, true, true, true, 950) == 0 && !grace);
 }
 
+static void test_soft_barge_double_talk(void)
+{
+    int16_t frame[320];
+    for (size_t i = 0; i < 320U; ++i) frame[i] = (i & 1U) ? 1135 : -1135;
+    assert(nearic_pcm320_rms(frame) == 1135);
+    assert(nearic_pcm320_rms(NULL) == 0);
+
+    uint16_t streak = 0;
+    bool grace = false;
+
+    /* Pure BOX-3B loudspeaker echo during TTS (ref_rms = 3631, clean_rms = 1135 -> 0.31x < 0.58x) never triggers. */
+    for (unsigned f = 0; f < 25; ++f) {
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 1135, 3631, false));
+        assert(streak == 0);
+    }
+
+    /* Near-end double-talk (clean_rms = 2200 vs ref_rms = 3600 -> 0.61x >= 0.58x) triggers in 9 frames,
+     * bridging a single 20 ms stop-consonant dip once streak >= 3. */
+    for (unsigned f = 0; f < 4; ++f) {
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+    }
+    assert(streak == 4 && !grace);
+    assert(!nearic_voice_soft_barge_step(&streak, &grace, true, false, false, 900, 3600, false));
+    assert(streak == 4 && grace);
+    for (unsigned f = 0; f < 4; ++f) {
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+    }
+    assert(streak == 8);
+    assert(nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+    assert(streak == VOICE_SOFT_BARGE_ACTIVE_FRAMES);
+
+    /* Cooldown and Hardware Mute both reset and block soft barge-in immediately. */
+    assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2500, 3000, true) && streak == 0);
+    streak = 4;
+    assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, true, 2500, 3000, false) && streak == 0);
+
+    /* Quiet inter-phrase TTS pause (ref_rms = 120 < 220) triggers after 8 frames of clean_rms >= 220. */
+    grace = false;
+    for (unsigned f = 1; f <= VOICE_SOFT_BARGE_QUIET_FRAMES; ++f) {
+        const bool hit = nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 260, 120, false);
+        assert(hit == (f == VOICE_SOFT_BARGE_QUIET_FRAMES));
+    }
+}
+
 static void test_tx(void)
 {
     nearic_voice_tx_stats_t tx = {0};
@@ -220,6 +264,7 @@ int main(void)
     test_mic_recovery();
     test_playback();
     test_followup_echo_holdoff();
+    test_soft_barge_double_talk();
     test_tx();
     return 0;
 }

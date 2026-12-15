@@ -87,6 +87,7 @@ static size_t ref_write;
 static size_t ref_used;
 static unsigned ref_generation;
 static size_t ref_earcon_left; /* Distance from ref_read to the end of a queued earcon. */
+static atomic_uint_fast16_t last_ref_rms;
 
 void nearic_audio_duplex_reset_playback_ref(void)
 {
@@ -94,6 +95,12 @@ void nearic_audio_duplex_reset_playback_ref(void)
     ref_read = ref_write = ref_used = ref_earcon_left = 0;
     ++ref_generation;
     portEXIT_CRITICAL(&ref_lock);
+    atomic_store(&last_ref_rms, 0);
+}
+
+uint16_t nearic_audio_duplex_get_ref_rms(void)
+{
+    return (uint16_t)atomic_load(&last_ref_rms);
 }
 
 static portMUX_TYPE mic_level_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -193,6 +200,12 @@ static void duplex_feed_task(void *arg)
         generation = current;
         nearic_signal_energy_t raw[4] = {0};
         nearic_prepare_afe_block(rx_4ch, sw_ref, mr_2ch, n, earcon, &mic3_proven, &silent_blocks, raw);
+        nearic_signal_energy_t eff_ref = {0};
+        for (size_t i = 0; i < n; ++i) {
+            nearic_signal_add(&eff_ref, rx_4ch[i * 4U]);
+        }
+        const uint32_t ref_rms = nearic_signal_rms(eff_ref, n);
+        atomic_store(&last_ref_rms, (uint16_t)(ref_rms > 65535U ? 65535U : ref_rms));
         const int fed = afe_iface->feed(afe_data, mr_2ch != NULL ? mr_2ch : rx_4ch);
         portENTER_CRITICAL(&stats_lock);
         for (size_t i = 0; i < 4; ++i) merge_energy(&stats.raw[i], raw[i]);
