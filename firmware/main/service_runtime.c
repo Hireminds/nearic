@@ -9,6 +9,12 @@
 #include "device_access.h"
 #include "device_bootstrap.h"
 #include "esp_app_desc.h"
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#define SERVICE_EXT_BSS_ATTR EXT_RAM_BSS_ATTR
+#else
+#define SERVICE_EXT_BSS_ATTR
+#endif
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -432,7 +438,7 @@ static void poll_service(void *context)
                 .can_update = can_update,
                 .context = &update,
             };
-            static nearic_service_sync_output_t output;
+            static SERVICE_EXT_BSS_ATTR nearic_service_sync_output_t output;
             memset(&output, 0, sizeof(output));
             error = status.pending && result == NULL ? ESP_ERR_NO_MEM
                 : nearic_service_sync(&ota, &endpoint, &input, &output);

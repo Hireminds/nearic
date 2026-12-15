@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hero_store.h"
 #include "network.h"
 #include "ota_startup.h"
 #include "nvs_flash.h"
@@ -126,6 +127,7 @@ void app_main(void)
     setenv("TZ", "MSK-3", 1);
     tzset();
     nearic_demo_runtime_init();
+    nearic_hero_runtime_load_persisted();
     sub_error = nearic_audio_player_init();
     if (sub_error != ESP_OK) {
         ESP_LOGW(TAG, "Audio player unavailable: %s", esp_err_to_name(sub_error));

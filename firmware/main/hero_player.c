@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -31,7 +32,7 @@ static uint8_t active_frame_count;
 static uint8_t active_fps;
 static uint8_t active_flags;
 static uint8_t active_next_clip;
-static uint16_t active_palette[256];
+static EXT_RAM_BSS_ATTR uint16_t active_palette[256];
 static uint8_t current_frame;
 static int64_t next_frame_us;
 
@@ -100,8 +101,10 @@ static void apply_pack_geometry(const nearic_hero_pack_view_t *pack)
     if (target_img != NULL) {
         lv_obj_set_pos(target_img, (int32_t)pack->crop_x, (int32_t)pack->crop_y);
         lv_obj_set_size(target_img, pack->width, pack->height);
-        /* Force LVGL to refresh image header dimensions even though &frame_dsc pointer is reused. */
-        lv_image_set_src(target_img, NULL);
+        /* Force LVGL to refresh image header dimensions when switching an already-bound &frame_dsc. */
+        if (lv_image_get_src(target_img) != NULL) {
+            lv_image_set_src(target_img, NULL);
+        }
         lv_image_set_src(target_img, &frame_dsc);
     }
 }

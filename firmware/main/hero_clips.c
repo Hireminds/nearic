@@ -49747,9 +49747,9 @@ static const nearic_hero_pack_view_t builtin_explorer_pack = {
     .is_builtin = true,
     .clips = {
         [NEARIC_CLIP_SLEEP] = {
-            .frame_count = 16, .fps = 10, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
+            .frame_count = 18, .fps = 10, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
             .next_clip = NEARIC_CLIP_SLEEP, .palette_rgb565 = clip_sleep_pal,
-            .deflate_data = clip_sleep_data, .deflate_size = sizeof(clip_sleep_data), .raw_size = 385728,
+            .deflate_data = clip_sleep_data, .deflate_size = sizeof(clip_sleep_data), .raw_size = 433944,
         },
         [NEARIC_CLIP_LISTEN] = {
             .frame_count = 16, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
@@ -49762,9 +49762,9 @@ static const nearic_hero_pack_view_t builtin_explorer_pack = {
             .deflate_data = clip_work_data, .deflate_size = sizeof(clip_work_data), .raw_size = 433944,
         },
         [NEARIC_CLIP_SPEAK] = {
-            .frame_count = 16, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
+            .frame_count = 14, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_LOOP,
             .next_clip = NEARIC_CLIP_SPEAK, .palette_rgb565 = clip_speak_pal,
-            .deflate_data = clip_speak_data, .deflate_size = sizeof(clip_speak_data), .raw_size = 385728,
+            .deflate_data = clip_speak_data, .deflate_size = sizeof(clip_speak_data), .raw_size = 337512,
         },
         [NEARIC_CLIP_ASK] = {
             .frame_count = 16, .fps = 12, .flags = NEARIC_HERO_CLIP_FLAG_ASK_GROUP,

@@ -6,6 +6,7 @@
 #include "mbedtls/sha256.h"
 
 #ifdef ESP_PLATFORM
+#include "esp_attr.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -15,6 +16,9 @@
 #include "hero_clips.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#define HERO_EXT_BSS_ATTR EXT_RAM_BSS_ATTR
+#else
+#define HERO_EXT_BSS_ATTR
 #endif
 
 #define HERO_NVS_MAGIC 0x4E485031U /* "NHP1" */
@@ -406,7 +410,7 @@ static nearic_hero_cache_entry_t *load_flash_slot_into_cache(nearic_hero_store_t
     return entry;
 }
 
-esp_err_t nearic_hero_store_init(nearic_hero_store_t *store, const nearic_hero_store_hal_t *custom_hal)
+esp_err_t nearic_hero_store_init_builtin(nearic_hero_store_t *store, const nearic_hero_store_hal_t *custom_hal)
 {
     if (store == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -441,7 +445,16 @@ esp_err_t nearic_hero_store_init(nearic_hero_store_t *store, const nearic_hero_s
     store->active_generation = 1U;
     store->sync_status = NEARIC_HERO_SYNC_SYNCED;
     store->initialized = true;
+    store->persisted_checked = false;
+    return ESP_OK;
+}
 
+void nearic_hero_store_load_persisted(nearic_hero_store_t *store)
+{
+    if (store == NULL || !store->initialized || store->persisted_checked) {
+        return;
+    }
+    store->persisted_checked = true;
     if (store->hal.meta_load != NULL) {
         nearic_hero_nvs_record_t rec = {0};
         size_t len = 0U;
@@ -481,7 +494,15 @@ esp_err_t nearic_hero_store_init(nearic_hero_store_t *store, const nearic_hero_s
             }
         }
     }
-    return ESP_OK;
+}
+
+esp_err_t nearic_hero_store_init(nearic_hero_store_t *store, const nearic_hero_store_hal_t *custom_hal)
+{
+    esp_err_t err = nearic_hero_store_init_builtin(store, custom_hal);
+    if (err == ESP_OK) {
+        nearic_hero_store_load_persisted(store);
+    }
+    return err;
 }
 
 void nearic_hero_store_deinit(nearic_hero_store_t *store)
@@ -731,8 +752,8 @@ bool nearic_hero_store_commit_staged(nearic_hero_store_t *store)
 
 /* --- Global thread-safe runtime singleton --- */
 
-static nearic_hero_store_t g_hero_store;
-static nearic_hero_desired_t g_deferred_desired;
+static HERO_EXT_BSS_ATTR nearic_hero_store_t g_hero_store;
+static HERO_EXT_BSS_ATTR nearic_hero_desired_t g_deferred_desired;
 #ifdef ESP_PLATFORM
 static SemaphoreHandle_t g_hero_lock;
 #endif
@@ -768,17 +789,28 @@ esp_err_t nearic_hero_runtime_init(void)
     hero_lock_take();
     esp_err_t err = ESP_OK;
     if (!g_hero_store.initialized) {
-        err = nearic_hero_store_init(&g_hero_store, NULL);
-#ifdef ESP_PLATFORM
-        if (err == ESP_OK) {
-            const nearic_hero_pack_view_t *act = nearic_hero_store_get_active(&g_hero_store);
-            ESP_LOGI(hero_tag, "Initialized hero store: active=%s@%s (builtin=%d)",
-                     act ? act->hero_id : "none", act ? act->version : "", act ? (int)act->is_builtin : 0);
-        }
-#endif
+        /* Pure in-memory builtin setup during display init (before backlight on & nvs_flash_init). */
+        err = nearic_hero_store_init_builtin(&g_hero_store, NULL);
     }
     hero_lock_give();
     return err;
+}
+
+void nearic_hero_runtime_load_persisted(void)
+{
+    if (nearic_hero_runtime_init() != ESP_OK) {
+        return;
+    }
+    hero_lock_take();
+    nearic_hero_store_load_persisted(&g_hero_store);
+#ifdef ESP_PLATFORM
+    const nearic_hero_pack_view_t *act = nearic_hero_store_get_active(&g_hero_store);
+#endif
+    hero_lock_give();
+#ifdef ESP_PLATFORM
+    ESP_LOGI(hero_tag, "Hero store ready: active=%s@%s (builtin=%d)",
+             act ? act->hero_id : "none", act ? act->version : "", act ? (int)act->is_builtin : 0);
+#endif
 }
 
 bool nearic_hero_runtime_ready(void)

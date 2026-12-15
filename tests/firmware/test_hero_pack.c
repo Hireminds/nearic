@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hero_clips.h"
 #include "hero_pack.h"
 
 static void put_u16_le(uint8_t *dst, uint16_t v)
@@ -204,5 +205,26 @@ int main(void)
 
     free(bad);
     free(buf);
+
+    /* 4. Built-in explorer pack metadata matches canonical hero_clips[] specs for all 10 clips. */
+    const nearic_hero_pack_view_t *builtin = nearic_hero_builtin_explorer_pack();
+    assert(builtin != NULL && builtin->is_builtin);
+    assert(builtin->width == NEARIC_HERO_W && builtin->height == NEARIC_HERO_H);
+    assert(builtin->clip_count == NEARIC_CLIP_COUNT);
+    for (uint8_t i = 0; i < builtin->clip_count; ++i) {
+        const nearic_hero_clip_t *legacy = nearic_hero_clip_get((nearic_hero_clip_id_t)i);
+        const nearic_hero_clip_view_t *spec = &builtin->clips[i];
+        assert(legacy != NULL);
+        assert(spec->frame_count == legacy->frame_count);
+        assert(spec->fps == legacy->fps);
+        assert(((spec->flags & NEARIC_HERO_CLIP_FLAG_LOOP) != 0U) == legacy->loop);
+        assert(spec->next_clip == (uint8_t)legacy->next_clip);
+        assert(spec->palette_rgb565 == legacy->palette_rgb565);
+        assert(spec->deflate_data == legacy->deflate_data);
+        assert(spec->deflate_size == legacy->deflate_size);
+        assert(spec->raw_size == legacy->raw_size);
+        assert(spec->raw_size == (uint32_t)spec->frame_count * builtin->width * builtin->height);
+    }
+
     return 0;
 }
