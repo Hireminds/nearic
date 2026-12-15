@@ -590,10 +590,16 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
 
     xSemaphoreTake(voice_lock, portMAX_DELAY);
 
-    /* Always maintain local 500..1000 ms circular pre-roll in PSRAM (0 bytes leave device in sleep!). */
-    (void)nearic_voice_preroll_push(&g_preroll, (const uint8_t *)clean_pcm_320);
-
     const nearic_presence_state_t st = g_presence.state;
+    const bool suppress_followup_echo_preroll =
+        (st == NEARIC_PRESENCE_FOLLOW_UP) &&
+        (g_presence.state_entered_ms > 0) &&
+        ((now_monotonic_ms() - g_presence.state_entered_ms) < 320ULL);
+    /* Always maintain local 500..1000 ms circular pre-roll in PSRAM (0 bytes leave device in sleep!),
+     * except during the first 320 ms post-speaker decay after SPEAK -> FOLLOW_UP. */
+    if (!suppress_followup_echo_preroll) {
+        (void)nearic_voice_preroll_push(&g_preroll, (const uint8_t *)clean_pcm_320);
+    }
     if (st == NEARIC_PRESENCE_LISTEN) {
         /* Keep post-AEC PCM continuous through the cue and its echo tail. The
          * user may already be speaking. LISTEN has no local VAD/EOU trigger. */
@@ -1571,6 +1577,8 @@ static void voice_control_worker(void *arg)
                     if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
                         start_document_work_locked();
                     } else if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
+                        nearic_audio_duplex_reset_playback_ref();
+                        nearic_voice_preroll_reset(&g_preroll);
                         if (nearic_audio_volume_is_hw_muted()) {
                             g_presence.follow_up_deadline_ms = 0;
                             g_presence.state = NEARIC_PRESENCE_SLEEP;

@@ -63,8 +63,10 @@ static unsigned hero_assign_count, hero_status_sent_count, service_wake_count;
 static char last_assigned_hero[32];
 static unsigned turn_start_count;
 static bool last_turn_start_has_interrupted;
+static uint16_t last_turn_start_preroll_ms;
 static char last_turn_start_id[37];
 static uint16_t stub_ref_rms;
+static unsigned ref_reset_count;
 static bool spotter_matches = true;
 static bool last_spotter_speaker_active;
 static nearic_spotter_attempt_t stub_attempt;
@@ -186,6 +188,7 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
     if (!strcmp(type, "voice.turn.start")) {
         ++turn_start_count;
         last_turn_start_has_interrupted = cJSON_IsObject(cJSON_GetObjectItem(message, "interrupted"));
+        last_turn_start_preroll_ms = (uint16_t)cJSON_GetNumberValue(cJSON_GetObjectItem(message, "prerollMs"));
         const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(message, "turnId"));
         memset(last_turn_start_id, 0, sizeof(last_turn_start_id));
         if (tid != NULL) strncpy(last_turn_start_id, tid, sizeof(last_turn_start_id) - 1U);
@@ -280,7 +283,7 @@ void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool 
     if (out) *out = (nearic_audio_duplex_stats_t){0};
 }
 void nearic_audio_duplex_get_mic_levels(uint8_t levels[9]) { (void)levels; }
-void nearic_audio_duplex_reset_playback_ref(void) { stub_ref_rms = 0; }
+void nearic_audio_duplex_reset_playback_ref(void) { stub_ref_rms = 0; ++ref_reset_count; }
 uint16_t nearic_audio_duplex_get_ref_rms(void) { return stub_ref_rms; }
 void nearic_audio_duplex_push_playback_ref(const int16_t *pcm, size_t n, bool cue)
 {
@@ -493,15 +496,25 @@ int main(int argc, char **argv)
     tick();
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":13}");
     frame(13, 9, true);
+    /* Frames pushed during SPEAK must be scrubbed from g_preroll on SPEAK -> FOLLOW_UP! */
+    for (unsigned f = 0; f < 25; ++f) {
+        on_frame((int16_t[320]){0}, false, 0, NULL);
+    }
+    const unsigned resets_before_fu = ref_reset_count;
     drain();
     tick();
-    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP && ref_reset_count >= resets_before_fu + 2);
     int16_t voiced_frame[320];
     for (size_t i = 0; i < 320U; ++i) voiced_frame[i] = (i & 1U) ? 240 : -240;
-    now_ms += 520;
+    /* Frames during the initial 320 ms post-speaker decay must NOT enter g_preroll. */
     spotter_matches = false;
+    now_ms += 120;
+    for (unsigned f = 0; f < 5; ++f) {
+        on_frame(voiced_frame, true, 240, NULL);
+    }
+    now_ms += 400;
     stub_voice_q2 = 12;
-    for (unsigned f = 0; f < 12; ++f) {
+    for (unsigned f = 0; f < 2; ++f) {
         on_frame(voiced_frame, true, 240, NULL);
     }
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
@@ -510,6 +523,9 @@ int main(int argc, char **argv)
         on_frame(voiced_frame, true, 240, NULL);
     }
     assert(state() == NEARIC_PRESENCE_LISTEN);
+    tick();
+    /* Only the 2 + 10 post-320ms frames (240 ms) survive into preroll; 0 ms from SPEAK or <320ms decay! */
+    assert(last_turn_start_preroll_ms == 240U);
     drain();
     assert(cue_samples == 0);
     json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"empty_cancelled\"}");
