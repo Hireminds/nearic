@@ -142,11 +142,18 @@ int main(void)
     assert(nearic_presence_cancel_turn(&sm));
     assert(sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
 
-    /* 13. LISTEN safety watchdog (45 s) recovers stuck turn into SLEEP and unlocks OTA! */
+    /* 13. Long dictation is never cut at 45 s; only the emergency fuse ends it, and it delivers the speech
+     * (LISTEN -> WORK like a finishing tap) instead of discarding it. */
     assert(nearic_presence_on_wake_word(&sm, "66666666-6666-4666-8666-666666666666", 500));
     nearic_presence_tick(&sm, 40000, &act);
-    assert(!act.watchdog_timed_out && sm.state == NEARIC_PRESENCE_LISTEN);
+    assert(!act.watchdog_timed_out && !act.listen_cap_reached && sm.state == NEARIC_PRESENCE_LISTEN);
+    nearic_presence_tick(&sm, 40000 + 180000, &act);
+    assert(!act.watchdog_timed_out && !act.listen_cap_reached && sm.state == NEARIC_PRESENCE_LISTEN);
     nearic_presence_tick(&sm, 40000 + NEARIC_VOICE_LISTEN_WATCHDOG_MS, &act);
+    assert(act.listen_cap_reached && !act.watchdog_timed_out && !act.entered_sleep);
+    assert(sm.state == NEARIC_PRESENCE_WORK && sm.ota_locked);
+    /* The WORK fuse still recovers a turn whose answer never arrives. */
+    nearic_presence_tick(&sm, 40000 + NEARIC_VOICE_LISTEN_WATCHDOG_MS + NEARIC_VOICE_WORK_WATCHDOG_MS + 1000, &act);
     assert(act.watchdog_timed_out && act.entered_sleep && sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
 
     /* Start one more turn and verify WSS disconnect transitions to OFFLINE and aborts turn. */

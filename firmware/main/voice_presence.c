@@ -446,6 +446,13 @@ void nearic_presence_tick(nearic_presence_sm_t *sm,
                 ? NEARIC_VOICE_LISTEN_WATCHDOG_MS
                 : NEARIC_VOICE_WORK_WATCHDOG_MS;
             if (now_ms >= sm->state_entered_ms + limit) {
+                if (sm->state == NEARIC_PRESENCE_LISTEN) {
+                    /* Long dictation: finish the turn and deliver it like a tap on "done". */
+                    (void)nearic_presence_on_eou(sm, sm->wait_cue_delay_ms, now_ms);
+                    act.listen_cap_reached = true;
+                    if (out_actions != NULL) *out_actions = act;
+                    return;
+                }
                 sm->wait_cue_armed = false;
                 sm->wait_cue_playing = false;
                 sm->turn.playback_stream_id = 0;

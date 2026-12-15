@@ -178,6 +178,7 @@ static void duplex_feed_task(void *arg)
     int16_t *sw_ref = rx_4ch + n * 4U;
     int16_t *mr_2ch = afe_input_channels == 2 ? sw_ref + n : NULL;
     unsigned silent_blocks = 0, generation = 0;
+    uint32_t ref_env_rms = 0;
     bool mic3_proven = false;
     nearic_mic_recovery_t recovery = {
         .settle_blocks = nearic_audio_volume_mic_init_deferred() ? 2U : 0U,
@@ -196,7 +197,10 @@ static void duplex_feed_task(void *arg)
         const bool hw_muted = nearic_audio_volume_is_hw_muted();
         bool earcon;
         const unsigned current = pop_playback_ref(sw_ref, n, &earcon);
-        if (current != generation) silent_blocks = 0;
+        if (current != generation) {
+            silent_blocks = 0;
+            ref_env_rms = 0;
+        }
         generation = current;
         nearic_signal_energy_t raw[4] = {0};
         nearic_prepare_afe_block(rx_4ch, sw_ref, mr_2ch, n, earcon, &mic3_proven, &silent_blocks, raw);
@@ -204,8 +208,10 @@ static void duplex_feed_task(void *arg)
         for (size_t i = 0; i < n; ++i) {
             nearic_signal_add(&eff_ref, rx_4ch[i * 4U]);
         }
-        const uint32_t ref_rms = nearic_signal_rms(eff_ref, n);
-        atomic_store(&last_ref_rms, (uint16_t)(ref_rms > 65535U ? 65535U : ref_rms));
+        /* Hold the speaker level through short gaps between words: the room echo and the AEC output
+         * lag the reference, so an instantaneous dip would make the echo tail look like a person. */
+        ref_env_rms = nearic_voice_ref_envelope_step(ref_env_rms, nearic_signal_rms(eff_ref, n));
+        atomic_store(&last_ref_rms, (uint16_t)(ref_env_rms > 65535U ? 65535U : ref_env_rms));
         const int fed = afe_iface->feed(afe_data, mr_2ch != NULL ? mr_2ch : rx_4ch);
         portENTER_CRITICAL(&stats_lock);
         for (size_t i = 0; i < 4; ++i) merge_energy(&stats.raw[i], raw[i]);

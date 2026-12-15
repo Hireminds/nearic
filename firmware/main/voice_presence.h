@@ -14,8 +14,10 @@
 #define NEARIC_VOICE_WAIT_CUE_DEFAULT_MS 350U
 #define NEARIC_VOICE_WAIT_CUE_MAX_MS 1500U
 
-#define NEARIC_VOICE_LISTEN_WATCHDOG_MS 45000U
-#define NEARIC_VOICE_WORK_WATCHDOG_MS 120000U
+/* Emergency fuses only: dictation ends on the speaker's own pause, and the agent may work for long.
+ * Reaching the LISTEN fuse sends the captured speech instead of discarding it. */
+#define NEARIC_VOICE_LISTEN_WATCHDOG_MS 600000U
+#define NEARIC_VOICE_WORK_WATCHDOG_MS 1800000U
 
 #define NEARIC_VOICE_DUCK_GAIN_MIN 200U
 #define NEARIC_VOICE_DUCK_GAIN_DEFAULT 280U
@@ -81,6 +83,7 @@ typedef struct {
     bool entered_sleep;
     bool restore_duck_gain;
     bool watchdog_timed_out;
+    bool listen_cap_reached;
 } nearic_presence_tick_actions_t;
 
 void nearic_presence_init(nearic_presence_sm_t *sm);
