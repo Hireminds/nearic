@@ -546,7 +546,7 @@ static void discard_soft_barge_locked(uint64_t now_ms)
     g_soft_barge.cooldown_until_ms = now_ms + VOICE_SOFT_BARGE_COOLDOWN_MS;
 }
 
-static void promote_soft_barge_to_listen_locked(uint64_t now_ms)
+static void promote_soft_barge_to_listen_locked(uint64_t now_ms, bool spotter_hit)
 {
     if (!g_soft_barge.active) {
         return;
@@ -555,6 +555,7 @@ static void promote_soft_barge_to_listen_locked(uint64_t now_ms)
     memcpy(g_presence.turn.turn_id, g_soft_barge.turn_id, sizeof(g_presence.turn.turn_id));
     g_presence.turn.turn_slot = g_soft_barge.turn_slot;
     g_presence.turn.trigger_source = NEARIC_VOICE_TRIGGER_BARGE_IN;
+    g_presence.turn.soft_barge = !spotter_hit;
     g_presence.turn.preroll_ms = 500U;
     g_presence.turn.tx_seq = g_soft_barge.tx_seq;
     g_presence.turn.playback_is_final = true;
@@ -624,6 +625,11 @@ static void cue_listen(uint32_t generation)
         nearic_audio_player_play_listen_earcon();
     }
     xSemaphoreGive(voice_lock);
+}
+
+static void cue_listen_end_locked(void)
+{
+    if (!g_presence.turn.soft_barge) nearic_audio_player_play_listen_end_earcon();
 }
 
 /* Called with voice_lock on retirement or eviction. Frames already being examined
@@ -824,7 +830,7 @@ static void process_spotter_frame(const spotter_frame_t *frame)
                         g_presence.turn.playback_stream_id, exact_played_ms, false));
                     g_presence.turn.playback_stream_id = 0;
                 }
-                promote_soft_barge_to_listen_locked(now_monotonic_ms());
+                promote_soft_barge_to_listen_locked(now_monotonic_ms(), true);
                 listen_turn = turn_generation;
             } else {
                 char turn_id[37];
@@ -975,10 +981,17 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         fx->desired_hero = ev.desired_hero;
     }
 
+    /* A late acknowledgement for a different turn cannot close the current capture.
+     * Older services may omit the id. */
+    if ((ev.kind == NEARIC_VOICE_SERVER_TURN_EOU || ev.kind == NEARIC_VOICE_SERVER_TURN_CANCELLED) &&
+        ev.turn_id[0] && (g_soft_barge.active || g_presence.state == NEARIC_PRESENCE_LISTEN)) {
+        const char *capture_id = g_soft_barge.active ? g_soft_barge.turn_id : g_presence.turn.turn_id;
+        if (strcmp(ev.turn_id, capture_id) != 0) return;
+    }
+
     switch (ev.kind) {
     case NEARIC_VOICE_SERVER_TURN_EOU:
-        if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK &&
-            (ev.turn_id[0] == '\0' || strcmp(ev.turn_id, g_soft_barge.turn_id) == 0)) {
+        if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK) {
             fx->stop_player = true;
             fx->set_duck_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
             reset_downlink_locked();
@@ -990,7 +1003,7 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
                     stream_id, nearic_voice_played_ms(stream_id, sid, played), false));
                 g_presence.turn.playback_stream_id = 0;
             }
-            promote_soft_barge_to_listen_locked(now_ms);
+            promote_soft_barge_to_listen_locked(now_ms, false);
         }
         if (nearic_presence_on_eou(&g_presence,
                                    ev.has_wait_cue_delay ? ev.wait_cue_delay_ms : g_presence.wait_cue_delay_ms,
@@ -1011,8 +1024,7 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         break;
 
     case NEARIC_VOICE_SERVER_TURN_CANCELLED:
-        if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK &&
-            (ev.turn_id[0] == '\0' || strcmp(ev.turn_id, g_soft_barge.turn_id) == 0)) {
+        if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK) {
             purge_unsent_tx_pcm();
             clear_soft_barge_locked(false);
             g_soft_barge.cooldown_until_ms = now_ms + VOICE_SOFT_BARGE_COOLDOWN_MS;
@@ -1021,9 +1033,6 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         clear_soft_barge_locked(false);
         purge_unsent_tx_pcm();
         reset_downlink_locked();
-        /* Silent automatic FOLLOW_UP turns (which never played an ON cue) cancel silently;
-         * explicit wake_word, barge_in, and tap_to_talk turns always confirm microphone close. */
-        /* Every visible LISTEN closes audibly, including an automatic follow-up that heard no words. */
         fx->play_listen_end_earcon = g_presence.state == NEARIC_PRESENCE_LISTEN;
         /* A late cancellation acknowledgement must not silence the watchdog cue. */
         fx->stop_player = !fx->play_listen_end_earcon && g_presence.state != NEARIC_PRESENCE_SLEEP;
@@ -1114,7 +1123,8 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         break;
 
     case NEARIC_VOICE_SERVER_PLAYBACK_DUCK:
-        if (nearic_presence_on_duck(&g_presence, ev.playback_stream_id, ev.gain_permille, ev.hold_ms, now_ms)) {
+        if (!g_soft_barge.active &&
+            nearic_presence_on_duck(&g_presence, ev.playback_stream_id, ev.gain_permille, ev.hold_ms, now_ms)) {
             fx->set_duck_permille = g_presence.duck_gain_permille;
         }
         break;
@@ -1134,7 +1144,7 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
             }
             if (g_presence.state == NEARIC_PRESENCE_SPEAK) {
                 if (g_soft_barge.active) {
-                    promote_soft_barge_to_listen_locked(now_ms);
+                    promote_soft_barge_to_listen_locked(now_ms, false);
                 } else {
                     clear_soft_barge_locked(false);
                     nearic_presence_enter(&g_presence, NEARIC_PRESENCE_WORK, now_ms);
@@ -1397,7 +1407,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
                 xSemaphoreTake(voice_lock, portMAX_DELAY);
                 handle_server_json_locked(text_reassembly, &fx);
                 /* Queue before unlocking so a new turn cannot be replaced by a stale cue. */
-                if (fx.play_listen_end_earcon) nearic_audio_player_play_listen_end_earcon();
+                if (fx.play_listen_end_earcon) cue_listen_end_locked();
                 xSemaphoreGive(voice_lock);
                 apply_server_json_effects(&fx);
             }
@@ -1642,7 +1652,7 @@ static void voice_control_worker(void *arg)
             document_work_pending = false;
             enqueue_tx_json_owned(nearic_voice_wire_encode_turn_audio_end(g_presence.turn.turn_id));
             report_turn_end_locked(false);
-            nearic_audio_player_play_listen_end_earcon();
+            cue_listen_end_locked();
         }
         if (act.watchdog_timed_out) {
             purge_unsent_tx_pcm();
@@ -1650,7 +1660,7 @@ static void voice_control_worker(void *arg)
             enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_presence.turn.turn_id));
             report_turn_end_locked(true);
             nearic_audio_player_stop();
-            if (was_listening) nearic_audio_player_play_listen_end_earcon();
+            if (was_listening) cue_listen_end_locked();
         }
         if (act.trigger_wait_cue) {
             queue_wait_clip_locked("hmm_soft_01");
@@ -1679,7 +1689,7 @@ static void voice_control_worker(void *arg)
                  * so it must not surface as a visible LISTEN with an already half-spent silence timer. */
                 if (had_soft_barge && g_soft_barge.heard) {
                     /* The person is already talking: keep the capture as a visible LISTEN turn. */
-                    promote_soft_barge_to_listen_locked(now_ms);
+                    promote_soft_barge_to_listen_locked(now_ms, false);
                 } else if (had_soft_barge) {
                     discard_soft_barge_locked(now_ms);
                 }
@@ -1940,7 +1950,7 @@ bool nearic_voice_stream_client_tap_to_talk(void)
             document_work_pending = false;
             enqueue_tx_json_owned(nearic_voice_wire_encode_turn_audio_end(g_presence.turn.turn_id));
             report_turn_end_locked(false);
-            nearic_audio_player_play_listen_end_earcon();
+            cue_listen_end_locked();
         } else if (stopped) {
             if (g_soft_barge.active && g_soft_barge.turn_id[0] != '\0') {
                 enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_soft_barge.turn_id));
@@ -1973,6 +1983,7 @@ bool nearic_voice_stream_client_cancel_turn(void)
         char prev_turn_id[37];
         memcpy(prev_turn_id, g_presence.turn.turn_id, sizeof(prev_turn_id));
         const bool was_cued_listen = g_presence.state == NEARIC_PRESENCE_LISTEN &&
+            !g_presence.turn.soft_barge &&
             g_presence.turn.trigger_source != NEARIC_VOICE_TRIGGER_FOLLOW_UP;
         const bool send_cancel = nearic_presence_cancel_turn(&g_presence);
         cancelled = true;

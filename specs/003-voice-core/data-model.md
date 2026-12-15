@@ -50,6 +50,7 @@
 | Поле (`Entity.field`) | Тип | Ограничения и правила валидации |
 |---|---|---|
 | `VoiceTurnState.turnId` | `char[37]` | Обязательный идентификатор хода (`UUIDv4` или монотонный токен сессии `1..36` ASCII-символов). |
+| `VoiceTurnState.softBarge` | `bool` | Локальный признак перехода из фонового захвата в `listen` без срабатывания споттера. Закрытие микрофона проходит без сигнала. |
 | `VoiceTurnState.triggerSource` | `enum` | Источник старта хода: `wake_word`, `follow_up`, `tap_to_talk`, `barge_in`. |
 | `VoiceTurnState.prerollMs` | `uint16_t` | Фактическая длительность звука до кадра активации включительно. При заполненном кольце передаётся 500 мс, при неполном — доступные кадры по 20 мс. Кадры после точки активации относятся к живому потоку. |
 | `VoiceTurnState.txSeq` | `uint32_t` | Монотонно возрастающий номер исходящего `20 мс` аудио-кадра внутри хода (`0..UINT32_MAX`). |
@@ -88,12 +89,12 @@ stateDiagram-v2
     work --> work: "Таймер waitCueDelayMs -> локальный WaitingClip"
     work --> listen: "Встречная реплика / tap_to_talk"
     work --> offline: "Обрыв WSS"
-    speak --> speak: "Короткое поддакивание -> duckGainPermille 280..1000"
+    speak --> speak: "Короткое поддакивание без изменения громкости"
     speak --> speak: "Фоновый barge_in или его отмена без остановки звука"
     speak --> listen: "spotter_hit либо playback.stop при фоновом захвате"
     speak --> listen: "Ответ доигран, получено voice.turn.heard для фонового хода"
-    speak --> work: "EOU фонового хода + listen_end"
-    listen --> sleep: "Отмена после playback.stop + listen_end"
+    speak --> work: "EOU фонового хода без сигнала"
+    listen --> sleep: "Отмена мягкого перебивания после playback.stop без сигнала"
     speak --> work: "Промежуточный поток доигран без подтверждённой речи (при document_work включаются клавиши)"
     speak --> follow_up: "Финальный поток доигран без подтверждённой речи, полное окно при включённом микрофоне"
     speak --> offline: "Обрыв WSS"
