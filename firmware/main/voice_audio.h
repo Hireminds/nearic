@@ -15,8 +15,10 @@
 #define VOICE_SOFT_BARGE_QUIET_REF_RMS 220U    /* Inter-phrase TTS pause or low-volume playback reference */
 #define VOICE_SOFT_BARGE_QUIET_CLEAN_RMS 220U  /* Near-end RMS floor when speaker output is quiet */
 #define VOICE_SOFT_BARGE_QUIET_FRAMES 8U       /* Eight 20 ms frames (160 ms) during inter-phrase TTS pauses */
-#define VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS 480U /* Near-end post-AEC RMS floor during active TTS playback */
-#define VOICE_SOFT_BARGE_MIN_RATIO_PCT 58U     /* clean_rms >= 0.58 * ref_rms (~2x pure BOX-3B speaker echo 0.31x) */
+#define VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS 850U /* Near-end post-AEC RMS floor during active TTS playback */
+#define VOICE_SOFT_BARGE_MIN_RATIO_PCT 78U     /* clean_rms >= 0.78 * held ref (echo residue reached 0.35x live) */
+#define VOICE_REF_ENVELOPE_DECAY_NUM 3U        /* Held speaker level decays to 3/4 per 32 ms block (~390 ms to quiet) */
+#define VOICE_REF_ENVELOPE_DECAY_DEN 4U
 #define VOICE_SOFT_BARGE_ACTIVE_FRAMES 9U      /* Nine 20 ms frames (180 ms) of double-talk voice energy */
 #define VOICE_SOFT_BARGE_COOLDOWN_MS 1200U     /* Holdoff after a server-cancelled soft barge-in attempt */
 
@@ -184,6 +186,13 @@ static inline uint16_t nearic_voice_followup_speech_step(uint16_t streak,
     }
     if (grace_used != NULL) *grace_used = false;
     return 0;
+}
+
+/* Peak-hold speaker reference level with exponential decay, updated once per DMA block. */
+static inline uint32_t nearic_voice_ref_envelope_step(uint32_t envelope, uint32_t block_rms)
+{
+    const uint32_t decayed = (uint32_t)(((uint64_t)envelope * VOICE_REF_ENVELOPE_DECAY_NUM) / VOICE_REF_ENVELOPE_DECAY_DEN);
+    return block_rms > decayed ? block_rms : decayed;
 }
 
 /* Advances background soft barge-in streak during SPEAK only when post-AEC voice energy clearly

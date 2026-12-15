@@ -491,6 +491,18 @@ static void start_soft_barge_locked(const char turn_id[37])
     }
 }
 
+/* Drops an unconfirmed background barge-in probe and asks Nearic Service to forget its audio. */
+static void discard_soft_barge_locked(uint64_t now_ms)
+{
+    if (!g_soft_barge.active) return;
+    purge_unsent_tx_pcm();
+    if (g_soft_barge.turn_id[0] != '\0') {
+        enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_soft_barge.turn_id));
+    }
+    clear_soft_barge_locked(false);
+    g_soft_barge.cooldown_until_ms = now_ms + VOICE_SOFT_BARGE_COOLDOWN_MS;
+}
+
 static void promote_soft_barge_to_listen_locked(uint64_t now_ms)
 {
     if (!g_soft_barge.active) {
@@ -786,7 +798,10 @@ static void on_duplex_frame(const int16_t clean_pcm_320[320],
             }
         } else if (!g_soft_barge.active &&
                    g_presence.wss_connected &&
+                   g_presence.turn.playback_is_final &&
                    g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
+            /* Short wait reactions and lead-ins are only interrupted by the wake word: their own sound is
+             * the most common source of a false voice barge-in. */
             const uint64_t now_ms = now_monotonic_ms();
             const bool in_cooldown = now_ms < g_soft_barge.cooldown_until_ms;
             if (nearic_voice_soft_barge_step(
@@ -1539,6 +1554,12 @@ static void voice_control_worker(void *arg)
         const bool was_listening = g_presence.state == NEARIC_PRESENCE_LISTEN;
         nearic_presence_tick(&g_presence, now_ms, &act);
 
+        if (act.listen_cap_reached) {
+            document_work_pending = false;
+            enqueue_tx_json_owned(nearic_voice_wire_encode_turn_audio_end(g_presence.turn.turn_id));
+            report_turn_end_locked(false);
+            nearic_audio_player_play_listen_end_earcon();
+        }
         if (act.watchdog_timed_out) {
             purge_unsent_tx_pcm();
             reset_downlink_locked();
@@ -1570,25 +1591,23 @@ static void voice_control_worker(void *arg)
                 (void)nearic_presence_on_playback_finished(&g_presence, current_stream_id, final_ms, now_ms);
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(current_stream_id, final_ms, true));
                 if (finished_was_final) report_turn_end_locked(true);
-                if (had_soft_barge) {
-                    promote_soft_barge_to_listen_locked(now_ms);
-                } else {
-                    clear_soft_barge_locked(false);
-                    if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
-                        start_document_work_locked();
-                    } else if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
-                        nearic_audio_duplex_reset_playback_ref();
-                        nearic_voice_preroll_reset(&g_preroll);
-                        if (nearic_audio_volume_is_hw_muted()) {
-                            g_presence.follow_up_deadline_ms = 0;
-                            g_presence.state = NEARIC_PRESENCE_SLEEP;
-                            g_presence.ota_locked = false;
-                        } else {
-                            g_presence.state_entered_ms = now_ms;
-                        }
-                        followup_vad_streak = 0;
-                        followup_vad_grace_used = false;
+                /* Nearic Service never confirmed speech in the background probe while the reply was playing,
+                 * so it must not surface as a visible LISTEN with an already half-spent silence timer. */
+                if (had_soft_barge) discard_soft_barge_locked(now_ms);
+                if (start_keyboard && g_presence.state == NEARIC_PRESENCE_WORK) {
+                    start_document_work_locked();
+                } else if (g_presence.state == NEARIC_PRESENCE_FOLLOW_UP) {
+                    nearic_audio_duplex_reset_playback_ref();
+                    nearic_voice_preroll_reset(&g_preroll);
+                    if (nearic_audio_volume_is_hw_muted()) {
+                        g_presence.follow_up_deadline_ms = 0;
+                        g_presence.state = NEARIC_PRESENCE_SLEEP;
+                        g_presence.ota_locked = false;
+                    } else {
+                        g_presence.state_entered_ms = now_ms;
                     }
+                    followup_vad_streak = 0;
+                    followup_vad_grace_used = false;
                 }
             } else if (now_ms >= last_progress_sent_ms + VOICE_PROGRESS_REPORT_MS) {
                 last_progress_sent_ms = now_ms;

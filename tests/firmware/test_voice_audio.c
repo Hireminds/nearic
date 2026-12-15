@@ -211,25 +211,32 @@ static void test_soft_barge_double_talk(void)
     uint16_t streak = 0;
     bool grace = false;
 
-    /* Pure BOX-3B loudspeaker echo during TTS (ref_rms = 3631, clean_rms = 1135 -> 0.31x < 0.58x) never triggers. */
+    /* Pure BOX-3B loudspeaker echo during TTS (ref_rms = 3631, clean_rms = 1135 -> 0.31x < 0.78x) never triggers. */
     for (unsigned f = 0; f < 25; ++f) {
         assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 1135, 3631, false));
         assert(streak == 0);
     }
 
-    /* Near-end double-talk (clean_rms = 2200 vs ref_rms = 3600 -> 0.61x >= 0.58x) triggers in 9 frames,
+    /* Live echo residue at high volume (held ref 7374, clean 2568 -> 0.35x) and the old 0.61x margin never trigger. */
+    for (unsigned f = 0; f < 25; ++f) {
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2568, 7374, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+        assert(streak == 0);
+    }
+
+    /* Near-end double-talk (clean_rms = 2900 vs ref_rms = 3600 -> 0.81x >= 0.78x) triggers in 9 frames,
      * bridging a single 20 ms stop-consonant dip once streak >= 3. */
     for (unsigned f = 0; f < 4; ++f) {
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2900, 3600, false));
     }
     assert(streak == 4 && !grace);
     assert(!nearic_voice_soft_barge_step(&streak, &grace, true, false, false, 900, 3600, false));
     assert(streak == 4 && grace);
     for (unsigned f = 0; f < 4; ++f) {
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2900, 3600, false));
     }
     assert(streak == 8);
-    assert(nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2200, 3600, false));
+    assert(nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2900, 3600, false));
     assert(streak == VOICE_SOFT_BARGE_ACTIVE_FRAMES);
 
     /* Cooldown and Hardware Mute both reset and block soft barge-in immediately. */
@@ -243,6 +250,21 @@ static void test_soft_barge_double_talk(void)
         const bool hit = nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 260, 120, false);
         assert(hit == (f == VOICE_SOFT_BARGE_QUIET_FRAMES));
     }
+}
+
+static void test_ref_envelope(void)
+{
+    /* A loud vowel followed by a short inter-word gap keeps the held speaker level high, so the lagging
+     * echo tail is still compared against a loud reference instead of the quiet-pause floor. */
+    uint32_t env = nearic_voice_ref_envelope_step(0, 7374);
+    assert(env == 7374);
+    for (unsigned b = 0; b < 4; ++b) env = nearic_voice_ref_envelope_step(env, 0); /* 128 ms gap */
+    assert(env >= 2300 && env >= VOICE_SOFT_BARGE_QUIET_REF_RMS);
+    /* A genuine pause of about 400 ms decays to the quiet floor. */
+    for (unsigned b = 0; b < 9; ++b) env = nearic_voice_ref_envelope_step(env, 0);
+    assert(env < VOICE_SOFT_BARGE_QUIET_REF_RMS);
+    /* Louder blocks are followed at once. */
+    assert(nearic_voice_ref_envelope_step(500, 3000) == 3000);
 }
 
 static void test_tx(void)
@@ -265,6 +287,7 @@ int main(void)
     test_playback();
     test_followup_echo_holdoff();
     test_soft_barge_double_talk();
+    test_ref_envelope();
     test_tx();
     return 0;
 }

@@ -33,9 +33,9 @@ static int feed(esp_afe_sr_data_t *data, const int16_t *pcm)
     assert(data == &config);
     if (block <= 3) assert(pcm[1] == 123); /* Firmware never zeroes valid ADC samples on GPIO1 level. */
     if (block == 7) assert(pcm[0] == 800 && nearic_audio_duplex_get_ref_rms() == 800); /* Prove hardware MIC3. */
-    if (block == 8) assert(pcm[0] == 0 && nearic_audio_duplex_get_ref_rms() == 0);     /* Proven, so no immediate earcon substitution. */
+    if (block == 8) assert(pcm[0] == 0 && nearic_audio_duplex_get_ref_rms() == 600);   /* Proven, so no immediate earcon substitution; held level decays. */
     if (block == 32) assert(pcm[0] == 500 && nearic_audio_duplex_get_ref_rms() == 500); /* Software ref can't mask the raw zero streak. */
-    if (block == 33) assert(pcm[0] == 0 && nearic_audio_duplex_get_ref_rms() == 0);     /* Successful recovery reset silent_blocks. */
+    if (block == 33) assert(pcm[0] == 0 && nearic_audio_duplex_get_ref_rms() == 375);   /* Successful recovery reset silent_blocks; held level decays. */
     if (block == 34) assert(pcm[0] == 500 && nearic_audio_duplex_get_ref_rms() == 500); /* And mic3_proven, so substitute immediately. */
     return 1;
 }
