@@ -53,6 +53,7 @@ typedef struct {
     uint32_t interrupted_stream_id;
     uint32_t interrupted_at_ms;
     bool playback_is_final;
+    bool soft_barge; /* Promoted from background capture without an explicit wake. */
     nearic_voice_turn_outcome_t outcome;
 } nearic_voice_turn_state_t;
 

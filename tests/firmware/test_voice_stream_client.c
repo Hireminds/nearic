@@ -476,6 +476,83 @@ static void test_listen_end(void)
     expect_cue(NEARIC_EARCON_LISTEN_END);
 }
 
+static void open_soft_barge(const int16_t pcm[320])
+{
+    const unsigned starts = turn_start_count;
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":20}");
+    frame(20, 5, false);
+    stub_ref_rms = 3600;
+    now_ms += VOICE_SOFT_BARGE_COOLDOWN_MS;
+    for (unsigned i = 0; i < VOICE_SOFT_BARGE_ACTIVE_FRAMES; ++i) {
+        on_frame(pcm, true, 2900, NULL);
+    }
+    tick();
+    assert(turn_start_count == starts + 1 && !last_turn_start_has_interrupted);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(20));
+}
+
+static void test_soft_barge_cues(const int16_t pcm[320])
+{
+    /* A stale acknowledgement must not discard this probe or its promoted turn. */
+    open_soft_barge(pcm);
+    json("{\"type\":\"voice.turn.cancelled\",\"turnId\":\"previous\"}");
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(20));
+    json("{\"type\":\"voice.playback.stop\",\"playbackStreamId\":20,\"reason\":\"barge_in\"}");
+    drain();
+    assert(!cue_samples && state() == NEARIC_PRESENCE_LISTEN);
+    json("{\"type\":\"voice.turn.cancelled\",\"turnId\":\"previous\"}");
+    json("{\"type\":\"voice.turn.eou\",\"turnId\":\"previous\"}");
+    assert(state() == NEARIC_PRESENCE_LISTEN);
+    json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"empty_cancelled\"}");
+    drain();
+    assert(!cue_samples && state() == NEARIC_PRESENCE_SLEEP);
+
+    /* EOU can reach the device before playback.stop. */
+    open_soft_barge(pcm);
+    json("{\"type\":\"voice.turn.eou\"}");
+    drain();
+    assert(!cue_samples && state() == NEARIC_PRESENCE_WORK);
+    assert(nearic_voice_stream_client_cancel_turn());
+
+    /* A manual close keeps the same cue policy as the soft voice start. */
+    open_soft_barge(pcm);
+    json("{\"type\":\"voice.playback.stop\",\"playbackStreamId\":20}");
+    assert(nearic_voice_stream_client_tap_to_talk());
+    drain();
+    assert(!cue_samples && state() == NEARIC_PRESENCE_WORK);
+    assert(nearic_voice_stream_client_cancel_turn());
+    open_soft_barge(pcm);
+    json("{\"type\":\"voice.playback.stop\",\"playbackStreamId\":20}");
+    assert(nearic_voice_stream_client_cancel_turn());
+    drain();
+    assert(!cue_samples && state() == NEARIC_PRESENCE_SLEEP);
+
+    /* A hard wake takes over the probe without opening a new turn. */
+    open_soft_barge(pcm);
+    const unsigned starts = turn_start_count;
+    spotter_matches = true;
+    on_frame(pcm, true, 2900, NULL);
+    spotter_matches = false;
+    tick();
+    assert(turn_start_count == starts && state() == NEARIC_PRESENCE_LISTEN);
+    expect_cue(NEARIC_EARCON_LISTEN);
+    json("{\"type\":\"voice.turn.cancelled\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+
+    /* Legacy duck requests during a probe keep the answer at its original level. */
+    open_soft_barge(pcm);
+    json("{\"type\":\"voice.playback.duck\",\"playbackStreamId\":20,\"gainPermille\":280,\"holdMs\":450}");
+    json("{\"type\":\"voice.turn.cancelled\"}");
+    frame(20, 6, true);
+    drain();
+    assert(written >= cue_samples + 640 && nearic_audio_player_get_played_ms(NULL) == 40);
+    for (size_t i = 0; i < 640; ++i) {
+        assert(output[cue_samples + i] == (i < 320 ? 0x505 : 0x606));
+    }
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+}
+
 static void test_document_work(bool after_eof)
 {
     const unsigned finished_before = lead_ins_finished;
@@ -761,7 +838,8 @@ int main(int argc, char **argv)
     char eou_soft_msg[128];
     snprintf(eou_soft_msg, sizeof(eou_soft_msg), "{\"type\":\"voice.turn.eou\",\"turnId\":\"%s\"}", last_turn_start_id);
     json(eou_soft_msg);
-    expect_cue(NEARIC_EARCON_LISTEN_END);
+    drain();
+    assert(!cue_samples);
     assert(state() == NEARIC_PRESENCE_WORK);
     assert(nearic_voice_stream_client_cancel_turn());
     drain();
@@ -813,10 +891,13 @@ int main(int argc, char **argv)
     char eou_heard_msg[128];
     snprintf(eou_heard_msg, sizeof(eou_heard_msg), "{\"type\":\"voice.turn.eou\",\"turnId\":\"%s\"}", last_turn_start_id);
     json(eou_heard_msg);
-    expect_cue(NEARIC_EARCON_LISTEN_END);
+    drain();
+    assert(!cue_samples);
     assert(state() == NEARIC_PRESENCE_WORK);
     assert(nearic_voice_stream_client_cancel_turn());
     drain();
+
+    test_soft_barge_cues(double_talk);
 
     /* Short system cues (cue=true) never open a voice barge-in at all. */
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":17,\"final\":false,\"cue\":true}");
