@@ -468,7 +468,12 @@ static void audio_worker(void *arg)
                 }
                 continue;
             }
-            if (clip == CLIP_NONE) break;
+            if (clip == CLIP_NONE) {
+                /* Flush any lagged software AEC reference tail once playback drains to idle
+                 * so post-playback silence never synthesizes phantom -W*sw_ref speech in AFE. */
+                nearic_audio_duplex_reset_playback_ref();
+                break;
+            }
             if (speaker == NULL) {
                 free(buf);
                 continue;
