@@ -419,6 +419,63 @@ static void parse_desired_wake(const cJSON *obj, nearic_voice_desired_wake_t *ou
     out->present = true;
 }
 
+static void parse_desired_hero(const cJSON *obj, nearic_hero_desired_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!cJSON_IsObject(obj)) {
+        return;
+    }
+    copy_json_str(obj, "heroId", out->hero_id, sizeof(out->hero_id));
+    copy_json_str(obj, "displayName", out->display_name, sizeof(out->display_name));
+    copy_json_str(obj, "version", out->version, sizeof(out->version));
+    copy_json_str(obj, "downloadPath", out->download_path, sizeof(out->download_path));
+    const char *sha_str = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, "sha256"));
+    const cJSON *sz = cJSON_GetObjectItemCaseSensitive(obj, "sizeBytes");
+    const cJSON *builtin = cJSON_GetObjectItemCaseSensitive(obj, "isBuiltinFallback");
+    if (!nearic_hero_valid_id(out->hero_id) ||
+        !nearic_hero_valid_version(out->version) ||
+        out->download_path[0] != '/' ||
+        !nearic_hero_decode_sha256_hex(sha_str, out->sha256) ||
+        !cJSON_IsNumber(sz) ||
+        sz->valuedouble < (double)NEARIC_HERO_MIN_PACK_BYTES ||
+        sz->valuedouble > (double)NEARIC_HERO_MAX_PACK_BYTES) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    out->size_bytes = (uint32_t)sz->valuedouble;
+    out->is_builtin_fallback = cJSON_IsTrue(builtin);
+    out->present = true;
+}
+
+char *nearic_voice_wire_encode_hero_status(const nearic_hero_active_report_t *report)
+{
+    if (report == NULL || !nearic_hero_valid_id(report->hero_id) ||
+        !nearic_hero_valid_version(report->version)) {
+        return NULL;
+    }
+    char sha_hex[65];
+    nearic_hero_encode_sha256_hex(report->sha256, sha_hex);
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    const bool err_ok = (report->error_code[0] != '\0' && nearic_hero_valid_error_code(report->error_code))
+        ? (cJSON_AddStringToObject(root, "errorCode", report->error_code) != NULL)
+        : (cJSON_AddNullToObject(root, "errorCode") != NULL);
+    if (!cJSON_AddStringToObject(root, "type", "hero.status") ||
+        !cJSON_AddStringToObject(root, "heroId", report->hero_id) ||
+        !cJSON_AddStringToObject(root, "version", report->version) ||
+        !cJSON_AddStringToObject(root, "sha256", sha_hex) ||
+        !cJSON_AddStringToObject(root, "status", nearic_hero_sync_status_str(report->sync_status)) ||
+        !err_ok) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return json;
+}
+
 bool nearic_voice_wire_parse_server_event(const char *json_text,
                                           nearic_voice_server_event_t *out_event)
 {
@@ -492,6 +549,9 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
     } else if (strcmp(type, "voice.wake_word.assign") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_WAKE_ASSIGN;
         parse_desired_wake(cJSON_GetObjectItemCaseSensitive(root, "desiredWakeWord"), &out_event->desired_wake);
+    } else if (strcmp(type, "hero.assign") == 0) {
+        out_event->kind = NEARIC_VOICE_SERVER_HERO_ASSIGN;
+        parse_desired_hero(cJSON_GetObjectItemCaseSensitive(root, "desiredHero"), &out_event->desired_hero);
     } else if (strcmp(type, "voice.turn.eou") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_TURN_EOU;
     } else if (strcmp(type, "voice.turn.wait_cue") == 0 || strcmp(type, "voice.wait.cue") == 0) {

@@ -19,6 +19,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "hero_store.h"
+#include "service_runtime.h"
 #include "voice_audio.h"
 #include "voice_preroll.h"
 #include "voice_tx_stats.h"
@@ -645,6 +647,9 @@ typedef struct {
     uint32_t end_stream_token;
     uint32_t begin_voice_stream_id;
     uint16_t set_duck_permille;
+    bool has_desired_hero;
+    bool hero_voice_busy;
+    nearic_hero_desired_t desired_hero;
 } server_json_effects_t;
 
 static void select_server_turn_locked(const nearic_voice_server_event_t *ev)
@@ -695,6 +700,12 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         if (wake_dl_task != NULL) {
             xTaskNotifyGive(wake_dl_task);
         }
+    }
+
+    if (ev.desired_hero.present) {
+        fx->has_desired_hero = true;
+        fx->hero_voice_busy = g_presence.ota_locked;
+        fx->desired_hero = ev.desired_hero;
     }
 
     switch (ev.kind) {
@@ -838,6 +849,10 @@ static void apply_server_json_effects(const server_json_effects_t *fx)
     }
     if (fx->play_error_chime) {
         nearic_audio_player_play_chime(NEARIC_CHIME_ALERT);
+    }
+    if (fx->has_desired_hero) {
+        nearic_hero_runtime_set_desired(&fx->desired_hero, fx->hero_voice_busy);
+        nearic_service_runtime_wake();
     }
 }
 
@@ -1633,4 +1648,17 @@ bool nearic_voice_presence_ota_locked(void)
     const bool locked = g_presence.ota_locked;
     xSemaphoreGive(voice_lock);
     return locked;
+}
+
+void nearic_voice_stream_client_notify_hero_status(const nearic_hero_active_report_t *report)
+{
+    if (report == NULL || !atomic_load(&voice_available) || voice_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (g_presence.wss_connected) {
+        char *msg = nearic_voice_wire_encode_hero_status(report);
+        enqueue_tx_json_owned(msg);
+    }
+    xSemaphoreGive(voice_lock);
 }

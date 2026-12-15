@@ -34,14 +34,17 @@ jobs:
             -lm -o "$RUNNER_TEMP/nearic-registration-test"
           "$RUNNER_TEMP/nearic-registration-test"
           cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_runtime.c \
-            firmware/main/service_runtime.c firmware/main/service_status.c \
+            firmware/main/service_runtime.c firmware/main/service_status.c firmware/main/hero_pack.c \
             "${sources[@]}" -lm -o "$RUNNER_TEMP/nearic-service-runtime-test"
           "$RUNNER_TEMP/nearic-service-runtime-test"
           cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_service_sync.c \
             firmware/main/service_sync.c firmware/main/volume_state.c firmware/main/volume_wire.c \
-            firmware/main/demo_wire.c "${sources[@]}" \
+            firmware/main/demo_wire.c firmware/main/hero_pack.c "${sources[@]}" \
             -lm -o "$RUNNER_TEMP/nearic-service-sync-test"
           "$RUNNER_TEMP/nearic-service-sync-test"
+          cc "${flags[@]}" tests/firmware/test_hero_pack.c firmware/main/hero_pack.c \
+            -o "$RUNNER_TEMP/nearic-hero-pack-test"
+          "$RUNNER_TEMP/nearic-hero-pack-test"
           cc "${flags[@]}" tests/firmware/test_demo_wire.c firmware/main/demo_wire.c "$cjson_dir/cJSON.c" \
             -lm -o "$RUNNER_TEMP/nearic-demo-wire-test"
           "$RUNNER_TEMP/nearic-demo-wire-test"
@@ -88,21 +91,25 @@ jobs:
             "$mbedtls_dir/library/libmbedcrypto.a" -o "$RUNNER_TEMP/nearic-wake-word-store-test"
           "$RUNNER_TEMP/nearic-wake-word-store-test"
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+            tests/firmware/test_hero_store.c firmware/main/hero_store.c firmware/main/hero_pack.c \
+            "$mbedtls_dir/library/libmbedcrypto.a" -o "$RUNNER_TEMP/nearic-hero-store-test"
+          "$RUNNER_TEMP/nearic-hero-store-test"
+          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
             tests/firmware/test_voice_stream_wire.c firmware/main/voice_stream_wire.c \
-            firmware/main/wake_word_store.c "$cjson_dir/cJSON.c" \
+            firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-wire-test"
           "$RUNNER_TEMP/nearic-voice-stream-wire-test"
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
             tests/firmware/test_voice_presence.c firmware/main/voice_presence.c \
             firmware/main/voice_waiting_clips.c firmware/main/voice_stream_wire.c \
-            firmware/main/wake_word_store.c "$cjson_dir/cJSON.c" \
+            firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-presence-test"
           "$RUNNER_TEMP/nearic-voice-presence-test"
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
             tests/firmware/test_voice_stream_client.c firmware/main/voice_stream_client.c \
             firmware/main/voice_presence.c firmware/main/voice_preroll.c firmware/main/voice_waiting_clips.c \
             firmware/main/audio_player.c firmware/main/voice_earcon.c firmware/main/voice_stream_wire.c \
-            firmware/main/wake_word_store.c "$cjson_dir/cJSON.c" \
+            firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-client-test"
           "$RUNNER_TEMP/nearic-voice-stream-client-test"
           "$RUNNER_TEMP/nearic-voice-stream-client-test" --fail-psram

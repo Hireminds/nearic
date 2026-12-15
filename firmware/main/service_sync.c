@@ -83,8 +83,70 @@ static cJSON *make_voice_init_status(const nearic_voice_sync_status_t *st)
     return json;
 }
 
+static cJSON *make_active_hero(const nearic_hero_active_report_t *hero)
+{
+    if (hero == NULL || !nearic_hero_valid_id(hero->hero_id) ||
+        !nearic_hero_valid_version(hero->version)) {
+        return NULL;
+    }
+    char sha[NEARIC_HERO_SHA256_BYTES * 2U + 1U];
+    nearic_hero_encode_sha256_hex(hero->sha256, sha);
+    cJSON *json = cJSON_CreateObject();
+    if (json == NULL) {
+        return NULL;
+    }
+    const bool err_ok = (hero->error_code[0] != '\0' && nearic_hero_valid_error_code(hero->error_code))
+        ? (cJSON_AddStringToObject(json, "errorCode", hero->error_code) != NULL)
+        : (cJSON_AddNullToObject(json, "errorCode") != NULL);
+    if (!cJSON_AddStringToObject(json, "heroId", hero->hero_id) ||
+        !cJSON_AddStringToObject(json, "version", hero->version) ||
+        !cJSON_AddStringToObject(json, "sha256", sha) ||
+        !cJSON_AddStringToObject(json, "status", nearic_hero_sync_status_str(hero->sync_status)) ||
+        !err_ok) {
+        cJSON_Delete(json);
+        return NULL;
+    }
+    return json;
+}
+
+static void parse_desired_hero(const cJSON *obj, nearic_hero_desired_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!cJSON_IsObject(obj)) {
+        return;
+    }
+    const char *hero_id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, "heroId"));
+    const char *display_name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, "displayName"));
+    const char *version = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, "version"));
+    const char *sha_str = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, "sha256"));
+    const char *download_path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, "downloadPath"));
+    const cJSON *sz = cJSON_GetObjectItemCaseSensitive(obj, "sizeBytes");
+    const cJSON *builtin = cJSON_GetObjectItemCaseSensitive(obj, "isBuiltinFallback");
+
+    if (!nearic_hero_valid_id(hero_id) ||
+        !nearic_hero_valid_version(version) ||
+        !nearic_hero_decode_sha256_hex(sha_str, out->sha256) ||
+        download_path == NULL || download_path[0] != '/' ||
+        strlen(download_path) >= sizeof(out->download_path) ||
+        !cJSON_IsNumber(sz) ||
+        sz->valuedouble < (double)NEARIC_HERO_MIN_PACK_BYTES ||
+        sz->valuedouble > (double)NEARIC_HERO_MAX_PACK_BYTES) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    strncpy(out->hero_id, hero_id, sizeof(out->hero_id) - 1U);
+    if (display_name != NULL) {
+        strncpy(out->display_name, display_name, sizeof(out->display_name) - 1U);
+    }
+    strncpy(out->version, version, sizeof(out->version) - 1U);
+    strncpy(out->download_path, download_path, sizeof(out->download_path) - 1U);
+    out->size_bytes = (uint32_t)sz->valuedouble;
+    out->is_builtin_fallback = cJSON_IsTrue(builtin);
+    out->present = true;
+}
+
 static char *make_request(const nearic_service_sync_input_t *input, const rollback_report_t *report,
-                          bool include_voice_init_status)
+                          bool include_optional_reports)
 {
     cJSON *json = cJSON_CreateObject();
     char *body = NULL;
@@ -103,7 +165,9 @@ static char *make_request(const nearic_service_sync_input_t *input, const rollba
          add_json(json, "demoAnswer", nearic_demo_encode_answer(input->demo_answer))) &&
         (input->active_wake_word == NULL ||
          add_json(json, "activeWakeWord", make_active_wake(input->active_wake_word))) &&
-        (!include_voice_init_status || input->voice_init_status == NULL ||
+        (!include_optional_reports || input->active_hero == NULL ||
+         add_json(json, "activeHero", make_active_hero(input->active_hero))) &&
+        (!include_optional_reports || input->voice_init_status == NULL ||
          add_json(json, "voiceInitStatus", make_voice_init_status(input->voice_init_status))) &&
         (input->demo_wait_ms == 0 ||
          (cJSON_AddNumberToObject(json, "demoRevision", input->demo_revision) &&
@@ -134,6 +198,7 @@ static esp_err_t post_sync(const nearic_update_endpoint_t *endpoint, const char 
     if (output->registration.phase >= NEARIC_REGISTRATION_REGISTERED) {
         output->volume_available = nearic_volume_parse_snapshot(json, &output->volume);
         nearic_demo_parse_snapshot(json, &output->demo_state);
+        parse_desired_hero(cJSON_GetObjectItemCaseSensitive(json, "desiredHero"), &output->desired_hero);
     }
     return ESP_OK;
 }
@@ -270,7 +335,7 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
     }
     esp_err_t error = post_sync(endpoint, body, report.pending ? report.reason : NULL, output);
     cJSON_free(body);
-    if (output->http_status == 400 && input->voice_init_status != NULL) {
+    if (output->http_status == 400 && (input->voice_init_status != NULL || input->active_hero != NULL)) {
         char *fallback_body = make_request(input, &report, false);
         if (fallback_body != NULL) {
             *output = (nearic_service_sync_output_t){0};

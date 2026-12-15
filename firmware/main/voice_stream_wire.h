@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "hero_pack.h"
 #include "wake_word_store.h"
 
 #define NEARIC_VOICE_WIRE_HEADER_BYTES 8U
@@ -84,6 +85,7 @@ typedef enum {
     NEARIC_VOICE_SERVER_UNKNOWN = 0,
     NEARIC_VOICE_SERVER_READY,
     NEARIC_VOICE_SERVER_WAKE_ASSIGN,
+    NEARIC_VOICE_SERVER_HERO_ASSIGN,
     NEARIC_VOICE_SERVER_TURN_EOU,
     NEARIC_VOICE_SERVER_TURN_WAIT_CUE,
     NEARIC_VOICE_SERVER_TURN_DOCUMENT_WORK,
@@ -113,6 +115,7 @@ typedef struct {
     char clip_id[24];
     char reason[48];
     nearic_voice_desired_wake_t desired_wake;
+    nearic_hero_desired_t desired_hero;
     bool has_spotter_diag;
     bool spotter_diag_enabled;
     uint16_t spotter_diag_ttl_sec;
@@ -164,6 +167,7 @@ char *nearic_voice_wire_encode_playback_progress(uint32_t playback_stream_id,
                                                  bool finished);
 
 char *nearic_voice_wire_encode_wake_word_activated(const nearic_wake_word_model_t *active_wake);
+char *nearic_voice_wire_encode_hero_status(const nearic_hero_active_report_t *report);
 
 /* Parse inbound Service -> BOX JSON control event. */
 bool nearic_voice_wire_parse_server_event(const char *json_text,

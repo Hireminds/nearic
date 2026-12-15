@@ -4,9 +4,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "hero_pack.h"
+
 #define NEARIC_HERO_W 164
 #define NEARIC_HERO_H 147
 #define NEARIC_HERO_PIXELS (164 * 147)
+#define NEARIC_HERO_EXPLORER_CROP_X 10
+#define NEARIC_HERO_EXPLORER_CROP_Y 4
 
 typedef enum {
     NEARIC_CLIP_SLEEP = 0,
@@ -34,3 +38,6 @@ typedef struct {
 } nearic_hero_clip_t;
 
 const nearic_hero_clip_t *nearic_hero_clip_get(nearic_hero_clip_id_t id);
+
+/* Built-in Polar Explorer fallback pack expressed in the unified NHP1 view model. */
+const nearic_hero_pack_view_t *nearic_hero_builtin_explorer_pack(void);

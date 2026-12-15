@@ -16,6 +16,8 @@
 #include "esp_websocket_client.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "hero_store.h"
+#include "service_runtime.h"
 #include "voice_earcon.h"
 #include "voice_stream_client.h"
 #include "wake_spotter.h"
@@ -55,6 +57,8 @@ static nearic_audio_duplex_frame_cb_t on_frame;
 static jmp_buf idle;
 static bool notified, tx_notified, fail_psram, hw_muted = true;
 static unsigned boot_count, turn_end_count, spotter_attempt_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
+static unsigned hero_assign_count, hero_status_sent_count, service_wake_count;
+static char last_assigned_hero[32];
 static bool spotter_matches = true;
 static bool last_spotter_speaker_active;
 static nearic_spotter_attempt_t stub_attempt;
@@ -168,8 +172,24 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "playedMs")) == 40);
         ++lead_ins_finished;
     }
+    if (!strcmp(type, "hero.status")) {
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "heroId")), "gyrobot") == 0);
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "status")), "synced") == 0);
+        ++hero_status_sent_count;
+    }
     cJSON_Delete(message);
     return len;
+}
+void nearic_hero_runtime_set_desired(const nearic_hero_desired_t *desired, bool voice_busy)
+{
+    (void)voice_busy;
+    assert(desired != NULL && desired->present);
+    strncpy(last_assigned_hero, desired->hero_id, sizeof(last_assigned_hero) - 1);
+    ++hero_assign_count;
+}
+void nearic_service_runtime_wake(void)
+{
+    ++service_wake_count;
 }
 void vTaskDelay(TickType_t ticks) { assert(ticks == pdMS_TO_TICKS(50)); longjmp(idle, 1); }
 TickType_t xTaskGetTickCount(void) { return (TickType_t)now_ms; }
@@ -493,6 +513,24 @@ int main(int argc, char **argv)
     tick();
     assert(spotter_attempt_count == 1);
     spotter_matches = true;
+
+    /* Inbound hero.assign routes to hero_store and wakes service_runtime; outbound hero.status transmits over WSS. */
+    json("{\"type\":\"hero.assign\",\"desiredHero\":{\"heroId\":\"gyrobot\",\"displayName\":\"Gyrobot\","
+         "\"version\":\"1.0.0\","
+         "\"sha256\":\"d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca\","
+         "\"sizeBytes\":681454,\"isBuiltinFallback\":false,"
+         "\"downloadPath\":\"/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp\"}}");
+    assert(hero_assign_count == 1 && service_wake_count == 1 && strcmp(last_assigned_hero, "gyrobot") == 0);
+    nearic_hero_active_report_t hero_rep = {
+        .hero_id = "gyrobot",
+        .version = "1.0.0",
+        .sync_status = NEARIC_HERO_SYNC_SYNCED,
+    };
+    assert(nearic_hero_decode_sha256_hex(
+        "d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca", hero_rep.sha256));
+    nearic_voice_stream_client_notify_hero_status(&hero_rep);
+    tick();
+    assert(hero_status_sent_count == 1);
 
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
     assert(state() == NEARIC_PRESENCE_OFFLINE);

@@ -216,5 +216,43 @@ int main(void)
     assert(strstr(sdiag_json, "\"triggered\":false") != NULL);
     free(sdiag_json);
 
+    /* 4. Inbound hero.assign + outbound hero.status round-trip. */
+    assert(nearic_voice_wire_parse_server_event(
+        "{\"type\":\"hero.assign\",\"desiredHero\":{\"heroId\":\"gyrobot\",\"displayName\":\"Gyrobot\","
+        "\"version\":\"1.0.0\","
+        "\"sha256\":\"d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca\","
+        "\"sizeBytes\":681454,\"isBuiltinFallback\":false,"
+        "\"downloadPath\":\"/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp\"}}", &ev));
+    assert(ev.kind == NEARIC_VOICE_SERVER_HERO_ASSIGN);
+    assert(ev.desired_hero.present);
+    assert(strcmp(ev.desired_hero.hero_id, "gyrobot") == 0);
+    assert(ev.desired_hero.size_bytes == 681454U);
+    assert(!ev.desired_hero.is_builtin_fallback);
+
+    assert(nearic_voice_wire_parse_server_event(
+        "{\"type\":\"hero.assign\",\"desiredHero\":{\"heroId\":\"../bad\",\"version\":\"1.0.0\","
+        "\"sha256\":\"d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca\","
+        "\"sizeBytes\":681454,\"downloadPath\":\"/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp\"}}", &ev));
+    assert(ev.kind == NEARIC_VOICE_SERVER_HERO_ASSIGN && !ev.desired_hero.present);
+
+    nearic_hero_active_report_t hrep = {
+        .hero_id = "gyrobot",
+        .version = "1.0.0",
+        .sync_status = NEARIC_HERO_SYNC_FAILED,
+        .error_code = "sha256_mismatch",
+    };
+    assert(nearic_hero_decode_sha256_hex(
+        "d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca", hrep.sha256));
+    char *hstat = nearic_voice_wire_encode_hero_status(&hrep);
+    assert(hstat != NULL);
+    cJSON *hstat_json = cJSON_Parse(hstat);
+    assert(hstat_json != NULL);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hstat_json, "type")), "hero.status") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hstat_json, "heroId")), "gyrobot") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hstat_json, "status")), "failed") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hstat_json, "errorCode")), "sha256_mismatch") == 0);
+    cJSON_Delete(hstat_json);
+    cJSON_free(hstat);
+
     return 0;
 }
