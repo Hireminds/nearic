@@ -1,6 +1,6 @@
 {
-  "version": "0.1.2-rc.52",
-  "commit": "5609be15beb89ba1faf0df05a6044e84604587f9",
-  "archive": "nearic-box-0.1.2-rc.52-usb-unsigned.tar.gz",
-  "sha256": "a5a3e5b1eef88d3aed52af4ab670f0834301c2f1ad897c72357111046cf05e5a"
+  "version": "0.1.2-rc.53",
+  "commit": "a733c778b27093e5103a6faca979723a39243b80",
+  "archive": "nearic-box-0.1.2-rc.53-usb-unsigned.tar.gz",
+  "sha256": "46cc6583c5b12e2f6d7f6c0b45bf3be754c9d48de849ff05c9d9794d4725da65"
 }
