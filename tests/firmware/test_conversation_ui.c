@@ -5,6 +5,7 @@
 
 #include "conversation_ui.h"
 #include "request_ui.h"
+#include "session_ui.h"
 #include "voice_stream_client.h"
 #include "box_ui/box_ui.h"
 
@@ -86,13 +87,49 @@ static void click(lv_obj_t *parent, const char *text)
     lv_obj_send_event(obj, LV_EVENT_CLICKED, NULL);
 }
 
+/* Exercise LVGL hit testing and drag recognition, including presses on plain message text. */
+static lv_indev_data_t finger;
+
+static void read_touch(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    data->point = finger.point;
+    data->state = finger.state;
+}
+
+static void touch(lv_indev_t *pointer, int x, int y, lv_indev_state_t state)
+{
+    finger.point = (lv_point_t){x, y};
+    finger.state = state;
+    lv_tick_inc(16);
+    lv_indev_read(pointer);
+}
+
+static void tap(lv_indev_t *pointer, int x, int y)
+{
+    touch(pointer, x, y, LV_INDEV_STATE_PRESSED);
+    touch(pointer, x, y, LV_INDEV_STATE_RELEASED);
+}
+
+static void swipe(lv_indev_t *pointer, int x, int from, int to)
+{
+    for (int i = 0; i <= 5; ++i)
+        touch(pointer, x, from + (to - from) * i / 5, LV_INDEV_STATE_PRESSED);
+    touch(pointer, x, to, LV_INDEV_STATE_RELEASED);
+    lv_anim_refr_now();
+}
+
 static cJSON *snapshot(bool chat)
 {
     incoming.snapshot = cJSON_Parse(
         "{\"type\":\"conversation.snapshot\",\"revision\":7,\"activeSessionId\":\"A\",\"activeGeneration\":1,"
-        "\"activeTitle\":\"Other\",\"totalQuestions\":1,\"totalUnread\":5,\"totalSessions\":2,"
-        "\"sessions\":[{\"sessionId\":\"B\",\"generation\":2,\"title\":\"Work\",\"application\":\"Codex\","
-        "\"canSpeak\":true,\"state\":\"waiting\",\"unread\":5}],"
+        "\"activeTitle\":\"Other\",\"totalQuestions\":1,\"totalUnread\":5,\"totalSessions\":5,"
+        "\"sessions\":[{\"sessionId\":\"A\",\"generation\":1,\"title\":\"Other\",\"canSpeak\":true},"
+        "{\"sessionId\":\"C\",\"generation\":1,\"title\":\"Review\"},"
+        "{\"sessionId\":\"D\",\"generation\":1,\"title\":\"Notes\"},"
+        "{\"sessionId\":\"B\",\"generation\":2,\"title\":\"Work\",\"application\":\"Codex\","
+        "\"canSpeak\":true,\"state\":\"waiting\",\"unread\":5},"
+        "{\"sessionId\":\"E\",\"generation\":1,\"title\":\"Design\"}],"
         "\"questions\":[{\"questionId\":\"q\",\"sessionId\":\"B\",\"generation\":2,\"title\":\"Which?\","
         "\"sessionTitle\":\"Work\",\"state\":\"open\",\"canAnswer\":true,\"allowText\":true,"
         "\"options\":[{\"id\":\"a\",\"label\":\"First\"},{\"id\":\"b\",\"label\":\"Second\"}]}],"
@@ -117,6 +154,146 @@ static void tick(void)
 {
     nearic_conversation_ui_tick(true, true);
     lv_obj_update_layout(lv_screen_active());
+}
+
+static void request_refresh(void)
+{
+    incoming.changed = true;
+    tick();
+    incoming.changed = false;
+}
+
+static void session_labels(lv_obj_t *sessions)
+{
+    tick();
+    snapshot(false);
+    cJSON *items = cJSON_GetObjectItem(incoming.snapshot, "sessions");
+    cJSON *active = cJSON_DetachItemFromArray(items, 0);
+    cJSON_AddItemToArray(items, active);
+    for (int i = 0; i < 2; ++i) {
+        cJSON *item = cJSON_GetArrayItem(items, i);
+        cJSON_ReplaceItemInObject(item, "title", cJSON_CreateString("Review"));
+        cJSON_AddStringToObject(item, "connectedAt", "2026-12-15T09:25:00Z");
+        cJSON_AddStringToObject(item, "state", "idle");
+        cJSON_AddBoolToObject(item, "canSpeak", true);
+    }
+    tick();
+    assert(label(lv_obj_get_child(sessions, 0), "Other"));
+    assert(label(sessions, "15.12 09:25 C · Нет задач"));
+    assert(label(sessions, "15.12 09:25 D · Нет задач"));
+
+    request_refresh();
+    snapshot(false);
+    items = cJSON_GetObjectItem(incoming.snapshot, "sessions");
+    cJSON_AddNumberToObject(incoming.snapshot, "nextSessionOffset", 5);
+    cJSON *waiting = cJSON_GetArrayItem(items, 3);
+    cJSON_ReplaceItemInObject(waiting, "canSpeak", cJSON_CreateFalse());
+    cJSON_AddStringToObject(waiting, "connectedAt", "2026-12-15T09:25:00Z");
+    tick();
+    assert(label(sessions, "15.12 09:25 B · Есть вопрос"));
+    assert(label(sessions, "Дальше"));
+}
+
+static void session_navigation(lv_obj_t *sessions)
+{
+    lv_obj_t *screen = lv_screen_active();
+    lv_indev_t *pointer = lv_indev_create();
+    lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(pointer, read_touch);
+    lv_indev_set_scroll_limit(pointer, 16); /* Same movement threshold as the BOX pager. */
+    lv_indev_set_scroll_throw(pointer, 100); /* Stop at the last sample. */
+    request_refresh();
+    snapshot(false);
+    tick();
+    const nearic_conversation_summary_t *summary = nearic_conversation_ui_summary();
+    assert(summary->unread == 5 && summary->questions == 1 && summary->sessions == 5);
+    const char *title = "Codex · Work";
+    lv_obj_t *name = label(sessions, title);
+    assert(name);
+    lv_obj_t *row = name;
+    while (row && lv_obj_get_parent(row) != sessions) row = lv_obj_get_parent(row);
+    assert(row && lv_obj_get_height(row) >= BOX_SIZE_TOUCH && lv_obj_get_height(row) <= 56);
+    lv_area_t list, text;
+    lv_obj_get_coords(sessions, &list);
+    lv_obj_get_coords(name, &text);
+    assert(text.y2 > list.y2);
+    swipe(pointer, 110, 172, 92);
+    tick();
+    int32_t list_y = lv_obj_get_scroll_y(sessions);
+    assert(list_y > 0 && !nearic_conversation_ui_visible() && !reads && !selections);
+    lv_obj_get_coords(name, &text);
+    assert(text.y1 >= list.y1 && text.y2 <= list.y2);
+    int x = (text.x1 + text.x2) / 2, y = (text.y1 + text.y2) / 2;
+    tap(pointer, x, y);
+    tick();
+    assert(nearic_conversation_ui_visible());
+    snapshot(true);
+    nearic_conversation_ui_tick(true, false);
+    lv_obj_update_layout(screen);
+    lv_obj_t *out = label(screen, "Keyboard");
+    assert(out && lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_parent(out), 0), lv_color_hex(BOX_COLORS_MESSAGE_SENT)));
+    lv_obj_t *body = lv_obj_get_parent(out);
+    while (body && !lv_obj_has_flag(body, LV_OBJ_FLAG_SCROLLABLE)) body = lv_obj_get_parent(body);
+    assert(body && lv_obj_get_width(body) == 320 && lv_obj_get_height(body) == 240 - BOX_SIZE_TOUCH);
+    assert(label(lv_obj_get_parent(body), title) && !label(screen, "Сделать активной"));
+    int32_t bottom = lv_obj_get_scroll_y(body);
+    assert(bottom > 4096 && !reads && !selections);
+
+    /* Read earlier lines and then return to the newest text, without touching a button. */
+    swipe(pointer, 100, 72, 152);
+    tick();
+    assert(lv_obj_get_scroll_y(body) < bottom && lv_obj_get_scroll_bottom(body) > 2);
+    assert(!reads && !selections && !answers);
+    int32_t reading_y = lv_obj_get_scroll_y(body);
+    request_refresh();
+    snapshot(true);
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalUnread", cJSON_CreateNumber(6));
+    tick();
+    assert(lv_obj_get_scroll_y(body) == reading_y && !reads);
+    swipe(pointer, 100, 152, 72);
+    assert(lv_obj_get_scroll_y(body) == bottom);
+
+    /* The voice panel covers the chat, even while its snapshot changes. */
+    tap(pointer, 294, 22); /* Wave in the chat header. */
+    tick();
+    assert(label(screen, "Сделать активной") && !reads && !selections);
+    request_refresh();
+    snapshot(true);
+    cJSON_DeleteItemFromArray(cJSON_GetObjectItem(incoming.snapshot, "questions"), 0);
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalQuestions", cJSON_CreateNumber(0));
+    tick();
+    assert(nearic_conversation_ui_summary()->questions == 0);
+    assert(label(screen, "Сделать активной") && !reads && !selections);
+    tap(pointer, 22, 22);
+    nearic_conversation_ui_tick(true, false);
+    lv_obj_update_layout(screen);
+    assert(label(screen, "Keyboard") && !label(screen, "Сделать активной") && !reads && !selections);
+    tap(pointer, 22, 22);
+    tick();
+    snapshot(false);
+    tick();
+    assert(!nearic_conversation_ui_visible() && lv_obj_get_scroll_y(sessions) == list_y);
+    assert(!reads && !selections);
+
+    /* The retained scroll position must put the same session under the finger. */
+    tap(pointer, x, y);
+    tick();
+    snapshot(true);
+    tick();
+    tick();
+    assert(reads == 1 && !selections);
+    /* Explicit selection must survive an in-flight automatic read receipt. */
+    tap(pointer, 294, 22);
+    tick();
+    lv_obj_t *select = label(screen, "Сделать активной");
+    assert(select && !selections);
+    lv_obj_get_coords(select, &text);
+    tap(pointer, (text.x1 + text.x2) / 2, (text.y1 + text.y2) / 2);
+    assert(selections == 1);
+    /* Switching to demo bypasses the next live render. Both overlays must close immediately. */
+    nearic_conversation_ui_tick(false, false);
+    assert(!label(screen, "Сделать активной") && !label(screen, "Keyboard"));
+    lv_indev_delete(pointer);
 }
 
 /* Reopen a question through the inbox with a fresh request ID for each form. */
@@ -208,39 +385,19 @@ int main(void)
     lv_init();
     lv_display_create(320, 240);
     lv_obj_t *screen = lv_screen_active();
-    lv_obj_t *sessions = box_stack(screen);
+    lv_obj_t *sessions = nearic_session_list_create(screen);
     lv_obj_t *questions = box_stack(screen);
-    lv_obj_set_size(sessions, 320, 190);
+    lv_obj_add_flag(questions, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_size(questions, 320, 190);
     nearic_request_ui_t request = {0};
     nearic_request_ui_create(&request, screen, nearic_conversation_ui_back, nearic_conversation_ui_back);
     nearic_conversation_ui_create(screen, sessions, questions, &request);
-    lv_obj_t *overlay = lv_obj_get_child(screen, -1);
-    nearic_conversation_ui_tick(true, true);
-    snapshot(false);
-    nearic_conversation_ui_tick(true, true);
-    const nearic_conversation_summary_t *summary = nearic_conversation_ui_summary();
-    assert(summary->unread == 5 && summary->questions == 1 && summary->sessions == 2);
-    assert(!reads && !selections);
-    click(sessions, "Work");
-    nearic_conversation_ui_tick(true, true);
-    assert(nearic_conversation_ui_visible());
-    snapshot(true);
-    nearic_conversation_ui_tick(true, false);
-    lv_obj_t *out = label(overlay, "Keyboard");
-    assert(out && lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_parent(out), 0), lv_color_hex(BOX_COLORS_MESSAGE_SENT)));
-    lv_obj_t *body = lv_obj_get_child(overlay, 1);
-    assert(lv_obj_get_scroll_y(body) > 4096);
-    assert(!reads && !selections);
-    nearic_conversation_ui_tick(true, true);
-    nearic_conversation_ui_tick(true, true);
-    assert(reads == 1 && !selections);
-    /* Explicit selection must survive an in-flight automatic read receipt. */
-    click(overlay, "Сделать активной");
-    assert(selections == 1);
+    session_labels(sessions);
+    session_navigation(sessions);
+    lv_obj_remove_flag(questions, LV_OBJ_FLAG_HIDDEN);
     open_question(questions);
     tick();
-    overlay = request.overlay;
+    lv_obj_t *overlay = request.overlay;
     lv_obj_t *record = label(request.actions, "Записать");
     assert(record);
     lv_obj_t *action = lv_obj_get_parent(record);
@@ -269,9 +426,7 @@ int main(void)
     submit(request.actions, "Отправить", "b", NULL);
     assert(answers == 1 && selections == 1 && reads == 1);
     assert(!label(overlay, "Ответ принят"));
-    incoming.changed = true;
-    tick();
-    incoming.changed = false;
+    request_refresh();
     cJSON_ReplaceItemInObject(snapshot(false), "state", cJSON_CreateString("accepted"));
     tick();
     assert(label(overlay, "Ответ принят") && !label(overlay, "Записать"));
