@@ -15,6 +15,9 @@ concurrency:
 jobs:
   firmware:
     name: Firmware build
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Espressif ESP-IDF v5.5.6
@@ -119,7 +122,16 @@ jobs:
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-wake-spotter-test"
           "$RUNNER_TEMP/nearic-wake-spotter-test"
 
+      - name: Check for a verified pilot manifest pin
+        id: pin
+        if: github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NEARIC_PILOT_VERSION: ${{ vars.NEARIC_PILOT_VERSION }}
+        run: python3 scripts/reuse_pilot_build.py
+
       - name: Build for ESP32-S3
+        if: steps.pin.outputs.reused != 'true'
         shell: bash
         run: |
           git config --global --add safe.directory "$PWD"
@@ -142,7 +154,7 @@ jobs:
           fi
 
       - name: Build with the pilot profile
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.pin.outputs.reused != 'true'
         shell: bash
         env:
           NEARIC_HAS_PILOT: ${{ github.event.pull_request.head.repo.full_name == github.repository && vars.NEARIC_PILOT_HTTPS_HOST != '' }}
