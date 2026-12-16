@@ -36,6 +36,17 @@ typedef struct {
     uint32_t clean_peak;
 } nearic_spotter_attempt_t;
 
+/* Last 32 x 40 values and their 30 x 40 three-frame means, binned in 0.25 dB steps. */
+typedef struct {
+    uint16_t raw[201], sustained[201];
+    uint8_t peak_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
+    uint8_t sustained_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
+} nearic_spotter_tail_t;
+
+typedef struct {
+    uint32_t feature_us, norm_us, infer_us, infer_calls;
+} nearic_spotter_timing_t;
+
 typedef struct {
     nearic_wake_word_store_t *store;
     uint8_t *weights_buf;
@@ -43,6 +54,7 @@ typedef struct {
     uint8_t *tensor_arena;
     int8_t mel_history[NEARIC_SPOTTER_MAX_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     uint8_t rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES][NEARIC_SPOTTER_MEL_BINS];
+    nearic_spotter_tail_t tail;
     float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
     float min_curr_db[NEARIC_SPOTTER_MEL_BINS];
     float min_ring_db[NEARIC_SPOTTER_MIN_BLOCKS][NEARIC_SPOTTER_MEL_BINS];
@@ -91,7 +103,7 @@ esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter);
 /*
  * Feed one 20 ms (320-sample) 16 kHz clean AEC+NS mono PCM frame.
  * Maintains every 20 ms Mel frame in the sliding history, scans TFLite Micro int8
- * with adaptive stride (40 ms in background, 60 ms during speaker playback, instant
+ * with adaptive stride (40 ms both idle and during speaker playback, instant
  * 20 ms zoom + retroactive lookback on rising wake candidates), freezes upward
  * noise-floor drift while speaker playback is active, and returns true on confirmed hit.
  */
@@ -100,6 +112,14 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
                                           bool vad_speech,
                                           bool speaker_active,
                                           uint8_t *out_score_scaled);
+
+/* Same frame processing, with optional wall-clock measurements for this frame only. */
+bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
+                                               const int16_t pcm_frame[320],
+                                               bool vad_speech,
+                                               bool speaker_active,
+                                               uint8_t *out_score_scaled,
+                                               nearic_spotter_timing_t *timing);
 
 bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
                                        const int16_t pcm_frame[320],

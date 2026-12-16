@@ -268,6 +268,19 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "spotterDrops")) >= 4);
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "capturedFrames")) >
                cJSON_GetNumberValue(cJSON_GetObjectItem(message, "processedFrames")));
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "profileFrames")) == 2);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "queueMaxUs")) == 12000);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "queueAvgUs")) == 6000);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "featureAvgUs")) == 75);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "normAvgUs")) == 65);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "inferCalls")) == 4);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "inferAvgUs")) == 220);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "micReadAvgUs")) == 200);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "afePrepareAvgUs")) == 30);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "afeFeedCalls")) == 3);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "afeFeedAvgUs")) == 40);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "afeFetchCalls")) == 2);
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "afeFetchAvgUs")) == 12000);
         ++spotter_attempt_count;
     }
     if (!strcmp(type, "voice.playback.progress") &&
@@ -353,9 +366,15 @@ esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_w
     return ESP_OK;
 }
 esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter) { (void)spotter; return ESP_OK; }
-bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
-                                          bool vad, bool speaker_active, uint8_t *score)
+static unsigned profiled;
+bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
+                                                bool vad, bool speaker_active, uint8_t *score,
+                                                nearic_spotter_timing_t *timing)
 {
+    if (timing) {
+        ++profiled;
+        *timing = (nearic_spotter_timing_t){.feature_us = 75, .norm_us = 65, .infer_us = 440, .infer_calls = 2};
+    }
     (void)spotter; (void)pcm; (void)score;
     assert(in_spotter_worker);
     ++spotter_calls;
@@ -372,7 +391,7 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter, const 
 bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
                                        bool vad, uint8_t *score)
 {
-    return nearic_wake_spotter_process_frame_ex(spotter, pcm, vad, false, score);
+    return nearic_wake_spotter_process_frame_profiled(spotter, pcm, vad, false, score, NULL);
 }
 static uint8_t stub_voice_q2 = 64;
 
@@ -395,6 +414,14 @@ nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
     return (nearic_audio_duplex_metadata_t){.afe_format = "RMNN", .afe_channels = 4,
                                              .afe_type = "FD", .afe_mode = "LOW_COST"};
+}
+void nearic_audio_duplex_profile_until(uint64_t until_ms) { (void)until_ms; }
+nearic_duplex_timing_t nearic_audio_duplex_take_timing(void)
+{
+    return (nearic_duplex_timing_t){
+        .feed_calls = 3, .mic_read_us = 600, .prepare_us = 90, .feed_us = 120,
+        .fetch_calls = 2, .fetch_us = 24000,
+    };
 }
 void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool reset)
 {
@@ -512,6 +539,51 @@ static nearic_presence_state_t state(void)
     nearic_presence_state_t current;
     assert(nearic_voice_stream_client_get_ui_state(&current, NULL, NULL, NULL));
     return current;
+}
+
+static void test_server_wait_cue(void)
+{
+    /* Service takes control either at EOU or after a manual end of capture. */
+    for (unsigned tap = 0; tap <= 1; ++tap) {
+        assert(nearic_voice_stream_client_tap_to_talk());
+        tick();
+        expect_cue(NEARIC_EARCON_LISTEN);
+        char eou[160], fallback[160];
+        snprintf(eou, sizeof(eou), "{\"type\":\"voice.turn.eou\",\"turnId\":\"%s\",\"serverWaitCue\":true}",
+                 last_turn_start_id);
+        snprintf(fallback, sizeof(fallback), "{\"type\":\"voice.wait.cue\",\"turnId\":\"%s\",\"clipId\":\"hmm_soft_01\"}",
+                 last_turn_start_id);
+        json("{\"type\":\"voice.turn.eou\",\"turnId\":\"previous\",\"serverWaitCue\":true,\"waitCueDelayMs\":1300}");
+        json("{\"type\":\"voice.turn.eou\",\"serverWaitCue\":true}");
+        assert(state() == NEARIC_PRESENCE_LISTEN);
+        if (tap) assert(nearic_voice_stream_client_tap_to_talk());
+        json(eou);
+        expect_cue(NEARIC_EARCON_LISTEN_END);
+        now_ms += 1600;
+        tick();
+        json("{\"type\":\"voice.wait.cue\",\"turnId\":\"previous\"}");
+        drain();
+        assert(!written && state() == NEARIC_PRESENCE_WORK);
+        json(fallback);
+        drain();
+        assert(!cue_samples && written >= 420 * 16);
+        json(fallback);
+        drain();
+        assert(!written);
+        assert(nearic_voice_stream_client_cancel_turn());
+    }
+
+    /* The next ordinary EOU still arms the default timer. */
+    assert(nearic_voice_stream_client_tap_to_talk());
+    tick();
+    json("{\"type\":\"voice.turn.eou\",\"serverWaitCue\":false}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    json("{\"type\":\"voice.turn.eou\",\"turnId\":\"previous\",\"serverWaitCue\":true}");
+    now_ms += NEARIC_VOICE_WAIT_CUE_DEFAULT_MS;
+    tick();
+    drain();
+    assert(!cue_samples && written >= 420 * 16);
+    assert(nearic_voice_stream_client_cancel_turn());
 }
 
 static void test_listen_end(void)
@@ -947,6 +1019,7 @@ int main(int argc, char **argv)
     assert(spotter_worker && spotter_external == 1 && spotter_internal == (unsigned)fail_psram);
     hw_muted = false;
     mic_recoveries = 1;
+    test_server_wait_cue();
     test_listen_end();
     test_document_work(false);
     test_document_work(true);
@@ -1307,19 +1380,32 @@ int main(int argc, char **argv)
     stub_attempt = sample_attempt;
     on_frame((int16_t[320]){0}, false, 0, NULL);
     tick();
-    assert(spotter_attempt_count == 0);
+    assert(spotter_attempt_count == 0 && profiled == 0);
 
-    json("{\"type\":\"voice.spotter.diag\",\"enabled\":true,\"ttlSec\":5}");
-    stub_attempt = sample_attempt;
+    const char *arm = "{\"type\":\"voice.spotter.diag\",\"enabled\":true,\"ttlSec\":5}";
+    json(arm);
     on_frame((int16_t[320]){0}, false, 0, NULL);
-    tick();
-    assert(spotter_attempt_count == 1);
+    capture_frame((int16_t[320]){0}, false, 0, NULL);
+    json("{\"type\":\"voice.spotter.diag\",\"enabled\":false}");
+    drain_spotter();
+    assert(profiled == 1); /* An already queued frame cannot extend profiling after disable. */
+
+    json(arm);
+    for (unsigned i = 1; i <= 2; ++i) {
+        capture_frame((int16_t[320]){0}, false, 0, NULL);
+        now_ms += 12;
+        drain_spotter();
+        stub_attempt = sample_attempt;
+        on_frame((int16_t[320]){0}, false, 0, NULL);
+        tick();
+        assert(spotter_attempt_count == i && profiled == 1 + 2 * i);
+    }
 
     now_ms += 6000;
     stub_attempt = sample_attempt;
     on_frame((int16_t[320]){0}, false, 0, NULL);
     tick();
-    assert(spotter_attempt_count == 1);
+    assert(spotter_attempt_count == 2 && profiled == 5);
     spotter_matches = true;
 
     /* Inbound hero.assign routes to hero_store and wakes service_runtime; outbound hero.status transmits over WSS. */
