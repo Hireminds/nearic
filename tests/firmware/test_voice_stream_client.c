@@ -54,6 +54,16 @@ void vSemaphoreDelete(SemaphoreHandle_t lock) { (void)lock; }
 
 /* Drive the real WSS callback, control task and player one scheduling step at a time. */
 esp_event_handler_t ws_handler;
+typedef struct {
+    esp_event_handler_t handler;
+    void *context;
+    bool started;
+    bool destroyed;
+} mock_websocket_t;
+static mock_websocket_t ws_handles[8];
+static mock_websocket_t *latest_ws;
+static unsigned ws_init_count, ws_start_count, ws_stop_count, ws_destroy_count;
+static bool fail_ws_registration, fail_ws_start;
 static TaskFunction_t control, audio, tx, spotter_worker;
 static nearic_audio_duplex_frame_cb_t capture_frame;
 static bool in_spotter_worker, spotter_notified;
@@ -154,7 +164,57 @@ esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_clie
 {
     assert(cfg->buffer_size == 4096 && cfg->pingpong_timeout_sec == 12 && cfg->ping_interval_sec == 15);
     assert(cfg->task_core_id_set && cfg->task_core_id == 0 && cfg->task_prio == tskIDLE_PRIORITY + 6);
-    return &ws_handler;
+    assert(ws_init_count < sizeof(ws_handles) / sizeof(ws_handles[0]));
+    latest_ws = &ws_handles[ws_init_count++];
+    return latest_ws;
+}
+
+static void emit_ws_event(mock_websocket_t *client, int32_t event)
+{
+    esp_websocket_event_data_t data = {.client = client};
+    assert(client->handler);
+    client->handler(client->context, NULL, event, &data);
+}
+
+esp_err_t esp_websocket_register_events(esp_websocket_client_handle_t client, int32_t id,
+                                        esp_event_handler_t fn, void *ctx)
+{
+    mock_websocket_t *ws = client;
+    assert(id == WEBSOCKET_EVENT_ANY && !ws->handler && !ws->destroyed);
+    if (fail_ws_registration) return ESP_FAIL;
+    ws->handler = ws_handler = fn;
+    ws->context = ctx;
+    return ESP_OK;
+}
+
+esp_err_t esp_websocket_client_start(esp_websocket_client_handle_t client)
+{
+    mock_websocket_t *ws = client;
+    assert(ws->handler && !ws->started && !ws->destroyed);
+    ++ws_start_count;
+    if (fail_ws_start) return ESP_FAIL;
+    ws->started = true;
+    return ESP_OK;
+}
+
+esp_err_t esp_websocket_client_stop(esp_websocket_client_handle_t client)
+{
+    mock_websocket_t *ws = client;
+    assert(!ws->destroyed);
+    ++ws_stop_count;
+    if (!ws->started) return ESP_FAIL;
+    ws->started = false;
+    emit_ws_event(ws, WEBSOCKET_EVENT_FINISH);
+    return ESP_OK;
+}
+
+esp_err_t esp_websocket_client_destroy(esp_websocket_client_handle_t client)
+{
+    mock_websocket_t *ws = client;
+    assert(!ws->started && !ws->destroyed);
+    ws->destroyed = true;
+    ++ws_destroy_count;
+    return ESP_OK;
 }
 
 int esp_websocket_client_send_bin(esp_websocket_client_handle_t client, const char *data, int len, unsigned ticks)
@@ -794,6 +854,85 @@ static void test_conversations(const int16_t speech[320])
     assert(!nearic_voice_conversation_dictate(epoch, &question));
 }
 
+static void test_websocket_recovery(void)
+{
+    /* A rapid offline/online transition may happen between two control ticks. */
+    const nearic_update_endpoint_t endpoint = {.host = "fixture.invalid", .access_token = "fixture"};
+    mock_websocket_t *interrupted = latest_ws;
+    nearic_voice_stream_client_configure(&endpoint, false);
+    interrupted->started = false;
+    emit_ws_event(interrupted, WEBSOCKET_EVENT_FINISH);
+    nearic_voice_stream_client_configure(&endpoint, true);
+    tick();
+    assert(interrupted->destroyed && latest_ws != interrupted && latest_ws->started);
+    emit_ws_event(latest_ws, WEBSOCKET_EVENT_CONNECTED);
+    tick();
+
+    mock_websocket_t *initial = latest_ws;
+    const unsigned initial_starts = ws_start_count;
+    const unsigned initial_destroys = ws_destroy_count;
+
+    emit_ws_event(initial, WEBSOCKET_EVENT_DISCONNECTED);
+    now_ms += 15000;
+    tick();
+    assert(ws_start_count == initial_starts && latest_ws == initial);
+    emit_ws_event(initial, WEBSOCKET_EVENT_CONNECTED);
+    tick();
+    assert(ws_start_count == initial_starts && state() == NEARIC_PRESENCE_SLEEP);
+
+    initial->started = false;
+    emit_ws_event(initial, WEBSOCKET_EVENT_FINISH);
+    tick();
+    assert(ws_start_count == initial_starts && state() == NEARIC_PRESENCE_OFFLINE);
+
+    fail_ws_registration = true;
+    now_ms += 500;
+    tick();
+    assert(ws_start_count == initial_starts && ws_destroy_count == initial_destroys + 2);
+    assert(latest_ws->destroyed);
+
+    fail_ws_registration = false;
+    fail_ws_start = true;
+    now_ms += 999;
+    nearic_voice_stream_client_configure(&endpoint, true);
+    tick();
+    assert(ws_start_count == initial_starts);
+    now_ms++;
+    tick();
+    assert(ws_start_count == initial_starts + 1 && latest_ws->destroyed);
+
+    fail_ws_start = false;
+    now_ms += 10000;
+    tick();
+    mock_websocket_t *replacement = latest_ws;
+    assert(ws_start_count == initial_starts + 2 && replacement->started && replacement != initial);
+    emit_ws_event(replacement, WEBSOCKET_EVENT_CONNECTED);
+    tick();
+
+    emit_ws_event(initial, WEBSOCKET_EVENT_DISCONNECTED);
+    emit_ws_event(initial, WEBSOCKET_EVENT_FINISH);
+    const char stale_payload[] = "{\"type\":\"voice.turn.document_work\"}";
+    esp_websocket_event_data_t stale_frame = {
+        .client = initial, .op_code = 1, .data_ptr = stale_payload,
+        .data_len = sizeof(stale_payload) - 1, .payload_len = sizeof(stale_payload) - 1, .fin = true,
+    };
+    initial->handler(initial->context, NULL, WEBSOCKET_EVENT_DATA, &stale_frame);
+    assert(state() == NEARIC_PRESENCE_SLEEP);
+    now_ms += 15000;
+    tick();
+    assert(ws_start_count == initial_starts + 2 && latest_ws == replacement);
+
+    /* OTA disables the desired connection before the current client is stopped. */
+    const unsigned stops_before_disable = ws_stop_count;
+    nearic_voice_stream_client_disconnect();
+    tick();
+    assert(ws_stop_count == stops_before_disable + 1 && replacement->destroyed);
+    assert(state() == NEARIC_PRESENCE_OFFLINE);
+    now_ms += 15000;
+    tick();
+    assert(ws_start_count == initial_starts + 2 && latest_ws == replacement);
+}
+
 int main(int argc, char **argv)
 {
     fail_psram = argc == 2 && !strcmp(argv[1], "--fail-psram");
@@ -1206,5 +1345,6 @@ int main(int argc, char **argv)
     drain();
     assert(cue_samples == 1600 && output[1600] == 0x606);
     test_conversations(double_talk);
+    test_websocket_recovery();
     return 0;
 }
