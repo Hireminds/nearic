@@ -121,6 +121,7 @@ char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_w
         "wake_word_hotswap_tflite_v1",
         "barge_in_80ms",
         "local_wait_cues_v1",
+        "server_wait_cue_v1",
         "conversations_v1",
     };
     static const char *const caps_no_spotter[] = {
@@ -128,14 +129,15 @@ char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_w
         "afe_aec_2mic_es7210",
         "barge_in_80ms",
         "local_wait_cues_v1",
+        "server_wait_cue_v1",
         "conversations_v1",
     };
     static const char *const codecs[] = {"pcm_s16le_16k"};
 
     cJSON *root = cJSON_CreateObject();
     cJSON *caps_arr = spotter_available
-        ? cJSON_CreateStringArray(caps_full, 6)
-        : cJSON_CreateStringArray(caps_no_spotter, 5);
+        ? cJSON_CreateStringArray(caps_full, sizeof(caps_full) / sizeof(caps_full[0]))
+        : cJSON_CreateStringArray(caps_no_spotter, sizeof(caps_no_spotter) / sizeof(caps_no_spotter[0]));
     cJSON *codecs_arr = cJSON_CreateStringArray(codecs, 1);
     if (root == NULL || caps_arr == NULL || codecs_arr == NULL) {
         cJSON_Delete(root);
@@ -310,6 +312,22 @@ char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag)
             cJSON_AddNumberToObject(root, "cleanRms", diag->clean_rms) &&
             cJSON_AddNumberToObject(root, "cleanPeak", diag->clean_peak) &&
             cJSON_AddBoolToObject(root, "speakerActive", diag->speaker_active);
+        if (diag->profile_frames) {
+            ok = ok &&
+                cJSON_AddNumberToObject(root, "profileFrames", diag->profile_frames) &&
+                cJSON_AddNumberToObject(root, "queueAvgUs", diag->queue_avg_us) &&
+                cJSON_AddNumberToObject(root, "queueMaxUs", diag->queue_max_us) &&
+                cJSON_AddNumberToObject(root, "featureAvgUs", diag->feature_avg_us) &&
+                cJSON_AddNumberToObject(root, "normAvgUs", diag->norm_avg_us) &&
+                cJSON_AddNumberToObject(root, "inferAvgUs", diag->infer_avg_us) &&
+                cJSON_AddNumberToObject(root, "inferCalls", diag->infer_calls) &&
+                cJSON_AddNumberToObject(root, "micReadAvgUs", diag->mic_read_avg_us) &&
+                cJSON_AddNumberToObject(root, "afePrepareAvgUs", diag->afe_prepare_avg_us) &&
+                cJSON_AddNumberToObject(root, "afeFeedAvgUs", diag->afe_feed_avg_us) &&
+                cJSON_AddNumberToObject(root, "afeFeedCalls", diag->afe_feed_calls) &&
+                cJSON_AddNumberToObject(root, "afeFetchAvgUs", diag->afe_fetch_avg_us) &&
+                cJSON_AddNumberToObject(root, "afeFetchCalls", diag->afe_fetch_calls);
+        }
     } else {
         ok = ok && diag->turn_id[0] &&
             cJSON_AddStringToObject(root, "turnId", diag->turn_id) &&
@@ -605,6 +623,7 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
         parse_desired_hero(cJSON_GetObjectItemCaseSensitive(root, "desiredHero"), &out_event->desired_hero);
     } else if (strcmp(type, "voice.turn.eou") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_TURN_EOU;
+        out_event->server_wait_cue = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "serverWaitCue"));
     } else if (strcmp(type, "voice.turn.wait_cue") == 0 || strcmp(type, "voice.wait.cue") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_TURN_WAIT_CUE;
         copy_json_str(root, "clipId", out_event->clip_id, sizeof(out_event->clip_id));

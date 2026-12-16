@@ -3,13 +3,16 @@
 #include <string.h>
 
 #include "audio_duplex.h"
+#include "esp_timer.h"
 #include "audio_volume.h"
 #include "esp_afe_sr_models.h"
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "freertos/task.h"
 
-static TaskFunction_t feed_task;
+static int64_t now_us;
+int64_t esp_timer_get_time(void) { return now_us += 10; }
+static TaskFunction_t feed_task, fetch_task;
 static void *feed_buffer;
 static unsigned psram_attempts, internal_attempts, block, recoveries;
 static bool fail_psram, notified;
@@ -50,11 +53,22 @@ static int feed(esp_afe_sr_data_t *data, const int16_t *pcm)
     return 1;
 }
 
+static afe_fetch_result_t *fetch(esp_afe_sr_data_t *data)
+{
+    assert(data == &config);
+    static int16_t pcm[320];
+    static afe_fetch_result_t out = {.data = pcm, .data_size = sizeof(pcm)};
+    static unsigned calls;
+    if (++calls % 3U == 0) longjmp(done, 1);
+    now_us += 14000;
+    return &out;
+}
+
 const esp_afe_sr_iface_t *esp_afe_handle_from_config(const afe_config_t *cfg)
 {
     assert(cfg == &config);
     static const esp_afe_sr_iface_t iface = {
-        .create_from_config = create, .get_feed_chunksize = chunksize, .feed = feed, .destroy = destroy,
+        .create_from_config = create, .get_feed_chunksize = chunksize, .feed = feed, .fetch = fetch, .destroy = destroy,
     };
     return &iface;
 }
@@ -122,6 +136,7 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
     assert(feed_task && !strcmp(name, "nearic_afe_out") && !psram_attempts && !internal_attempts);
     assert(fn && !ctx && !task && core == 1 && bytes == 16384 && priority == 5);
     assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    fetch_task = fn;
     ++psram_attempts;
     return fail_psram ? pdFAIL : pdPASS;
 }
@@ -151,8 +166,21 @@ int main(int argc, char **argv)
     const nearic_audio_duplex_metadata_t meta = nearic_audio_duplex_get_metadata();
     assert(afe_attempts == 1 && !strcmp(meta.afe_type, "FD") && !strcmp(meta.afe_mode, "LOW_COST"));
     assert(!strcmp(meta.afe_format, "RMNN") && meta.afe_channels == 4);
+    nearic_audio_duplex_profile_until(1000);
     if (setjmp(done) == 0) feed_task(feed_buffer);
     assert(recoveries == 3 && block == 35);
+    nearic_audio_duplex_take_diag_stats(NULL, true); /* unrelated turn stats */
+    if (setjmp(done) == 0) fetch_task(NULL);
+    nearic_duplex_timing_t timing = nearic_audio_duplex_take_timing();
+    assert(timing.feed_calls == 34 && timing.fetch_calls == 2);
+    assert(timing.mic_read_us == 340 && timing.prepare_us == 340 && timing.feed_us == 340);
+    assert(timing.fetch_us == 28020);
+    timing = nearic_audio_duplex_take_timing();
+    assert(!timing.feed_calls && !timing.fetch_calls);
+    /* A blocking fetch crossing the deadline cannot enter the next interval. */
+    nearic_audio_duplex_profile_until(now_us / 1000 + 2);
+    if (setjmp(done) == 0) fetch_task(NULL);
+    assert(!nearic_audio_duplex_take_timing().fetch_calls);
     nearic_audio_duplex_reset_playback_ref();
     assert(nearic_audio_duplex_get_ref_rms() == 0);
     free(feed_buffer);

@@ -4,10 +4,45 @@
 #include <string.h>
 
 #include "wake_spotter.h"
+#include "esp_timer.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+static int64_t clock_us;
+int64_t esp_timer_get_time(void) { return ++clock_us; }
+
+/* Reference calculation over a complete 32-frame tail, independent of incremental updates. */
+static void check_tail(const nearic_wake_spotter_t *s)
+{
+    for (size_t back = 0; back <= NEARIC_SPOTTER_LOOKBACK_FRAMES; ++back) {
+        uint16_t raw[201] = {0}, sustained[201] = {0};
+        const size_t end = NEARIC_SPOTTER_HISTORY_FRAMES - back;
+        for (size_t f = end - 32U; f < end; ++f) {
+            for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+                const uint8_t v = s->rel_q2_history[f][m];
+                assert(v <= 200);
+                ++raw[v];
+                if (f >= end - 30U) {
+                    unsigned sum = v + s->rel_q2_history[f-1][m] + s->rel_q2_history[f-2][m];
+                    ++sustained[(sum + 1U) / 3U];
+                }
+            }
+        }
+        if (!back) {
+            assert(!memcmp(raw, s->tail.raw, sizeof(raw)));
+            assert(!memcmp(sustained, s->tail.sustained, sizeof(sustained)));
+        }
+        unsigned a = 0, b = 0;
+        for (int v = 200; v >= 0; --v) {
+            a += raw[v];
+            b += sustained[v];
+            assert((a >= 16) == (s->tail.peak_q2[back] >= v));
+            assert((b >= 12) == (s->tail.sustained_q2[back] >= v));
+        }
+    }
+}
 
 static bool g_stub_bound = false;
 static const uint8_t *g_bound_last_byte;
@@ -221,6 +256,8 @@ int main(void)
     }
     assert(spotter.noise_floor_db[10] > quiet_bin10 + 15.0f);
 
+    check_tail(&spotter);
+
     /* Loud prefix word in frames 0..16 followed by softer 420 Hz formant in tail 32 frames. */
     for (int i = 0; i < 17; ++i) {
         fill_sine_pcm(tone, 1800.0f, 14000.0f, &phase);
@@ -291,8 +328,7 @@ int main(void)
     assert(nearic_wake_spotter_take_attempt(&spotter, &att));
     assert(att.ready && !att.triggered && att.peak_score == 64 && att.eval_frames >= 10U);
 
-    /* Retroactive lookback: suppose speaker_active=true (stride=3) skipped 2 frames where the true peak 92
-     * occurred on a skipped frame, and the coarse check lands on the second peak frame (84 >= confirm_thr)! */
+    /* A rising candidate during playback rechecks the preceding skipped frame. */
     for (int i = 0; i < 20; ++i) {
         fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
         g_stub_next_prob = 5;
@@ -304,13 +340,46 @@ int main(void)
     spotter.hit_streak = 0;
     spotter.skipped_frames = 0;
     fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
-    g_stub_next_prob = 92; /* skipped on coarse stride! */
-    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
-    assert(spotter.skipped_frames == 1);
+    /* Compare the later lookback input to an immediate inference on this same frame. */
+    nearic_wake_spotter_t immediate = spotter;
+    immediate.eval_phase = 0;
+    assert(!nearic_wake_spotter_process_frame_ex(&immediate, tone, true, true, NULL));
+    int8_t expected[sizeof(g_last_window)];
+    memcpy(expected, g_last_window, sizeof(expected));
+
+    nearic_spotter_timing_t timing;
+    assert(!clock_us); /* unprofiled processing does not read the timer */
+    memset(spotter.mel_history, 42, sizeof(spotter.mel_history));
+    assert(!nearic_wake_spotter_process_frame_profiled(&spotter, tone, true, true, NULL, &timing));
+    assert(spotter.skipped_frames == 1 && spotter.last_sust_peak_q2 >= 16);
+    assert(timing.feature_us == 1 && timing.norm_us == 1 && !timing.infer_calls && !timing.infer_us);
+    for (size_t f = 0; f < g_stub_input_frames; ++f)
+        for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m)
+            assert(spotter.mel_history[f][m] == 42);
+    check_tail(&spotter);
     fill_sine_pcm(tone, 420.0f, 1800.0f, &phase);
     g_stub_next_prob = 88; /* coarse frame hits 88 -> retroactively evaluates skipped frame + confirms immediately! */
-    assert(nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, &score));
-    assert(score == 88);
+    assert(nearic_wake_spotter_process_frame_profiled(&spotter, tone, true, true, &score, &timing));
+    assert(score == 88 && timing.feature_us == 1 && timing.norm_us == 3);
+    assert(timing.infer_calls == 2 && timing.infer_us == 2);
+    assert(!memcmp(g_last_window, expected, sizeof(expected)));
+    check_tail(&spotter);
+
+    /* Verify both histograms and both lookback windows during silence, cooldown, VAD,
+     * alternating speech levels and reload. A silent coarse step still resets the gate. */
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    check_tail(&spotter);
+    for (unsigned t = 0; t < 320; ++t) {
+        for (size_t k = 0; k < 320; ++k) {
+            lcg = lcg * 1664525U + 1013904223U;
+            tone[k] = t < 32 ? 0 : (int16_t)((int)(lcg >> 16) - 32768) / (1 << ((t / 3) % 11));
+        }
+        if (t == 31) spotter.eval_phase = 1;
+        g_stub_next_prob = (t % 97 < 2) ? 90 : 4;
+        (void)nearic_wake_spotter_process_frame_ex(&spotter, tone, t >= 31 && t % 17 != 0, t % 35 > 5, NULL);
+        if (t == 31) assert(!spotter.eval_phase && !spotter.skipped_frames);
+        check_tail(&spotter);
+    }
     g_stub_input_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
 
     /* The previous interpreter must be released with its original bytes intact. */

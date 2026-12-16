@@ -49,3 +49,12 @@ typedef struct {
 /* Raw frames count DMA blocks, clean frames count 20 ms output frames. NULL discards the interval. */
 void nearic_audio_duplex_take_diag_stats(nearic_audio_duplex_stats_t *out, bool reset);
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void);
+
+/* Elapsed microseconds, including blocking inside the codec and AFE calls.
+ * The measurement interval is independent of voice turns. Zero deadline disables it. */
+typedef struct {
+    uint64_t mic_read_us, prepare_us, feed_us, fetch_us;
+    uint32_t feed_calls, fetch_calls;
+} nearic_duplex_timing_t;
+void nearic_audio_duplex_profile_until(uint64_t until_ms);
+nearic_duplex_timing_t nearic_audio_duplex_take_timing(void);

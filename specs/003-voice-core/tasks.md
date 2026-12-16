@@ -88,6 +88,10 @@
 
 - [x] T016 [US3] Для FR-007 и SC-002 ограничить голосовое перебивание в стандартной сборке именем. Добавить обратимую опцию в `firmware/main/Kconfig.projbuild`, проверить запуск захвата в `firmware/main/voice_stream_client.c` и покрыть оба режима в `tests/firmware/test_voice_stream_client.c` и `.github/workflows/firmware-ci.yml`. См. [проверку на устройстве](quickstart.md).
 
+### T017
+
+- [x] T017 [US3] Для FR-015 и FR-016 сократить работу при подготовке входов споттера в `firmware/main/wake_spotter.c`, добавить замеры очереди и этапов обработки в `audio_duplex.c`, `voice_stream_client.c` и `voice_stream_wire.c`. Проверить неизменность тензоров и срабатываний, включение диагностики и её истечение в `tests/firmware/`. Обновить [сценарий сравнения на BOX](quickstart.md).
+
 **Checkpoint**: Без имени в стандартной сборке нет фонового хода. При срабатывании споттера обе сборки сохраняют позицию воспроизведения. Мягкое перебивание проверяется отдельно при включённой опции.
 
 ---
@@ -101,6 +105,10 @@
 ### T007
 
 - [x] T007 [US4] **Встроить локальные клипы реакции ожидания по таймеру `350 мс` и синхронизировать 3D-персонажа, `VoiceBar` и индикацию `offline`.** Создать `firmware/main/voice_waiting_clips.h` и `firmware/main/voice_waiting_clips.c`, подключить таймер `350 мс` в `firmware/main/voice_presence.c` и синхронизацию поз/амплитуды/громкости в `firmware/main/hero_player.c`, `firmware/main/demo_ui.c` и `firmware/main/main.c` согласно `data-model.md` для `WaitingClip.clipId`, `WaitingClip.sampleRateHz`, `WaitingClip.durationMs`, `WaitingClip.loopable`, `PresenceStateMachine.waitCueDelayMs`.
+
+### T018
+
+- [x] T018 [US4] Для FR-010 передавать управление первой реакцией сервису по запросу в `firmware/main/voice_stream_wire.c` и `firmware/main/voice_stream_client.c`. Проверить отключение таймера на один ход, явный запасной клип и совместимость в `tests/firmware/test_voice_stream_wire.c` и `tests/firmware/test_voice_stream_client.c`.
 
 ### T010
 

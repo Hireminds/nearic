@@ -11,6 +11,7 @@
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "voice_audio.h"
@@ -42,6 +43,40 @@ typedef struct {
 
 static portMUX_TYPE stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static duplex_interval_t stats;
+
+/* Only the fast disabled check is lock-free. Both AFE tasks publish under stats_lock. */
+static atomic_bool profiling;
+static int64_t profile_start_us, profile_end_us;
+static nearic_duplex_timing_t timing;
+
+void nearic_audio_duplex_profile_until(uint64_t until_ms)
+{
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&stats_lock);
+    timing = (nearic_duplex_timing_t){0};
+    profile_start_us = now;
+    profile_end_us = (int64_t)until_ms * 1000;
+    atomic_store(&profiling, now < profile_end_us);
+    portEXIT_CRITICAL(&stats_lock);
+}
+
+nearic_duplex_timing_t nearic_audio_duplex_take_timing(void)
+{
+    portENTER_CRITICAL(&stats_lock);
+    const nearic_duplex_timing_t snapshot = timing;
+    timing = (nearic_duplex_timing_t){0};
+    portEXIT_CRITICAL(&stats_lock);
+    return snapshot;
+}
+
+static bool profiled_locked(int64_t start, int64_t end)
+{
+    if (end >= profile_end_us) {
+        atomic_store(&profiling, false);
+        return false;
+    }
+    return start >= profile_start_us;
+}
 
 static void merge_energy(nearic_signal_energy_t *total, nearic_signal_energy_t block)
 {
@@ -187,9 +222,14 @@ static void duplex_feed_task(void *arg)
     };
     atomic_store(&feed_alive, true);
     while (atomic_load(&duplex_running)) {
+        const bool measure = atomic_load(&profiling);
+        const int64_t start = measure ? esp_timer_get_time() : 0;
         const int read_bytes = (int)(n * 4U * sizeof(int16_t));
-        if (esp_codec_dev_read(mic_dev, rx_4ch, read_bytes) != ESP_CODEC_DEV_OK) {
+        const int read = esp_codec_dev_read(mic_dev, rx_4ch, read_bytes);
+        const int64_t read_done = measure ? esp_timer_get_time() : 0;
+        if (read != ESP_CODEC_DEV_OK) {
             portENTER_CRITICAL(&stats_lock);
+            if (measure) (void)profiled_locked(start, read_done);
             ++stats.rx_errors;
             portEXIT_CRITICAL(&stats_lock);
             silent_blocks = 0;
@@ -214,8 +254,16 @@ static void duplex_feed_task(void *arg)
          * lag the reference, so an instantaneous dip would make the echo tail look like a person. */
         ref_env_rms = nearic_voice_ref_envelope_step(ref_env_rms, nearic_signal_rms(eff_ref, n));
         atomic_store(&last_ref_rms, (uint16_t)(ref_env_rms > 65535U ? 65535U : ref_env_rms));
+        const int64_t prepared = measure ? esp_timer_get_time() : 0;
         const int fed = afe_iface->feed(afe_data, mr_2ch != NULL ? mr_2ch : rx_4ch);
+        const int64_t end = measure ? esp_timer_get_time() : 0;
         portENTER_CRITICAL(&stats_lock);
+        if (measure && profiled_locked(start, end)) {
+            timing.mic_read_us += read_done - start;
+            timing.prepare_us += prepared - read_done;
+            timing.feed_us += end - prepared;
+            ++timing.feed_calls;
+        }
         for (size_t i = 0; i < 4; ++i) merge_energy(&stats.raw[i], raw[i]);
         stats.raw_samples += n;
         ++stats.rx_frames;
@@ -244,7 +292,18 @@ static void duplex_fetch_task(void *arg)
     atomic_store(&fetch_alive, true);
 
     while (atomic_load(&duplex_running)) {
+        const bool measure = atomic_load(&profiling);
+        const int64_t start = measure ? esp_timer_get_time() : 0;
         afe_fetch_result_t *res = afe_iface->fetch(afe_data);
+        if (measure) {
+            const int64_t end = esp_timer_get_time();
+            portENTER_CRITICAL(&stats_lock);
+            if (profiled_locked(start, end)) {
+                timing.fetch_us += end - start;
+                ++timing.fetch_calls;
+            }
+            portEXIT_CRITICAL(&stats_lock);
+        }
         if (res == NULL || res->ret_value == ESP_FAIL || res->data == NULL || res->data_size <= 0) {
             portENTER_CRITICAL(&stats_lock);
             ++stats.afe_errors;

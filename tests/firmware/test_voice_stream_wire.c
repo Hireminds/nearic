@@ -122,9 +122,16 @@ int main(void)
     cJSON *hello_json = cJSON_Parse(hello);
     assert(hello_json != NULL);
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hello_json, "type")), "voice.hello") == 0);
-    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(hello_json, "capabilities")) == 6);
-    assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(cJSON_GetObjectItem(hello_json, "capabilities"), 5)), "conversations_v1"));
+    const cJSON *caps = cJSON_GetObjectItem(hello_json, "capabilities");
+    assert(cJSON_GetArraySize(caps) == 7);
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 4)), "local_wait_cues_v1"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 5)), "server_wait_cue_v1"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 6)), "conversations_v1"));
     cJSON_Delete(hello_json);
+    cJSON_free(hello);
+    hello = nearic_voice_wire_encode_hello_ex(NULL, false, NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP, 65);
+    assert(hello && strstr(hello, "server_wait_cue_v1") && strstr(hello, "local_wait_cues_v1"));
+    assert(!strstr(hello, "wake_word_hotswap_tflite_v1") && strstr(hello, "conversations_v1"));
     cJSON_free(hello);
 
     char *barge = nearic_voice_wire_encode_turn_start(
@@ -175,6 +182,16 @@ int main(void)
         "\"waitCueDelayMs\":100}", &ev));
     assert(!ev.has_follow_up_window);
     assert(!ev.has_wait_cue_delay);
+
+    assert(nearic_voice_wire_parse_server_event(
+        "{\"type\":\"voice.turn.eou\",\"turnId\":\"current\",\"serverWaitCue\":true}", &ev));
+    assert(ev.kind == NEARIC_VOICE_SERVER_TURN_EOU && ev.server_wait_cue);
+    assert(nearic_voice_wire_parse_server_event("{\"type\":\"voice.turn.eou\"}", &ev));
+    assert(!ev.server_wait_cue);
+    assert(nearic_voice_wire_parse_server_event("{\"type\":\"voice.turn.eou\",\"serverWaitCue\":false}", &ev));
+    assert(!ev.server_wait_cue);
+    assert(nearic_voice_wire_parse_server_event("{\"type\":\"voice.turn.eou\",\"serverWaitCue\":\"true\"}", &ev));
+    assert(!ev.server_wait_cue);
 
     assert(nearic_voice_wire_parse_server_event(
         "{\"type\":\"voice.playback.duck\",\"playbackStreamId\":13,\"gainPermille\":280,\"holdMs\":450}", &ev));

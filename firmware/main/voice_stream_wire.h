@@ -62,6 +62,9 @@ typedef struct {
     bool speaker_active;
     const char *afe_mode;
     uint32_t capture_ms, captured_frames, processed_frames, spotter_drops;
+    uint32_t profile_frames, queue_avg_us, queue_max_us, feature_avg_us, norm_avg_us;
+    uint32_t infer_avg_us, infer_calls, mic_read_avg_us, afe_prepare_avg_us;
+    uint32_t afe_feed_avg_us, afe_feed_calls, afe_fetch_avg_us, afe_fetch_calls;
     const char *afe_type;       /* Boot: "FD" full-duplex AEC with residual echo suppression, or "SR". */
     uint32_t sb_max_pct;        /* Turn end: highest near-end/speaker level ratio (percent) seen while speaking. */
     uint32_t sb_voice_frames;   /* Turn end: 20 ms frames with voice energy over own playback. */
@@ -113,6 +116,7 @@ typedef struct {
     bool has_follow_up_window;
     uint16_t wait_cue_delay_ms;
     bool has_wait_cue_delay;
+    bool server_wait_cue;
     nearic_voice_activation_mode_t activation_mode;
     bool has_activation_mode;
     bool conversations;

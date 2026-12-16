@@ -1,4 +1,5 @@
 #include "wake_spotter.h"
+#include "esp_timer.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -101,17 +102,6 @@ static bool ensure_mel_tables(void)
 
 static void fft_512(float re[NEARIC_SPOTTER_FFT_N], float im[NEARIC_SPOTTER_FFT_N])
 {
-    for (uint16_t i = 0; i < NEARIC_SPOTTER_FFT_N; ++i) {
-        const uint16_t j = g_bitrev[i];
-        if (j > i) {
-            const float tr = re[i];
-            re[i] = re[j];
-            re[j] = tr;
-            const float ti = im[i];
-            im[i] = im[j];
-            im[j] = ti;
-        }
-    }
     for (size_t len = 2U; len <= NEARIC_SPOTTER_FFT_N; len <<= 1) {
         const size_t half = len >> 1;
         const size_t step = NEARIC_SPOTTER_FFT_N / len;
@@ -151,14 +141,15 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
 
     float *re = spotter->fft_re;
     float *im = spotter->fft_im;
-    memset(re, 0, NEARIC_SPOTTER_FFT_N * sizeof(float));
+    /* Load the window in FFT order directly. The imaginary input is all zeros. */
+    for (size_t i = 480U; i < NEARIC_SPOTTER_FFT_N; ++i) re[g_bitrev[i]] = 0.0f;
     memset(im, 0, NEARIC_SPOTTER_FFT_N * sizeof(float));
     float prev = (float)win480[0];
     for (size_t i = 0; i < 480U; ++i) {
         const float cur = (float)win480[i];
         const float pre = cur - 0.97f * prev;
         prev = cur;
-        re[i] = (pre / 32768.0f) * g_hann_480[i];
+        re[g_bitrev[i]] = (pre / 32768.0f) * g_hann_480[i];
     }
     fft_512(re, im);
 
@@ -278,67 +269,46 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
     }
 }
 
-static bool normalize_window_to_mel_int8_at(nearic_wake_spotter_t *spotter,
-                                            size_t win_frames,
-                                            size_t lookback)
+#define TAIL_FRAMES 32U
+
+static uint8_t peak_from_histogram(const uint16_t histogram[201], unsigned rank)
 {
-    if (lookback > NEARIC_SPOTTER_LOOKBACK_FRAMES) {
-        lookback = 0U;
+    unsigned count = 0;
+    for (int v = 200; v > 0; --v) {
+        count += histogram[v];
+        if (count >= rank) return (uint8_t)v;
     }
-    if (win_frames < 32U || win_frames > NEARIC_SPOTTER_MAX_WINDOW_FRAMES) {
-        win_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
-    }
-    const size_t end_frame = NEARIC_SPOTTER_HISTORY_FRAMES - lookback;
-    const size_t start_frame = end_frame - win_frames;
-    const size_t total = win_frames * NEARIC_SPOTTER_MEL_BINS;
-    const size_t tail_start_frame = end_frame - 32U;
-    const size_t tail_bins = 32U * NEARIC_SPOTTER_MEL_BINS;
-    const uint8_t *src = &spotter->rel_q2_history[start_frame][0];
-    const uint8_t *tail = &spotter->rel_q2_history[tail_start_frame][0];
-    uint16_t hist_raw[201] = {0};
-    uint16_t hist_sustained[201] = {0};
+    return 0;
+}
 
-    for (size_t i = 0; i < tail_bins; ++i) {
-        const uint8_t v = tail[i] <= 200U ? tail[i] : 200U;
-        ++hist_raw[v];
+/* The previous tail still lies immediately before the newest row after shifting
+ * the history. Replace one outgoing row and one outgoing three-frame mean.
+ * extract_40bin_rel_q2 clamps every value to 0..200. */
+static void update_tail(nearic_wake_spotter_t *spotter)
+{
+    nearic_spotter_tail_t *t = &spotter->tail;
+    const size_t end = NEARIC_SPOTTER_HISTORY_FRAMES - 1U;
+    const uint8_t (*old)[NEARIC_SPOTTER_MEL_BINS] = &spotter->rel_q2_history[end - TAIL_FRAMES];
+    const uint8_t (*add)[NEARIC_SPOTTER_MEL_BINS] = &spotter->rel_q2_history[end - 2U];
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        --t->raw[old[0][m]];
+        ++t->raw[add[2][m]];
+        --t->sustained[(old[0][m] + old[1][m] + old[2][m] + 1U) / 3U];
+        ++t->sustained[(add[0][m] + add[1][m] + add[2][m] + 1U) / 3U];
     }
-    for (size_t f = tail_start_frame + 2U; f < end_frame; ++f) {
-        const uint8_t *r0 = spotter->rel_q2_history[f - 2U];
-        const uint8_t *r1 = spotter->rel_q2_history[f - 1U];
-        const uint8_t *r2 = spotter->rel_q2_history[f];
-        for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
-            uint16_t avg = (uint16_t)(((uint16_t)r0[m] + (uint16_t)r1[m] + (uint16_t)r2[m] + 1U) / 3U);
-            if (avg > 200U) avg = 200U;
-            ++hist_sustained[avg];
-        }
+    /* Lookback must use the exact contrast of the earlier window. */
+    for (size_t back = NEARIC_SPOTTER_LOOKBACK_FRAMES; back > 0; --back) {
+        t->peak_q2[back] = t->peak_q2[back - 1U];
+        t->sustained_q2[back] = t->sustained_q2[back - 1U];
     }
+    t->peak_q2[0] = peak_from_histogram(t->raw, 16U);
+    t->sustained_q2[0] = peak_from_histogram(t->sustained, 12U);
+}
 
-    uint16_t acc_sust = 0;
-    int sust_peak_q2 = 0;
-    for (int v = 200; v >= 0; --v) {
-        acc_sust = (uint16_t)(acc_sust + hist_sustained[v]);
-        if (acc_sust >= 12U) {
-            sust_peak_q2 = v;
-            break;
-        }
-    }
-    if (lookback == 0U) {
-        spotter->last_sust_peak_q2 = (uint8_t)sust_peak_q2;
-    }
-    if (sust_peak_q2 < 16) { /* +4.0 dB: skips pure silence/stationary hiss while preserving far-field & NS speech */
-        return false;
-    }
-
-    uint16_t acc_top = 0;
-    int peak_q2 = 0;
-    for (int v = 200; v >= 0; --v) {
-        acc_top = (uint16_t)(acc_top + hist_raw[v]);
-        if (acc_top >= 16U) {
-            peak_q2 = v;
-            break;
-        }
-    }
-
+static void pack_window(nearic_wake_spotter_t *spotter, size_t win_frames, size_t lookback)
+{
+    const size_t start = NEARIC_SPOTTER_HISTORY_FRAMES - lookback - win_frames;
+    const int peak_q2 = spotter->tail.peak_q2[lookback];
     int span_q2 = (peak_q2 * 118 + 50) / 100;
     if (span_q2 < 48) span_q2 = 48;   /* 12.0 dB minimum dynamic span */
     if (span_q2 > 192) span_q2 = 192; /* 48.0 dB maximum dynamic span */
@@ -356,11 +326,26 @@ static bool normalize_window_to_mel_int8_at(nearic_wake_spotter_t *spotter,
         }
     }
 
-    int8_t *dst = &spotter->mel_history[0][0];
-    for (size_t i = 0; i < total; ++i) {
-        dst[i] = lut[src[i] <= 200U ? src[i] : 200U];
+    for (size_t f = 0; f < win_frames; ++f) {
+        for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+            spotter->mel_history[f][m] = lut[spotter->rel_q2_history[start + f][m]];
+        }
     }
-    return true;
+}
+
+static bool evaluate_window(nearic_wake_spotter_t *spotter, size_t frames, size_t lookback,
+                            uint8_t *score, nearic_spotter_timing_t *timing)
+{
+    const int64_t start = timing ? esp_timer_get_time() : 0;
+    pack_window(spotter, frames, lookback);
+    const int64_t packed = timing ? esp_timer_get_time() : 0;
+    const bool ok = nearic_tflm_eval_window(&spotter->mel_history[0][0], frames * NEARIC_SPOTTER_MEL_BINS, score);
+    if (timing) {
+        timing->infer_us += (uint32_t)(esp_timer_get_time() - packed);
+        ++timing->infer_calls;
+        timing->norm_us += (uint32_t)(packed - start);
+    }
+    return ok;
 }
 
 static uint8_t *spotter_alloc_aligned16(size_t bytes)
@@ -443,6 +428,9 @@ static void spotter_reset_frontend(nearic_wake_spotter_t *spotter)
 {
     memset(spotter->mel_history, -128, sizeof(spotter->mel_history));
     memset(spotter->rel_q2_history, 0, sizeof(spotter->rel_q2_history));
+    memset(&spotter->tail, 0, sizeof(spotter->tail));
+    spotter->tail.raw[0] = TAIL_FRAMES * NEARIC_SPOTTER_MEL_BINS;
+    spotter->tail.sustained[0] = (TAIL_FRAMES - 2U) * NEARIC_SPOTTER_MEL_BINS;
     memset(spotter->prev_pcm, 0, sizeof(spotter->prev_pcm));
     for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
         spotter->noise_floor_db[m] = -65.0f;
@@ -647,6 +635,17 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
                                           bool speaker_active,
                                           uint8_t *out_score_scaled)
 {
+    return nearic_wake_spotter_process_frame_profiled(spotter, pcm_frame, vad_speech, speaker_active, out_score_scaled, NULL);
+}
+
+bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
+                                               const int16_t pcm_frame[320],
+                                               bool vad_speech,
+                                               bool speaker_active,
+                                               uint8_t *out_score_scaled,
+                                               nearic_spotter_timing_t *timing)
+{
+    if (timing) *timing = (nearic_spotter_timing_t){0};
     if (out_score_scaled != NULL) {
         *out_score_scaled = 0;
     }
@@ -654,11 +653,18 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
         return false;
     }
 
+    const int64_t start = timing ? esp_timer_get_time() : 0;
     memmove(&spotter->rel_q2_history[0],
             &spotter->rel_q2_history[1],
             (NEARIC_SPOTTER_HISTORY_FRAMES - 1U) * NEARIC_SPOTTER_MEL_BINS);
     extract_40bin_rel_q2(
         spotter, pcm_frame, vad_speech, speaker_active, spotter->rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES - 1U]);
+    const int64_t extracted = timing ? esp_timer_get_time() : 0;
+    update_tail(spotter);
+    if (timing) {
+        timing->feature_us = (uint32_t)(extracted - start);
+        timing->norm_us = (uint32_t)(esp_timer_get_time() - extracted);
+    }
     if (spotter->frames_filled < NEARIC_SPOTTER_HISTORY_FRAMES) {
         ++spotter->frames_filled;
     }
@@ -700,10 +706,11 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
             ? (size_t)spotter->model_window_frames
             : NEARIC_SPOTTER_WINDOW_FRAMES;
 
-    if (!normalize_window_to_mel_int8_at(spotter, win_frames, 0U)) {
-        if (spotter->last_sust_peak_q2 > spotter->attempt_sust_peak_q2) {
-            spotter->attempt_sust_peak_q2 = spotter->last_sust_peak_q2;
-        }
+    spotter->last_sust_peak_q2 = spotter->tail.sustained_q2[0];
+    if (spotter->last_sust_peak_q2 > spotter->attempt_sust_peak_q2) {
+        spotter->attempt_sust_peak_q2 = spotter->last_sust_peak_q2;
+    }
+    if (spotter->last_sust_peak_q2 < 16U) { /* +4 dB energy gate even on a skipped frame. */
         if (spotter->attempt_frames >= 150U) {
             spotter_finalize_attempt(spotter, false);
         }
@@ -714,10 +721,6 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
         spotter->zoom_remaining = 0;
         return false;
     }
-    if (spotter->last_sust_peak_q2 > spotter->attempt_sust_peak_q2) {
-        spotter->attempt_sust_peak_q2 = spotter->last_sust_peak_q2;
-    }
-
     /* Adaptive stride: coarse scan every 40 ms (stride=2) both in background and during speaker
      * playback so voice barge-in stays responsive, immediately zooming to 20 ms (stride=1) +
      * retroactively checking skipped Mel frames in rel_q2_history whenever a wake candidate rises. */
@@ -739,10 +742,7 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
     }
 
     uint8_t score_now = 0;
-    if (!nearic_tflm_eval_window(
-            &spotter->mel_history[0][0],
-            win_frames * NEARIC_SPOTTER_MEL_BINS,
-            &score_now)) {
+    if (!evaluate_window(spotter, win_frames, 0U, &score_now, timing)) {
         spotter->hit_streak = 0;
         spotter->hit_grace = 0;
         spotter->skipped_frames = 0;
@@ -755,16 +755,12 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
         score_now >= SPOTTER_LOOKBACK_ARM_SCORE) {
         for (size_t back = spotter->skipped_frames; back >= 1U; --back) {
             if (spotter->frames_filled >= 16U + back &&
-                normalize_window_to_mel_int8_at(spotter, win_frames, back)) {
+                spotter->tail.sustained_q2[back] >= 16U) {
                 uint8_t score_back = 0;
-                if (nearic_tflm_eval_window(
-                        &spotter->mel_history[0][0],
-                        win_frames * NEARIC_SPOTTER_MEL_BINS,
-                        &score_back)) {
+                if (evaluate_window(spotter, win_frames, back, &score_back, timing)) {
                     spotter_record_score(spotter, score_back);
                     if (spotter_step_fsm(spotter, score_back, coarse_stride)) {
                         spotter_record_score(spotter, score_now);
-                        (void)normalize_window_to_mel_int8_at(spotter, win_frames, 0U);
                         if (out_score_scaled != NULL) {
                             *out_score_scaled = score_now >= score_back ? score_now : score_back;
                         }
@@ -774,7 +770,6 @@ bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
                 }
             }
         }
-        (void)normalize_window_to_mel_int8_at(spotter, win_frames, 0U);
     }
     spotter->skipped_frames = 0U;
 

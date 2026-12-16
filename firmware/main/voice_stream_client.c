@@ -73,7 +73,12 @@ static TaskHandle_t wake_dl_task;
 static atomic_bool voice_available;
 static atomic_bool spotter_available;
 static atomic_bool store_available;
-static uint64_t spotter_diag_until_ms;
+static uint64_t spotter_diag_until_ms, spotter_diag_since_us;
+typedef struct {
+    uint64_t queue_us, feature_us, norm_us, infer_us;
+    uint32_t frames, queue_max_us, infer_calls;
+} spotter_interval_t;
+static spotter_interval_t spotter_interval;
 
 static portMUX_TYPE init_status_lock = portMUX_INITIALIZER_UNLOCKED;
 static nearic_voice_init_status_t g_init_status = {
@@ -150,7 +155,7 @@ static uint64_t last_progress_sent_ms;
 #define SPOTTER_STACK_BYTES 16384U
 typedef struct {
     int16_t pcm[NEARIC_VOICE_FRAME_SAMPLES];
-    uint64_t captured_ms;
+    uint64_t captured_ms, queued_us;
     uint32_t epoch;
     uint32_t sequence;
     uint16_t ref_rms;
@@ -762,11 +767,39 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
                             nearic_audio_player_is_playing();
     frame->in_window = st == NEARIC_PRESENCE_FOLLOW_UP && now < g_presence.follow_up_deadline_ms;
     if (frame->in_window) ++g_presence.followup_pending;
+    frame->queued_us = spotter_diag_until_ms > now ? (uint64_t)esp_timer_get_time() : 0;
     xSemaphoreGive(voice_lock);
     xTaskNotifyGive(spotter_task);
 }
 
-static void process_spotter_frame(const spotter_frame_t *frame)
+static uint32_t average_us(uint64_t total, uint32_t count)
+{
+    return count ? (uint32_t)(total / count) : 0;
+}
+
+/* Report the interval since the last attempt. DMA, AFE, PCM and TFLM calls
+ * are different units and must not share a denominator. */
+static void take_profile_locked(nearic_voice_diag_t *diag)
+{
+    const nearic_duplex_timing_t afe = nearic_audio_duplex_take_timing();
+    const spotter_interval_t p = spotter_interval;
+    spotter_interval = (spotter_interval_t){0};
+    diag->profile_frames = p.frames;
+    diag->queue_max_us = p.queue_max_us;
+    diag->queue_avg_us = average_us(p.queue_us, p.frames);
+    diag->feature_avg_us = average_us(p.feature_us, p.frames);
+    diag->norm_avg_us = average_us(p.norm_us, p.frames);
+    diag->infer_calls = p.infer_calls;
+    diag->infer_avg_us = average_us(p.infer_us, p.infer_calls);
+    diag->mic_read_avg_us = average_us(afe.mic_read_us, afe.feed_calls);
+    diag->afe_prepare_avg_us = average_us(afe.prepare_us, afe.feed_calls);
+    diag->afe_feed_calls = afe.feed_calls;
+    diag->afe_feed_avg_us = average_us(afe.feed_us, afe.feed_calls);
+    diag->afe_fetch_calls = afe.fetch_calls;
+    diag->afe_fetch_avg_us = average_us(afe.fetch_us, afe.fetch_calls);
+}
+
+static void process_spotter_frame(const spotter_frame_t *frame, uint64_t dequeued_us)
 {
     const bool vad_speech = frame->vad_speech;
     const uint16_t ref_rms = frame->ref_rms;
@@ -776,12 +809,13 @@ static void process_spotter_frame(const spotter_frame_t *frame)
     uint8_t current_voice_q2 = 0;
     const bool spotter_ready = spotter_lock != NULL && atomic_load(&spotter_available) && g_spotter != NULL;
     nearic_spotter_attempt_t finished_attempt = {0};
+    nearic_spotter_timing_t timing = {0};
     bool has_attempt = false;
     if (spotter_ready) {
         xSemaphoreTake(spotter_lock, portMAX_DELAY);
         if (g_spotter != NULL) {
-            spotter_hit = nearic_wake_spotter_process_frame_ex(
-                g_spotter, frame->pcm, vad_speech, frame->speaker_active, NULL);
+            spotter_hit = nearic_wake_spotter_process_frame_profiled(
+                g_spotter, frame->pcm, vad_speech, frame->speaker_active, NULL, dequeued_us ? &timing : NULL);
             current_voice_q2 = nearic_wake_spotter_current_voice_q2(g_spotter);
             has_attempt = nearic_wake_spotter_take_attempt(g_spotter, &finished_attempt);
         }
@@ -808,6 +842,17 @@ static void process_spotter_frame(const spotter_frame_t *frame)
         g_soft_barge.streak = 0;
         g_soft_barge.grace_used = false;
     }
+    if (dequeued_us && spotter_ready && frame->queued_us >= spotter_diag_since_us &&
+        spotter_diag_until_ms > now_monotonic_ms()) {
+        const uint32_t age = (uint32_t)(dequeued_us - frame->queued_us);
+        spotter_interval.queue_us += age;
+        if (age > spotter_interval.queue_max_us) spotter_interval.queue_max_us = age;
+        ++spotter_interval.frames;
+        spotter_interval.feature_us += timing.feature_us;
+        spotter_interval.norm_us += timing.norm_us;
+        spotter_interval.infer_us += timing.infer_us;
+        spotter_interval.infer_calls += timing.infer_calls;
+    }
     if (has_attempt && spotter_diag_until_ms > now_monotonic_ms()) {
         nearic_voice_diag_t sdiag = {
             .event = NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT,
@@ -822,6 +867,7 @@ static void process_spotter_frame(const spotter_frame_t *frame)
             .clean_peak = finished_attempt.clean_peak,
             .speaker_active = finished_attempt.speaker_active,
         };
+        take_profile_locked(&sdiag);
         enqueue_diag_locked(sdiag);
     }
 
@@ -946,8 +992,11 @@ static void spotter_worker(void *arg)
             spotter_head = (spotter_head + 1U) % SPOTTER_QUEUE_CAP;
             --spotter_count;
             const bool current = frame.epoch == g_presence.detection_epoch;
+            const uint64_t dequeue = frame.queued_us ? (uint64_t)esp_timer_get_time() : 0;
+            const bool profile = dequeue && frame.queued_us >= spotter_diag_since_us &&
+                                 dequeue < spotter_diag_until_ms * 1000ULL;
             xSemaphoreGive(voice_lock);
-            if (current) process_spotter_frame(&frame);
+            if (current) process_spotter_frame(&frame, profile ? dequeue : 0);
         }
     }
 }
@@ -1005,10 +1054,20 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
     }
     const uint64_t now_ms = now_monotonic_ms();
 
+    /* Reject late turn controls before applying any timers. Legacy EOU can
+     * omit the id. Delegating the wait cue always requires a matching id. */
+    const bool capturing = g_soft_barge.active || g_presence.state == NEARIC_PRESENCE_LISTEN;
+    if (ev.kind == NEARIC_VOICE_SERVER_TURN_EOU || ev.kind == NEARIC_VOICE_SERVER_TURN_WAIT_CUE ||
+        (capturing && ev.kind == NEARIC_VOICE_SERVER_TURN_CANCELLED)) {
+        const char *turn_id = g_soft_barge.active ? g_soft_barge.turn_id : g_presence.turn.turn_id;
+        if (ev.server_wait_cue && !ev.turn_id[0]) return;
+        if (ev.turn_id[0] && strcmp(ev.turn_id, turn_id)) return;
+    }
+
     if (ev.has_follow_up_window) {
         nearic_presence_set_follow_up_window(&g_presence, ev.follow_up_window_ms);
     }
-    if (ev.has_wait_cue_delay) {
+    if (ev.has_wait_cue_delay && !ev.server_wait_cue) {
         nearic_presence_set_wait_cue_delay(&g_presence, ev.wait_cue_delay_ms);
     }
     if (ev.has_activation_mode) {
@@ -1018,6 +1077,9 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         spotter_diag_until_ms = ev.spotter_diag_enabled
             ? (now_ms + (uint64_t)ev.spotter_diag_ttl_sec * 1000ULL)
             : 0ULL;
+        spotter_diag_since_us = (uint64_t)esp_timer_get_time();
+        spotter_interval = (spotter_interval_t){0};
+        nearic_audio_duplex_profile_until(spotter_diag_until_ms);
     }
     if (ev.desired_wake.present &&
         atomic_load(&store_available) &&
@@ -1035,14 +1097,6 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         fx->has_desired_hero = true;
         fx->hero_voice_busy = g_presence.ota_locked;
         fx->desired_hero = ev.desired_hero;
-    }
-
-    /* A late acknowledgement for a different turn cannot close the current capture.
-     * Older services may omit the id. */
-    if ((ev.kind == NEARIC_VOICE_SERVER_TURN_EOU || ev.kind == NEARIC_VOICE_SERVER_TURN_CANCELLED) &&
-        ev.turn_id[0] && (g_soft_barge.active || g_presence.state == NEARIC_PRESENCE_LISTEN)) {
-        const char *capture_id = g_soft_barge.active ? g_soft_barge.turn_id : g_presence.turn.turn_id;
-        if (strcmp(ev.turn_id, capture_id) != 0) return;
     }
 
     if (dictation.question[0]) {
@@ -1081,12 +1135,14 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
             }
             promote_soft_barge_to_listen_locked(now_ms, false);
         }
-        if (nearic_presence_on_eou(&g_presence,
-                                   ev.has_wait_cue_delay ? ev.wait_cue_delay_ms : g_presence.wait_cue_delay_ms,
-                                   now_ms)) {
+        if (nearic_presence_on_eou(&g_presence, g_presence.wait_cue_delay_ms, now_ms)) {
             purge_unsent_tx_pcm();
             report_turn_end_locked(false);
             fx->play_listen_end_earcon = true;
+        }
+        /* A tap may already have ended LISTEN and armed this turn's local timer. */
+        if (ev.server_wait_cue && g_presence.state == NEARIC_PRESENCE_WORK) {
+            g_presence.wait_cue_armed = false;
         }
         break;
 
