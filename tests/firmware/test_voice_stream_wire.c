@@ -122,7 +122,8 @@ int main(void)
     cJSON *hello_json = cJSON_Parse(hello);
     assert(hello_json != NULL);
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hello_json, "type")), "voice.hello") == 0);
-    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(hello_json, "capabilities")) == 5);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(hello_json, "capabilities")) == 6);
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(cJSON_GetObjectItem(hello_json, "capabilities"), 5)), "conversations_v1"));
     cJSON_Delete(hello_json);
     cJSON_free(hello);
 

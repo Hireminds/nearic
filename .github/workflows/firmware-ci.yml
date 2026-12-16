@@ -97,29 +97,13 @@ jobs:
             tests/firmware/test_hero_store.c firmware/main/hero_store.c firmware/main/hero_pack.c \
             "$mbedtls_dir/library/libmbedcrypto.a" -o "$RUNNER_TEMP/nearic-hero-store-test"
           "$RUNNER_TEMP/nearic-hero-store-test"
-          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
-            tests/firmware/test_voice_stream_wire.c firmware/main/voice_stream_wire.c \
-            firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
-            "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-wire-test"
-          "$RUNNER_TEMP/nearic-voice-stream-wire-test"
+          IDF_PATH=/opt/esp/idf bash scripts/test-conversations.sh
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
             tests/firmware/test_voice_presence.c firmware/main/voice_presence.c \
             firmware/main/voice_waiting_clips.c firmware/main/voice_stream_wire.c \
             firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-presence-test"
           "$RUNNER_TEMP/nearic-voice-presence-test"
-          test_voice_stream_client() {
-            cc "${flags[@]}" "$@" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
-              tests/firmware/test_voice_stream_client.c firmware/main/voice_stream_client.c \
-              firmware/main/voice_presence.c firmware/main/voice_preroll.c firmware/main/voice_waiting_clips.c \
-              firmware/main/audio_player.c firmware/main/voice_earcon.c firmware/main/voice_stream_wire.c \
-              firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
-              "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-client-test"
-            "$RUNNER_TEMP/nearic-voice-stream-client-test"
-            "$RUNNER_TEMP/nearic-voice-stream-client-test" --fail-psram
-          }
-          test_voice_stream_client
-          test_voice_stream_client -DCONFIG_NEARIC_VOICE_SOFT_BARGE=1
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
             tests/firmware/test_wake_spotter.c firmware/main/wake_spotter.c \
             firmware/main/wake_word_store.c \
@@ -142,6 +126,7 @@ jobs:
           source /opt/esp/idf/export.sh
           idf.py -C firmware set-target esp32s3
           idf.py -C firmware build
+          bash scripts/test-conversations.sh --with-lvgl
           test -s firmware/build/nearic.bin
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             release_tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'

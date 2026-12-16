@@ -70,6 +70,8 @@ static uint32_t last_interrupted_stream, last_interrupted_ms;
 static uint32_t yield_playback_at_ms;
 static uint16_t last_turn_start_preroll_ms;
 static char last_turn_start_id[37];
+static char last_session[NEARIC_CONVERSATION_KEY], last_question[NEARIC_CONVERSATION_KEY];
+static unsigned last_generation, last_revision;
 static uint16_t stub_ref_rms;
 static unsigned ref_reset_count;
 static bool spotter_matches = true;
@@ -221,6 +223,11 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
     }
     if (!strcmp(type, "voice.turn.start")) {
         ++turn_start_count;
+        strcpy(last_session, nearic_conversation_text(message, "sessionId"));
+        strcpy(last_question, nearic_conversation_text(message, "questionId"));
+        last_generation = nearic_conversation_number(message, "generation");
+        last_revision = nearic_conversation_number(message, "revision");
+        if (last_question[0]) assert(strlen(nearic_conversation_text(message, "answerId")) == 36);
         const cJSON *interrupted = cJSON_GetObjectItem(message, "interrupted");
         last_turn_start_has_interrupted = cJSON_IsObject(interrupted);
         if (last_turn_start_has_interrupted) {
@@ -669,6 +676,124 @@ static void test_document_work(bool after_eof)
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
 }
 
+static void test_conversations(const int16_t speech[320])
+{
+    nearic_conversation_update_t update;
+    const nearic_answer_target_t question = {.recipient = {.generation = 3, .session = "B"}, .question = "q2"};
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    json("{\"type\":\"voice.ready\"}");
+    nearic_voice_conversation_poll(&update);
+    unsigned starts = turn_start_count;
+    assert(!update.supported && !nearic_voice_conversation_dictate(update.epoch, &question));
+    assert(state() == NEARIC_PRESENCE_SLEEP && turn_start_count == starts);
+    json("{\"type\":\"voice.ready\",\"conversations\":true}");
+    nearic_voice_conversation_poll(&update);
+    assert(update.supported && update.changed);
+    const uint32_t epoch = update.epoch;
+    char id[37], page[640];
+    assert(nearic_voice_conversation_send(epoch, &(nearic_conversation_request_t){0}, id));
+    json("{\"type\":\"conversation.snapshot\",\"requestId\":\"late\",\"revision\":1,\"activeSessionId\":null,"
+         "\"messages\":[],\"questions\":[],\"sessions\":[]}");
+    nearic_voice_conversation_poll(&update);
+    assert(!update.snapshot);
+
+    snprintf(page, sizeof(page), "{\"type\":\"conversation.snapshot\",\"requestId\":\"%s\","
+             "\"revision\":9,\"activeSessionId\":\"A\",\"activeGeneration\":1,"
+             "\"messages\":[],\"sessions\":[],\"questions\":[{\"sessionId\":\"B\",\"generation\":3,"
+             "\"questionId\":\"q2\",\"state\":\"open\",\"canAnswer\":true,\"allowText\":true}]}", id);
+    /* Fragmented WSS messages include at least 64 KiB of payload space, plus the terminator.
+     * A one-byte overflow must discard the entire document, not a valid prefix. */
+    char *large = malloc(NEARIC_CONVERSATION_FRAME_MAX + 1);
+    assert(large);
+    memset(large, ' ', NEARIC_CONVERSATION_FRAME_MAX + 1);
+    memcpy(large, page, strlen(page));
+    receive(1, large, NEARIC_CONVERSATION_FRAME_MAX + 1);
+    nearic_voice_conversation_poll(&update);
+    assert(!update.snapshot);
+    for (int offset = 0; offset < (int)NEARIC_CONVERSATION_FRAME_MAX; offset += 1024) {
+        esp_websocket_event_data_t part = {.op_code = 1, .data_ptr = large + offset, .data_len = 1024,
+            .payload_len = NEARIC_CONVERSATION_FRAME_MAX, .payload_offset = offset, .fin = true};
+        ws_handler(NULL, NULL, WEBSOCKET_EVENT_DATA, &part);
+    }
+    free(large);
+    nearic_voice_conversation_poll(&update);
+    assert(update.snapshot);
+    cJSON_Delete(update.snapshot);
+
+    hw_muted = true;
+    assert(!nearic_voice_conversation_dictate(epoch, &question));
+    hw_muted = false;
+
+    /* Ordinary speech during playback must not be included in a later answer to B. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":22,\"final\":false}");
+    frame(22, 9, false);
+#ifndef CONFIG_NEARIC_VOICE_SOFT_BARGE
+    const unsigned before_answer = bin_sent_count;
+    spotter_matches = false;
+    for (unsigned f = 0; f < 2 * VOICE_SOFT_BARGE_QUIET_FRAMES; ++f)
+        on_frame(speech, true, 2900, NULL);
+    tick();
+    assert(turn_start_count == starts && bin_sent_count == before_answer);
+#else
+    (void)speech;
+#endif
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(22));
+    assert(nearic_voice_conversation_dictate(epoch, &question));
+    assert(!nearic_audio_player_voice_stream_busy(22));
+    assert(!nearic_voice_conversation_dictate(epoch, &question));
+    assert(!nearic_voice_stream_client_tap_to_talk());
+    tick();
+    assert(turn_start_count == starts + 1 && last_turn_start_preroll_ms == 0);
+    assert(!strcmp(last_session, "B") && !strcmp(last_question, "q2") && last_generation == 3);
+    const unsigned sent = bin_sent_count, cancellations = turn_cancel_sent;
+    capture_frame((int16_t[320]){12}, true, 20, NULL);
+    assert(nearic_voice_conversation_finish(true));
+    tick();
+    assert(state() == NEARIC_PRESENCE_SLEEP && bin_sent_count == sent && turn_cancel_sent == cancellations + 1);
+    assert(!nearic_voice_conversation_finish(false));
+
+    assert(nearic_voice_conversation_dictate(epoch, &question));
+    tick();
+    capture_frame((int16_t[320]){33}, true, 20, NULL);
+    const unsigned ended = audio_end_sent;
+    assert(nearic_voice_conversation_finish(false));
+    tick();
+    assert(audio_end_sent == ended + 1 && last_tx_sample == 33);
+    nearic_voice_conversation_poll(&update);
+    assert(update.transcribing && !update.recording);
+    json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"answer_sent\"}");
+    nearic_voice_conversation_poll(&update);
+    assert(!update.transcribing && update.answer_sent && update.changed && state() == NEARIC_PRESENCE_SLEEP);
+
+    /* Answering a background question never switches the target of regular speech. */
+    assert(nearic_voice_stream_client_tap_to_talk());
+    tick();
+    assert(!strcmp(last_session, "A") && !*last_question && last_generation == 1 && last_revision == 9);
+    json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"conversation_conflict\"}");
+    nearic_voice_conversation_poll(&update);
+    assert(update.conflict);
+    assert(nearic_voice_conversation_dictate(epoch, &question));
+    assert(nearic_voice_conversation_send(epoch, &(nearic_conversation_request_t){0}, id));
+    snprintf(page, sizeof(page), "{\"type\":\"conversation.snapshot\",\"requestId\":\"%s\","
+             "\"revision\":10,\"activeSessionId\":null,\"messages\":[],\"sessions\":[],\"questions\":[]}", id);
+    json(page);
+    tick();
+    assert(state() == NEARIC_PRESENCE_SLEEP);
+    /* Disconnect before the TX worker runs. A legacy service must receive no stale start or PCM. */
+    const unsigned sent_starts = turn_start_count, sent_audio = bin_sent_count;
+    assert(nearic_voice_conversation_dictate(epoch, &question));
+    capture_frame((int16_t[320]){56}, true, 20, NULL);
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    json("{\"type\":\"voice.ready\"}");
+    tick();
+    assert(turn_start_count == sent_starts && bin_sent_count == sent_audio);
+    nearic_voice_conversation_poll(&update);
+    assert(update.epoch != epoch && !update.supported && !update.snapshot);
+    assert(!nearic_voice_conversation_dictate(epoch, &question));
+}
+
 int main(int argc, char **argv)
 {
     fail_psram = argc == 2 && !strcmp(argv[1], "--fail-psram");
@@ -1080,5 +1205,6 @@ int main(int argc, char **argv)
     assert(state() == NEARIC_PRESENCE_OFFLINE);
     drain();
     assert(cue_samples == 1600 && output[1600] == 0x606);
+    test_conversations(double_talk);
     return 0;
 }

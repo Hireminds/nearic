@@ -121,19 +121,21 @@ char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_w
         "wake_word_hotswap_tflite_v1",
         "barge_in_80ms",
         "local_wait_cues_v1",
+        "conversations_v1",
     };
     static const char *const caps_no_spotter[] = {
         "voice_duplex_v1",
         "afe_aec_2mic_es7210",
         "barge_in_80ms",
         "local_wait_cues_v1",
+        "conversations_v1",
     };
     static const char *const codecs[] = {"pcm_s16le_16k"};
 
     cJSON *root = cJSON_CreateObject();
     cJSON *caps_arr = spotter_available
-        ? cJSON_CreateStringArray(caps_full, 5)
-        : cJSON_CreateStringArray(caps_no_spotter, 4);
+        ? cJSON_CreateStringArray(caps_full, 6)
+        : cJSON_CreateStringArray(caps_no_spotter, 5);
     cJSON *codecs_arr = cJSON_CreateStringArray(codecs, 1);
     if (root == NULL || caps_arr == NULL || codecs_arr == NULL) {
         cJSON_Delete(root);
@@ -191,6 +193,17 @@ char *nearic_voice_wire_encode_turn_start(const char *turn_id,
                                           uint32_t interrupted_stream_id,
                                           uint32_t interrupted_played_ms)
 {
+    return nearic_voice_wire_encode_addressed_turn(turn_id, turn_slot, trigger, preroll_ms, wake_word_id,
+                                                    interrupted_stream_id, interrupted_played_ms, NULL, NULL);
+}
+
+char *nearic_voice_wire_encode_addressed_turn(const char *turn_id, uint16_t turn_slot,
+                                              nearic_voice_trigger_t trigger, uint16_t preroll_ms,
+                                              const char *wake_word_id, uint32_t interrupted_stream_id,
+                                              uint32_t interrupted_played_ms,
+                                              const nearic_recipient_t *recipient,
+                                              const nearic_answer_target_t *target)
+{
     if (turn_id == NULL || turn_id[0] == '\0') {
         return NULL;
     }
@@ -198,13 +211,35 @@ char *nearic_voice_wire_encode_turn_start(const char *turn_id,
     if (root == NULL) {
         return NULL;
     }
-    cJSON_AddStringToObject(root, "type", "voice.turn.start");
-    cJSON_AddStringToObject(root, "turnId", turn_id);
-    cJSON_AddNumberToObject(root, "turnSlot", turn_slot);
-    cJSON_AddStringToObject(root, "trigger", nearic_voice_trigger_str(trigger));
-    cJSON_AddNumberToObject(root, "prerollMs", preroll_ms);
-    if (wake_word_id != NULL && wake_word_id[0] != '\0') {
-        cJSON_AddStringToObject(root, "wakeWordId", wake_word_id);
+    if (!cJSON_AddStringToObject(root, "type", "voice.turn.start") ||
+        !cJSON_AddStringToObject(root, "turnId", turn_id) ||
+        !cJSON_AddNumberToObject(root, "turnSlot", turn_slot) ||
+        !cJSON_AddStringToObject(root, "trigger", nearic_voice_trigger_str(trigger)) ||
+        !cJSON_AddNumberToObject(root, "prerollMs", preroll_ms) ||
+        (wake_word_id && *wake_word_id && !cJSON_AddStringToObject(root, "wakeWordId", wake_word_id))) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    /* A failed allocation must never downgrade a dictated answer to an ordinary turn. */
+    if (target) {
+        recipient = &target->recipient;
+        if (trigger != NEARIC_VOICE_TRIGGER_TAP_TO_TALK || !recipient->session[0] ||
+            !target->question[0] || !target->answer_id[0] ||
+            !cJSON_AddStringToObject(root, "questionId", target->question) ||
+            !cJSON_AddStringToObject(root, "answerId", target->answer_id)) {
+            cJSON_Delete(root);
+            return NULL;
+        }
+    }
+    if (recipient) {
+        const bool ok = recipient->session[0]
+            ? cJSON_AddStringToObject(root, "sessionId", recipient->session) &&
+              cJSON_AddNumberToObject(root, "generation", recipient->generation)
+            : cJSON_AddNullToObject(root, "sessionId") != NULL;
+        if (!ok || (!target && !cJSON_AddNumberToObject(root, "revision", recipient->revision))) {
+            cJSON_Delete(root);
+            return NULL;
+        }
     }
     if (interrupted_stream_id > 0) {
         cJSON *intr = cJSON_CreateObject();
@@ -540,6 +575,7 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
 
     if (strcmp(type, "voice.ready") == 0) {
         out_event->kind = NEARIC_VOICE_SERVER_READY;
+        out_event->conversations = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "conversations"));
         parse_desired_wake(cJSON_GetObjectItemCaseSensitive(root, "desiredWakeWord"), &out_event->desired_wake);
         const cJSON *sdt = cJSON_GetObjectItemCaseSensitive(root, "spotterDiagTtlSec");
         if (cJSON_IsNumber(sdt) && sdt->valuedouble > 0) {

@@ -9,6 +9,8 @@
 #include "box_ui/box_tokens.h"
 #include "box_ui/box_ui.h"
 #include "demo_runtime.h"
+#include "conversation_ui.h"
+#include "ui_layout.h"
 #include "esp_timer.h"
 #include "hero_player.h"
 #include "network.h"
@@ -176,16 +178,7 @@ static struct {
     lv_obj_t *inbox_title_label;
     lv_obj_t *inbox_list;
 
-    // Request / Receipt overlay
-    lv_obj_t *request_overlay;
-    lv_obj_t *request_title_bar_label;
-    lv_obj_t *request_later_btn;
-    lv_obj_t *request_body;
-    lv_obj_t *request_prompt_title;
-    lv_obj_t *request_prompt_detail;
-    lv_obj_t *request_actions_wrap;
-    lv_obj_t *request_receipt;
-    lv_obj_t *receipt_heading;
+    nearic_request_ui_t request;
 
     // Runtime state
     nearic_demo_wifi_cb_t on_wifi_change;
@@ -235,43 +228,6 @@ static void show_overlay(active_overlay_t next);
 static void go_to_tile(int col, bool animate);
 static void open_settings_sheet(bool animate);
 static void close_settings_sheet(bool animate);
-
-static void set_visible(lv_obj_t *obj, bool visible)
-{
-    if (obj == NULL) return;
-    if (visible) {
-        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-static lv_obj_t *plain_box(lv_obj_t *parent, int32_t w, int32_t h)
-{
-    lv_obj_t *obj = lv_obj_create(parent);
-    lv_obj_remove_style_all(obj);
-    lv_obj_set_size(obj, w, h);
-    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
-    return obj;
-}
-
-static lv_obj_t *make_icon_hit(lv_obj_t *parent, const char *icon_name, box_icon_size_t size,
-                               uint32_t color, lv_event_cb_t on_click)
-{
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_remove_style_all(btn);
-    lv_obj_set_size(btn, BOX_SIZE_TOUCH, BOX_SIZE_TOUCH);
-    lv_obj_set_style_opa(btn, LV_OPA_70, LV_STATE_PRESSED);
-    lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *ic = box_icon(btn, icon_name, size, color);
-    if (ic != NULL) {
-        lv_obj_center(ic);
-    }
-    if (on_click != NULL) {
-        lv_obj_add_event_cb(btn, on_click, LV_EVENT_CLICKED, NULL);
-    }
-    return btn;
-}
 
 static lv_obj_t *make_hairline(lv_obj_t *parent, int32_t w)
 {
@@ -382,6 +338,12 @@ static const nearic_demo_question_t *current_question(void)
     return question_for_slot(ui.current_question_slot);
 }
 
+/* Local fixtures are only reachable through explicit demo activation. */
+static bool live_conversations(void)
+{
+    return !ui.state.active && !ui.local_cycle_active;
+}
+
 static nearic_demo_mode_t compute_effective_mode(void)
 {
     if (ui.state.active) {
@@ -405,6 +367,11 @@ static nearic_demo_mode_t compute_effective_mode(void)
         nearic_demo_mode_t voice_mode = NEARIC_DEMO_MODE_IDLE;
         bool wss_ok = false;
         if (nearic_voice_stream_client_get_ui_state(NULL, &voice_mode, &wss_ok, NULL)) {
+            if (wss_ok && voice_mode == NEARIC_DEMO_MODE_IDLE) {
+                const nearic_conversation_summary_t *summary = nearic_conversation_ui_summary();
+                if (summary->working) return NEARIC_DEMO_MODE_WORK;
+                if (summary->waiting) return NEARIC_DEMO_MODE_ASK;
+            }
             return wss_ok ? voice_mode : NEARIC_DEMO_MODE_OFFLINE;
         }
     }
@@ -424,6 +391,10 @@ static bool is_primary_question_answered(void)
 
 static uint8_t compute_unread_count(nearic_demo_mode_t mode)
 {
+    if (live_conversations()) {
+        const unsigned count = nearic_conversation_ui_summary()->unread;
+        return count > 99 ? 100 : (uint8_t)count;
+    }
     if (ui.state.active) {
         return ui.state.unread_count;
     }
@@ -435,6 +406,10 @@ static uint8_t compute_unread_count(nearic_demo_mode_t mode)
 
 static uint8_t compute_question_count(nearic_demo_mode_t mode)
 {
+    if (live_conversations()) {
+        const unsigned count = nearic_conversation_ui_summary()->questions;
+        return count > 99 ? 100 : (uint8_t)count;
+    }
     if (ui.state.active) {
         if (ui.state.has_question && is_primary_question_answered()) {
             return ui.state.question_count > 1 ? (uint8_t)(ui.state.question_count - 1) : 0;
@@ -522,7 +497,7 @@ static void show_overlay(active_overlay_t next)
     set_visible(ui.chat_overlay, next == OVERLAY_CHAT);
     set_visible(ui.audio_overlay, next == OVERLAY_AUDIO);
     set_visible(ui.inbox_overlay, next == OVERLAY_INBOX);
-    set_visible(ui.request_overlay, next == OVERLAY_REQUEST || next == OVERLAY_RECEIPT);
+    set_visible(ui.request.overlay, next == OVERLAY_REQUEST || next == OVERLAY_RECEIPT);
     update_page_dots_position();
 }
 
@@ -647,6 +622,7 @@ static void on_go_questions(lv_event_t *event)
 
 static void on_go_home(lv_event_t *event)
 {
+    if (nearic_conversation_ui_visible()) nearic_conversation_ui_close();
     (void)event;
     show_overlay(OVERLAY_NONE);
     go_to_tile(0, true);
@@ -654,7 +630,10 @@ static void on_go_home(lv_event_t *event)
 
 static void on_close_overlay(lv_event_t *event)
 {
-    (void)event;
+    if (nearic_conversation_ui_visible()) {
+        nearic_conversation_ui_back(event);
+        return;
+    }
     if (ui.overlay == OVERLAY_AUDIO) {
         rebuild_chat();
         show_overlay(OVERLAY_CHAT);
@@ -690,6 +669,10 @@ static void open_chat_for_session(int session_idx)
 static void on_open_active_chat(lv_event_t *event)
 {
     (void)event;
+    if (live_conversations()) {
+        if (!nearic_conversation_ui_open_active()) on_go_sessions(NULL);
+        return;
+    }
     open_chat_for_session(ui.active_session_idx);
 }
 
@@ -726,7 +709,9 @@ static void on_home_ask_orb_clicked(lv_event_t *event)
 {
     (void)event;
     const uint8_t qcount = compute_question_count(ui.effective_mode);
-    if (qcount <= 1) {
+    if (live_conversations()) {
+        on_go_questions(NULL);
+    } else if (qcount <= 1) {
         open_question_slot(0, OVERLAY_NONE);
     } else {
         on_go_questions(NULL);
@@ -879,6 +864,7 @@ static lv_indev_t *find_pointer_indev(void)
 
 static int32_t settings_open_zone_y(void)
 {
+    if (nearic_conversation_ui_visible()) return BOX_SIZE_TOUCH;
     if (ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
         return SETTINGS_HOME_OPEN_ZONE_Y;
     }
@@ -1138,7 +1124,8 @@ static void rebuild_home_dynamic(void)
     const uint8_t qcount = compute_question_count(mode);
 
     char sess_buf[24];
-    format_session_count(sess_buf, sizeof(sess_buf), SESSION_COUNT);
+    const nearic_conversation_summary_t *summary = nearic_conversation_ui_summary();
+    format_session_count(sess_buf, sizeof(sess_buf), live_conversations() ? (int)summary->sessions : SESSION_COUNT);
     lv_label_set_text(ui.home_session_label, sess_buf);
 
     // Rebuild right-side notification orbs at exact mockup coords: right: 8px -> x=268, top: 40px & 86px
@@ -1150,7 +1137,7 @@ static void rebuild_home_dynamic(void)
         lv_obj_add_event_cb(orb, on_go_sessions, LV_EVENT_CLICKED, NULL);
         next_orb_y = 86;
     }
-    if (qcount > 0 || mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_ALERT) {
+    if (qcount > 0 || (!live_conversations() && (mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_ALERT))) {
         const int32_t shown_q = qcount > 0 ? qcount : 1;
         lv_obj_t *orb = box_orb_ex(ui.orb_wrap, "question", BOX_LARGE, shown_q, true, &box_font_badge);
         lv_obj_set_pos(orb, 268, next_orb_y);
@@ -1181,6 +1168,27 @@ static void rebuild_home_dynamic(void)
             box_voice_bar_set_levels(&ui.home_voice_bar, levels);
         } else {
             box_voice_bar_set_playing(&ui.home_voice_bar, true);
+        }
+    } else if (live_conversations() && mode != NEARIC_DEMO_MODE_LISTEN) {
+        lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
+        lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(hit, on_open_active_chat, LV_EVENT_CLICKED, NULL);
+        const char *caption = summary->status && *summary->status ? summary->status : summary->title;
+        if (summary->working) {
+            lv_obj_t *act = box_activity(hit, caption, &box_font_body, true);
+            lv_obj_set_style_max_width(act, 296, 0);
+            lv_obj_t *status = lv_obj_get_child(act, -1);
+            lv_obj_set_style_max_width(status, 252, 0);
+            lv_obj_set_height(status, lv_font_get_line_height(&box_font_body));
+            lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_center(act);
+        } else {
+            lv_obj_t *lbl = box_text(hit, caption, &box_font_body,
+                                      summary->waiting ? BOX_COLORS_WARNING : BOX_COLORS_MUTED);
+            lv_obj_set_size(lbl, 296, lv_font_get_line_height(&box_font_body));
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_center(lbl);
         }
     } else if (mode == NEARIC_DEMO_MODE_BUSY) {
         const char *work_lbl = (ui.state.active && ui.state.work_text[0] != '\0')
@@ -1293,6 +1301,7 @@ static void add_session_row(int session_idx, const char *status_text, uint8_t un
 
 static void rebuild_sessions(void)
 {
+    if (live_conversations()) return;
     lv_obj_clean(ui.sessions_list);
     const nearic_demo_mode_t mode = ui.effective_mode;
     const uint8_t total_unread = compute_unread_count(mode);
@@ -1382,6 +1391,7 @@ static void add_question_row(lv_obj_t *list, int slot, bool show_session, bool a
 
 static void rebuild_questions(void)
 {
+    if (live_conversations()) return;
     lv_obj_clean(ui.questions_list);
     const uint8_t qcount = compute_question_count(ui.effective_mode);
     const bool primary_open = !is_primary_question_answered();
@@ -1566,27 +1576,15 @@ static void rebuild_request(bool show_receipt, const char *receipt_text)
     const nearic_demo_question_t *q = current_question();
     const int sess = ui.current_session_idx;
 
-    set_visible(ui.request_body, !show_receipt);
-    set_visible(ui.request_receipt, show_receipt);
-    set_visible(ui.request_later_btn, !show_receipt);
-
     if (show_receipt) {
-        lv_label_set_text(ui.request_title_bar_label, SESSION_META[sess].title);
-        lv_label_set_text(ui.receipt_heading, receipt_text != NULL ? receipt_text : "Ответ отправлен");
+        nearic_request_ui_receipt(&ui.request, SESSION_META[sess].title,
+                                  receipt_text ? receipt_text : "Ответ отправлен", "Ответ отправлен");
         return;
     }
 
-    lv_label_set_text(ui.request_title_bar_label, SESSION_META[sess].agent);
-    lv_label_set_text(ui.request_prompt_title, q->title);
-    lv_label_set_text(ui.request_prompt_detail, q->detail);
-    set_visible(ui.request_prompt_detail, q->detail[0] != '\0');
-    lv_obj_scroll_to_y(lv_obj_get_parent(ui.request_prompt_title), 0, LV_ANIM_OFF);
-
-    lv_obj_clean(ui.request_actions_wrap);
-    box_decisions_t dec = box_decisions(ui.request_actions_wrap, &box_font_control,
-                                        q->no, q->yes, BOX_SECONDARY, BOX_PRIMARY);
-    lv_obj_set_width(dec.row, 296);
-    lv_obj_center(dec.row);
+    nearic_request_ui_prompt(&ui.request, SESSION_META[sess].agent, q->title, q->detail);
+    nearic_request_ui_scroll(&ui.request, 0);
+    box_decisions_t dec = nearic_request_ui_pair(&ui.request, q->no, q->yes);
     lv_obj_add_event_cb(dec.secondary, on_decision_clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(dec.primary, on_decision_clicked, LV_EVENT_CLICKED, (void *)1);
 }
@@ -1659,7 +1657,8 @@ static void ui_tick(lv_timer_t *timer)
 
     const bool settings_fully_covering = ui.settings_open && ui.sheet_drag != SHEET_DRAG_ACTIVE &&
                                          ui.settings_sheet != NULL && lv_obj_get_y(ui.settings_sheet) == 0;
-    if (!settings_fully_covering && ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
+    if (!settings_fully_covering && !nearic_conversation_ui_visible() &&
+        ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
         nearic_hero_player_tick();
     }
     update_clock();
@@ -1668,6 +1667,8 @@ static void ui_tick(lv_timer_t *timer)
     const bool active_changed = scratch_state.active != ui.state.active;
     const bool rev_changed = scratch_state.active && scratch_state.revision != ui.rendered_revision;
     if (active_changed || rev_changed) {
+        // Release live controls before the demo populates the shared request screen.
+        if (active_changed && scratch_state.active) nearic_conversation_ui_close();
         ui.state = scratch_state;
         ui.rendered_revision = scratch_state.active ? scratch_state.revision : 0;
         ui.stopped_speak_active = false;
@@ -1711,8 +1712,14 @@ static void ui_tick(lv_timer_t *timer)
         ui.last_voice_wss = live_wss;
     }
 
+    const bool conversations_changed = nearic_conversation_ui_tick(live_conversations(),
+        !ui.settings_open && ui.sheet_drag != SHEET_DRAG_ACTIVE && ui.overlay == OVERLAY_NONE);
+    if (conversations_changed) {
+        if (ui.overlay != OVERLAY_NONE) show_overlay(OVERLAY_NONE);
+        rebuild_page_dots();
+    }
     const bool playing = nearic_audio_player_is_playing();
-    if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui || voice_changed) {
+    if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui || voice_changed || conversations_changed) {
         ui.pending_voice_stop_ui = false;
         ui.last_audio_playing = playing;
         ui.effective_mode = compute_effective_mode();
@@ -1981,80 +1988,7 @@ static void build_overlays(lv_obj_t *parent)
     lv_obj_set_style_pad_gap(ui.inbox_list, 0, 0);
     set_visible(ui.inbox_overlay, false);
 
-    // --- Request & Receipt overlay ---
-    ui.request_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
-    lv_obj_set_style_bg_color(ui.request_overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
-    lv_obj_set_style_bg_opa(ui.request_overlay, LV_OPA_COVER, 0);
-
-    lv_obj_t *req_bar = plain_box(ui.request_overlay, SCREEN_W, BOX_SIZE_TOUCH);
-    lv_obj_set_pos(req_bar, 0, 0);
-    lv_obj_set_style_pad_left(req_bar, 3, 0);
-    lv_obj_set_style_pad_right(req_bar, 12, 0);
-    lv_obj_set_flex_flow(req_bar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(req_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(req_bar, 5, 0);
-    make_icon_hit(req_bar, "back", BOX_LARGE, BOX_COLORS_TEXT, on_close_overlay);
-    ui.request_title_bar_label = box_text(req_bar, "Codex", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_flex_grow(ui.request_title_bar_label, 1);
-    lv_label_set_long_mode(ui.request_title_bar_label, LV_LABEL_LONG_MODE_DOTS);
-
-    ui.request_later_btn = lv_button_create(req_bar);
-    lv_obj_remove_style_all(ui.request_later_btn);
-    lv_obj_set_size(ui.request_later_btn, 62, BOX_SIZE_TOUCH);
-    lv_obj_set_style_opa(ui.request_later_btn, LV_OPA_70, LV_STATE_PRESSED);
-    lv_obj_remove_flag(ui.request_later_btn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(ui.request_later_btn, on_close_overlay, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *later_lbl = box_text(ui.request_later_btn, "Позже", &box_font_label, BOX_COLORS_ACCENT);
-    lv_obj_center(later_lbl);
-
-    // Request body: clean prompt directly on canvas (NO grey card) + bottom decisions
-    ui.request_body = plain_box(ui.request_overlay, SCREEN_W, SCREEN_H - BOX_SIZE_TOUCH);
-    lv_obj_set_pos(ui.request_body, 0, BOX_SIZE_TOUCH);
-
-    lv_obj_t *prompt_scroll = plain_box(ui.request_body, SCREEN_W - 24, 134);
-    lv_obj_set_pos(prompt_scroll, 12, 2);
-    lv_obj_add_flag(prompt_scroll, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(prompt_scroll, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(prompt_scroll, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_top(prompt_scroll, 2, 0);
-    lv_obj_set_style_pad_bottom(prompt_scroll, 8, 0);
-    lv_obj_set_flex_flow(prompt_scroll, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(prompt_scroll, 9, 0);
-
-    ui.request_prompt_title = box_title(prompt_scroll, "", &box_font_title, BOX_COLORS_TEXT);
-    lv_obj_set_width(ui.request_prompt_title, SCREEN_W - 24);
-    lv_obj_set_style_text_line_space(ui.request_prompt_title, -2, 0);
-    lv_label_set_long_mode(ui.request_prompt_title, LV_LABEL_LONG_MODE_WRAP);
-
-    ui.request_prompt_detail = box_text(prompt_scroll, "", &box_font_body, BOX_COLORS_MUTED);
-    lv_obj_set_width(ui.request_prompt_detail, SCREEN_W - 24);
-    lv_label_set_long_mode(ui.request_prompt_detail, LV_LABEL_LONG_MODE_WRAP);
-
-    ui.request_actions_wrap = plain_box(ui.request_body, SCREEN_W - 24, BOX_SIZE_TOUCH);
-    lv_obj_set_pos(ui.request_actions_wrap, 12, SCREEN_H - BOX_SIZE_TOUCH - 8 - BOX_SIZE_TOUCH);
-
-    // Receipt view: centered check + heading + muted caption + bottom full-width primary button
-    ui.request_receipt = plain_box(ui.request_overlay, SCREEN_W, SCREEN_H - BOX_SIZE_TOUCH);
-    lv_obj_set_pos(ui.request_receipt, 0, BOX_SIZE_TOUCH);
-
-    lv_obj_t *rc_stack = plain_box(ui.request_receipt, SCREEN_W - 24, 136);
-    lv_obj_set_pos(rc_stack, 12, 0);
-    lv_obj_set_flex_flow(rc_stack, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(rc_stack, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(rc_stack, 6, 0);
-    box_icon(rc_stack, "check", BOX_REGULAR, BOX_COLORS_ACCENT);
-    ui.receipt_heading = box_text(rc_stack, "Готово", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_width(ui.receipt_heading, SCREEN_W - 24);
-    lv_obj_set_style_text_align(ui.receipt_heading, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(ui.receipt_heading, LV_LABEL_LONG_MODE_WRAP);
-    box_text(rc_stack, "Ответ отправлен", &box_font_body, BOX_COLORS_MUTED);
-
-    lv_obj_t *home_btn = box_button(ui.request_receipt, "На главный экран", &box_font_control, BOX_PRIMARY);
-    lv_obj_set_size(home_btn, SCREEN_W - 24, BOX_SIZE_TOUCH);
-    lv_obj_set_pos(home_btn, 12, SCREEN_H - BOX_SIZE_TOUCH - 8 - BOX_SIZE_TOUCH);
-    lv_obj_add_event_cb(home_btn, on_go_home, LV_EVENT_CLICKED, NULL);
-    set_visible(ui.request_receipt, false);
-    set_visible(ui.request_overlay, false);
+    nearic_request_ui_create(&ui.request, parent, on_close_overlay, on_go_home);
 }
 
 void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_demo_wifi_cb_t on_wifi_change)
@@ -2157,6 +2091,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
 
     // Screen overlays live inside main_layer so Settings sheet always slides down over any screen
     build_overlays(ui.main_layer);
+    nearic_conversation_ui_create(ui.main_layer, ui.sessions_list, ui.questions_list, &ui.request);
 
     // Top-down Settings overlay sheet (highest z-order sibling above main_layer)
     ui.settings_sheet = plain_box(home_panel, SCREEN_W, SCREEN_H);
@@ -2199,6 +2134,7 @@ void nearic_demo_ui_set_connection(nearic_registration_phase_t phase, bool servi
 
 void nearic_demo_ui_hide_overlays(void)
 {
+    nearic_conversation_ui_close();
     ui.sheet_drag = SHEET_DRAG_NONE;
     if (ui.settings_sheet != NULL &&
         (ui.settings_open || !lv_obj_has_flag(ui.settings_sheet, LV_OBJ_FLAG_HIDDEN))) {
