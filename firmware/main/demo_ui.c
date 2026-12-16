@@ -10,6 +10,7 @@
 #include "box_ui/box_ui.h"
 #include "demo_runtime.h"
 #include "conversation_ui.h"
+#include "session_ui.h"
 #include "ui_layout.h"
 #include "esp_timer.h"
 #include "hero_player.h"
@@ -158,20 +159,14 @@ static struct {
     lv_obj_t *wifi_actions;
 
     // Chat overlay
-    lv_obj_t *chat_overlay;
-    lv_obj_t *chat_title_label;
-    lv_obj_t *chat_wave_btn;
-    lv_obj_t *chat_list;
+    nearic_session_chat_t chat;
     lv_obj_t *chat_corner_wrap;
     lv_obj_t *chat_footer;
     box_voice_bar_t chat_voice_bar;
     bool chat_voice_created;
 
     // Audio info overlay
-    lv_obj_t *audio_overlay;
-    lv_obj_t *audio_title_label;
-    lv_obj_t *audio_body;
-    lv_obj_t *audio_activate_btn;
+    nearic_session_audio_t audio;
 
     // Session inbox overlay (multiple questions in one session)
     lv_obj_t *inbox_overlay;
@@ -244,78 +239,6 @@ static lv_obj_t *make_row_divider(lv_obj_t *parent)
     lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_t *line = make_hairline(wrap, SCREEN_W - 24);
     lv_obj_set_pos(line, 12, 0);
-    return wrap;
-}
-
-// Live 6-bar voice-session wave icon matching agent-home.css (@keyframes agent-voice-wave, 960 ms).
-static const uint8_t WAVE_BASE_H[6] = {3, 10, 17, 12, 9, 3};
-static const uint16_t WAVE_KF_T[6] = {0, 211, 442, 653, 806, 960};
-static const uint8_t WAVE_KF_PCT[6][6] = {
-    {100, 40,  90, 46, 26, 100},
-    {100, 60,  45, 64, 46, 100},
-    {100, 26,  72, 30, 40, 100},
-    {100, 48, 100, 56, 22, 100},
-    {100, 32,  48, 64, 48, 100},
-    {100, 40,  90, 46, 26, 100},
-};
-
-static void live_wave_apply_phase(lv_obj_t *wrap, uint32_t phase_ms)
-{
-    if (wrap == NULL) return;
-    const uint32_t t = phase_ms % 960U;
-    int seg = 0;
-    while (seg < 4 && t >= WAVE_KF_T[seg + 1]) {
-        ++seg;
-    }
-    const uint32_t dt = (uint32_t)(WAVE_KF_T[seg + 1] - WAVE_KF_T[seg]);
-    const uint32_t num = dt > 0 ? ((t - WAVE_KF_T[seg]) * 256U) / dt : 0U;
-    // Smoothstep ease-in-out approximation in [0..256]: 3x^2 - 2x^3
-    const uint32_t s = (num * num * (768U - 2U * num)) >> 16;
-
-    const uint32_t count = lv_obj_get_child_count(wrap);
-    for (uint32_t i = 0; i < count && i < 6; ++i) {
-        lv_obj_t *bar = lv_obj_get_child(wrap, (int32_t)i);
-        if (bar == NULL) continue;
-        const int32_t p0 = WAVE_KF_PCT[seg][i];
-        const int32_t p1 = WAVE_KF_PCT[seg + 1][i];
-        const int32_t pct = p0 + (((p1 - p0) * (int32_t)s) >> 8);
-        int32_t h = (18 * pct + 50) / 100;
-        if (h > WAVE_BASE_H[i]) h = WAVE_BASE_H[i];
-        if (h < 2) h = 2;
-        lv_obj_set_height(bar, h);
-    }
-}
-
-static void live_wave_anim_cb(void *var, int32_t value)
-{
-    live_wave_apply_phase((lv_obj_t *)var, (uint32_t)value);
-}
-
-static lv_obj_t *make_live_wave(lv_obj_t *parent, uint32_t color, bool animate)
-{
-    lv_obj_t *wrap = plain_box(parent, 18, 18);
-    lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_flex_flow(wrap, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(wrap, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(wrap, 1, 0);
-    for (int i = 0; i < 6; ++i) {
-        lv_obj_t *bar = plain_box(wrap, 2, WAVE_BASE_H[i]);
-        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(color), 0);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-    }
-    if (animate) {
-        live_wave_apply_phase(wrap, 0);
-        lv_anim_t a;
-        lv_anim_init(&a);
-        lv_anim_set_var(&a, wrap);
-        lv_anim_set_values(&a, 0, 960);
-        lv_anim_set_duration(&a, 960);
-        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-        lv_anim_set_exec_cb(&a, live_wave_anim_cb);
-        lv_anim_start(&a);
-    }
     return wrap;
 }
 
@@ -494,8 +417,8 @@ static void rebuild_page_dots(void)
 static void show_overlay(active_overlay_t next)
 {
     ui.overlay = next;
-    set_visible(ui.chat_overlay, next == OVERLAY_CHAT);
-    set_visible(ui.audio_overlay, next == OVERLAY_AUDIO);
+    set_visible(ui.chat.overlay, next == OVERLAY_CHAT);
+    set_visible(ui.audio.overlay, next == OVERLAY_AUDIO);
     set_visible(ui.inbox_overlay, next == OVERLAY_INBOX);
     set_visible(ui.request.overlay, next == OVERLAY_REQUEST || next == OVERLAY_RECEIPT);
     update_page_dots_position();
@@ -1240,65 +1163,6 @@ static void rebuild_home_dynamic(void)
     }
 }
 
-static void add_session_row(int session_idx, const char *status_text, uint8_t unread, bool add_divider)
-{
-    const bool is_active = (session_idx == ui.active_session_idx);
-    const bool online = is_online_display();
-
-    lv_obj_t *row = lv_button_create(ui.sessions_list);
-    lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, SCREEN_W, 50);
-    lv_obj_set_style_bg_color(row, lv_color_hex(BOX_COLORS_SURFACE), LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
-    lv_obj_set_style_pad_left(row, 12, 0);
-    lv_obj_set_style_pad_right(row, 8, 0);
-    lv_obj_set_style_pad_ver(row, 5, 0);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(row, 7, 0);
-    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(row, on_session_row_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)session_idx);
-
-    lv_obj_t *lines = box_stack(row);
-    lv_obj_set_flex_grow(lines, 1);
-    lv_obj_set_style_pad_gap(lines, 3, 0);
-
-    lv_obj_t *title_row = plain_box(lines, lv_pct(100), LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(title_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(title_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(title_row, 6, 0);
-    lv_obj_remove_flag(title_row, LV_OBJ_FLAG_CLICKABLE);
-    if (is_active) {
-        make_live_wave(title_row, online ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED, online);
-    }
-    lv_obj_t *title_lbl = box_text(title_row, SESSION_META[session_idx].title, &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_flex_grow(title_lbl, 1);
-    lv_label_set_long_mode(title_lbl, LV_LABEL_LONG_MODE_DOTS);
-
-    lv_obj_t *sub = box_text(lines, status_text, &box_font_label, BOX_COLORS_MUTED);
-    lv_obj_set_width(sub, lv_pct(100));
-    lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
-
-    if (unread > 0) {
-        lv_obj_t *cnt = plain_box(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_set_flex_flow(cnt, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(cnt, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_gap(cnt, 4, 0);
-        lv_obj_remove_flag(cnt, LV_OBJ_FLAG_CLICKABLE);
-        box_icon(cnt, "message", BOX_SMALL, BOX_COLORS_ACCENT);
-        char nbuf[8];
-        if (unread > 99) snprintf(nbuf, sizeof(nbuf), "99+");
-        else snprintf(nbuf, sizeof(nbuf), "%u", (unsigned)unread);
-        box_text(cnt, nbuf, &box_font_body, BOX_COLORS_ACCENT);
-    }
-
-    box_icon(row, "next", BOX_SMALL, BOX_COLORS_TEXT);
-
-    if (add_divider) {
-        make_row_divider(ui.sessions_list);
-    }
-}
-
 static void rebuild_sessions(void)
 {
     if (live_conversations()) return;
@@ -1342,7 +1206,11 @@ static void rebuild_sessions(void)
                 u = total_unread > 2 ? (uint8_t)(total_unread - 2) : 0;
             }
         }
-        add_session_row(idx, st, u, k + 1 < SESSION_COUNT);
+        nearic_session_entry_t entry = {
+            .name.title = SESSION_META[idx].title, .status = st, .unread = u,
+            .active = idx == ui.active_session_idx, .online = is_online_display()
+        };
+        nearic_session_row(ui.sessions_list, entry, on_session_row_clicked, (void *)(intptr_t)idx);
     }
 }
 
@@ -1418,14 +1286,8 @@ static void add_chat_bubble_row(const char *text, bool outgoing, bool clickable,
                                 const char *action_label, const char *action_icon,
                                 uint32_t action_color, lv_event_cb_t on_click)
 {
-    lv_obj_t *row = plain_box(ui.chat_list, SCREEN_W - 24, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, outgoing ? LV_FLEX_ALIGN_END : LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *b = box_chat_bubble(row, text, outgoing ? BOX_BUBBLE_OUTGOING : BOX_BUBBLE_INCOMING,
-                                  clickable, action_label, action_icon, action_color,
-                                  &box_font_body, &box_font_label);
+    lv_obj_t *b = nearic_session_bubble(ui.chat.list, text, outgoing, clickable,
+                                         action_label, action_icon, action_color);
     if (clickable && on_click != NULL && b != NULL) {
         lv_obj_add_event_cb(b, on_click, LV_EVENT_CLICKED, NULL);
     }
@@ -1433,7 +1295,7 @@ static void add_chat_bubble_row(const char *text, bool outgoing, bool clickable,
 
 static void rebuild_chat(void)
 {
-    lv_obj_clean(ui.chat_list);
+    lv_obj_clean(ui.chat.list);
     lv_obj_clean(ui.chat_corner_wrap);
     lv_obj_clean(ui.chat_footer);
     ui.chat_voice_created = false;
@@ -1442,12 +1304,8 @@ static void rebuild_chat(void)
     const bool is_active = (sess == ui.active_session_idx);
     const bool online = is_online_display();
 
-    lv_label_set_text(ui.chat_title_label, SESSION_META[sess].title);
-    lv_obj_clean(ui.chat_wave_btn);
-    lv_obj_t *wave_ic = make_live_wave(ui.chat_wave_btn,
-                                       (is_active && online) ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED,
-                                       is_active && online);
-    if (wave_ic != NULL) lv_obj_center(wave_ic);
+    nearic_session_chat_header(&ui.chat, (nearic_session_title_t){.title = SESSION_META[sess].title},
+                               is_active, online);
 
     const uint8_t qcount = compute_question_count(ui.effective_mode);
     const bool show_q_bubble = (sess == 0 && (qcount > 0 || ui.effective_mode == NEARIC_DEMO_MODE_ASK)) ||
@@ -1493,20 +1351,10 @@ static void rebuild_chat(void)
         work_caption = (ui.state.active && ui.state.work_text[0] != '\0') ? ui.state.work_text : "Проверяю сборку";
     }
 
-    if (work_caption != NULL) {
-        lv_obj_t *cw = plain_box(ui.chat_list, SCREEN_W - 24, LV_SIZE_CONTENT);
-        lv_obj_set_style_pad_ver(cw, 2, 0);
-        lv_obj_set_style_pad_hor(cw, 10, 0);
-        lv_obj_set_flex_flow(cw, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(cw, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_gap(cw, 8, 0);
-        lv_obj_remove_flag(cw, LV_OBJ_FLAG_CLICKABLE);
-        box_activity_dots(cw, true, BOX_COLORS_ACCENT);
-        box_text(cw, work_caption, &box_font_label, BOX_COLORS_MUTED);
-    }
+    if (work_caption != NULL) nearic_session_activity(ui.chat.list, work_caption);
 
     if (show_voice) {
-        lv_obj_set_height(ui.chat_list, 142);
+        lv_obj_set_height(ui.chat.list, 142);
         set_visible(ui.chat_footer, true);
         ui.chat_voice_bar = box_voice_bar(ui.chat_footer);
         ui.chat_voice_created = true;
@@ -1522,7 +1370,7 @@ static void rebuild_chat(void)
             box_voice_bar_set_playing(&ui.chat_voice_bar, true);
         }
     } else {
-        lv_obj_set_height(ui.chat_list, SCREEN_H - 44);
+        lv_obj_set_height(ui.chat.list, SCREEN_H - 44);
         set_visible(ui.chat_footer, false);
     }
 
@@ -1535,31 +1383,16 @@ static void rebuild_chat(void)
         lv_obj_add_event_cb(orb, on_chat_corner_orb_clicked, LV_EVENT_CLICKED, NULL);
     }
 
-    lv_obj_update_layout(ui.chat_list);
-    lv_obj_scroll_to_y(ui.chat_list, LV_COORD_MAX, LV_ANIM_OFF);
+    lv_obj_update_layout(ui.chat.list);
+    lv_obj_scroll_to_y(ui.chat.list, LV_COORD_MAX, LV_ANIM_OFF);
 }
 
 static void rebuild_audio(void)
 {
     const int sess = ui.current_session_idx;
     const bool is_active = (sess == ui.active_session_idx);
-    lv_label_set_text(ui.audio_title_label, SESSION_META[sess].title);
-    lv_obj_clean(ui.audio_body);
-
-    box_icon(ui.audio_body, "wave", BOX_REGULAR, BOX_COLORS_ACCENT);
-    if (is_active) {
-        box_text(ui.audio_body, "Активная сессия", &box_font_heading, BOX_COLORS_TEXT);
-    }
-    lv_obj_t *desc = box_text(ui.audio_body,
-                              is_active ? "Агент озвучивает новые сообщения из этой сессии."
-                                        : "Агент будет озвучивать новые сообщения из этой сессии.",
-                              &box_font_body, BOX_COLORS_MUTED);
-    lv_obj_set_width(desc, 296);
-    lv_obj_set_style_text_align(desc, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(desc, LV_LABEL_LONG_MODE_WRAP);
-
-    set_visible(ui.audio_activate_btn, !is_active);
-    lv_obj_set_height(ui.audio_body, is_active ? 188 : 138);
+    nearic_session_audio_show(&ui.audio, (nearic_session_title_t){.title = SESSION_META[sess].title},
+                              is_active, true, NULL);
 }
 
 static void rebuild_inbox(void)
@@ -1892,73 +1725,17 @@ static void build_settings_sheet(void)
 static void build_overlays(lv_obj_t *parent)
 {
     // --- Chat overlay ---
-    ui.chat_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
-    lv_obj_set_style_bg_color(ui.chat_overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
-    lv_obj_set_style_bg_opa(ui.chat_overlay, LV_OPA_COVER, 0);
+    nearic_session_chat_create(&ui.chat, parent, on_close_overlay, on_open_audio_info);
 
-    lv_obj_t *chat_bar = plain_box(ui.chat_overlay, SCREEN_W, BOX_SIZE_TOUCH);
-    lv_obj_set_pos(chat_bar, 0, 0);
-    lv_obj_set_style_pad_hor(chat_bar, 4, 0);
-    lv_obj_set_flex_flow(chat_bar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(chat_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(chat_bar, 3, 0);
-    make_icon_hit(chat_bar, "back", BOX_LARGE, BOX_COLORS_TEXT, on_close_overlay);
-    ui.chat_title_label = box_text(chat_bar, SESSION_META[0].title, &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_flex_grow(ui.chat_title_label, 1);
-    lv_obj_set_style_text_align(ui.chat_title_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(ui.chat_title_label, LV_LABEL_LONG_MODE_DOTS);
-    ui.chat_wave_btn = make_icon_hit(chat_bar, "wave", BOX_REGULAR, BOX_COLORS_ACCENT, on_open_audio_info);
-
-    ui.chat_list = plain_box(ui.chat_overlay, SCREEN_W, SCREEN_H - BOX_SIZE_TOUCH);
-    lv_obj_set_pos(ui.chat_list, 0, BOX_SIZE_TOUCH);
-    lv_obj_add_flag(ui.chat_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(ui.chat_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(ui.chat_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_hor(ui.chat_list, 12, 0);
-    lv_obj_set_style_pad_top(ui.chat_list, 4, 0);
-    lv_obj_set_style_pad_bottom(ui.chat_list, 6, 0);
-    lv_obj_set_flex_flow(ui.chat_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(ui.chat_list, 7, 0);
-
-    ui.chat_footer = plain_box(ui.chat_overlay, SCREEN_W - 24, 46);
+    ui.chat_footer = plain_box(ui.chat.overlay, SCREEN_W - 24, 46);
     lv_obj_set_pos(ui.chat_footer, 12, SCREEN_H - 5 - 46);
     set_visible(ui.chat_footer, false);
 
-    ui.chat_corner_wrap = plain_box(ui.chat_overlay, SCREEN_W, SCREEN_H);
+    ui.chat_corner_wrap = plain_box(ui.chat.overlay, SCREEN_W, SCREEN_H);
     lv_obj_set_pos(ui.chat_corner_wrap, 0, 0);
     lv_obj_remove_flag(ui.chat_corner_wrap, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(ui.chat_corner_wrap, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-    set_visible(ui.chat_overlay, false);
-
-    // --- Audio info overlay ---
-    ui.audio_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
-    lv_obj_set_style_bg_color(ui.audio_overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
-    lv_obj_set_style_bg_opa(ui.audio_overlay, LV_OPA_COVER, 0);
-
-    lv_obj_t *audio_bar = plain_box(ui.audio_overlay, SCREEN_W, BOX_SIZE_TOUCH);
-    lv_obj_set_pos(audio_bar, 0, 0);
-    lv_obj_set_style_pad_left(audio_bar, 3, 0);
-    lv_obj_set_style_pad_right(audio_bar, 12, 0);
-    lv_obj_set_flex_flow(audio_bar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(audio_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(audio_bar, 5, 0);
-    make_icon_hit(audio_bar, "back", BOX_LARGE, BOX_COLORS_TEXT, on_close_overlay);
-    ui.audio_title_label = box_text(audio_bar, SESSION_META[0].title, &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_flex_grow(ui.audio_title_label, 1);
-    lv_label_set_long_mode(ui.audio_title_label, LV_LABEL_LONG_MODE_DOTS);
-
-    ui.audio_body = plain_box(ui.audio_overlay, SCREEN_W - 24, 188);
-    lv_obj_set_pos(ui.audio_body, 12, BOX_SIZE_TOUCH);
-    lv_obj_set_flex_flow(ui.audio_body, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(ui.audio_body, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(ui.audio_body, 8, 0);
-
-    ui.audio_activate_btn = box_button(ui.audio_overlay, "Сделать активной", &box_font_control, BOX_PRIMARY);
-    lv_obj_set_size(ui.audio_activate_btn, SCREEN_W - 24, BOX_SIZE_TOUCH);
-    lv_obj_set_pos(ui.audio_activate_btn, 12, SCREEN_H - 8 - BOX_SIZE_TOUCH);
-    lv_obj_add_event_cb(ui.audio_activate_btn, on_make_session_active, LV_EVENT_CLICKED, NULL);
-    set_visible(ui.audio_activate_btn, false);
-    set_visible(ui.audio_overlay, false);
+    nearic_session_audio_create(&ui.audio, parent, on_close_overlay, on_make_session_active);
 
     // --- Inbox overlay (multiple questions in one session) ---
     ui.inbox_overlay = plain_box(parent, SCREEN_W, SCREEN_H);
@@ -2063,14 +1840,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
 
     // --- Tile 1: Sessions ---
     build_page_headline(ui.tile_sessions, "Сессии", &ui.sessions_clock_label, &ui.sessions_status_wrap);
-    ui.sessions_list = plain_box(ui.tile_sessions, SCREEN_W, SCREEN_H - 36 - BOX_SIZE_TOUCH);
-    lv_obj_set_pos(ui.sessions_list, 0, 36);
-    lv_obj_add_flag(ui.sessions_list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(ui.sessions_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(ui.sessions_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_top(ui.sessions_list, 4, 0);
-    lv_obj_set_flex_flow(ui.sessions_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_gap(ui.sessions_list, 0, 0);
+    ui.sessions_list = nearic_session_list_create(ui.tile_sessions);
 
     // --- Tile 2: Questions ---
     build_page_headline(ui.tile_questions, "Вопросы", &ui.questions_clock_label, &ui.questions_status_wrap);

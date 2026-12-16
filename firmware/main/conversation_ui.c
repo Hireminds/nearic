@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ui_layout.h"
+#include "session_ui.h"
 #include "esp_timer.h"
 #include "voice_stream_client.h"
 
@@ -17,7 +18,10 @@ typedef enum { LISTS, CHAT, QUESTION } screen_t;
 
 /* Just the current page. All addresses are copied, never pointers into a previous page. */
 static struct {
-    lv_obj_t *sessions, *questions, *overlay, *body, *title, *footer;
+    lv_obj_t *sessions, *questions;
+    nearic_session_chat_t chat;
+    nearic_session_audio_t audio;
+    bool audio_open, reset_sessions;
     nearic_request_ui_t *request;
     lv_obj_t *first_option, *jump;
     int32_t before_recording;
@@ -100,6 +104,7 @@ static void navigate(screen_t next)
         lv_label_set_text(view.request->header, "");
     }
     view.restore_position = false;
+    view.audio_open = false;
     view.screen = next;
     view.action_id[0] = 0;
     view.pending_answer = view.reading = view.oversized = false;
@@ -118,7 +123,8 @@ void nearic_conversation_ui_close(void)
     view.target = (nearic_answer_target_t){0};
     view.from_chat = false;
     navigate(LISTS);
-    if (view.overlay) lv_obj_add_flag(view.overlay, LV_OBJ_FLAG_HIDDEN);
+    if (view.chat.overlay) set_visible(view.chat.overlay, false);
+    if (view.audio.overlay) set_visible(view.audio.overlay, false);
 }
 
 bool nearic_conversation_ui_visible(void)
@@ -129,6 +135,11 @@ bool nearic_conversation_ui_visible(void)
 void nearic_conversation_ui_back(lv_event_t *e)
 {
     (void)e;
+    if (view.audio_open) {
+        view.audio_open = false;
+        set_visible(view.audio.overlay, false);
+        return;
+    }
     if (view.screen == QUESTION && view.from_chat) {
         if (view.recording || view.transcribing) nearic_voice_conversation_finish(true);
         view.recording = view.transcribing = false;
@@ -159,6 +170,7 @@ static void page_list(lv_event_t *e)
 {
     const intptr_t which = (intptr_t)lv_event_get_user_data(e);
     const bool sessions = which == 1 || which == -1;
+    if (sessions) view.reset_sessions = true;
     int *offset = sessions ? &view.session_offset : &view.question_offset;
     *offset = which < 0 ? 0 : (int)nearic_conversation_number(view.page,
         sessions ? "nextSessionOffset" : "nextQuestionOffset");
@@ -200,9 +212,19 @@ static void action(nearic_conversation_request_t request)
     view.dirty = true;
 }
 
+static void open_audio(lv_event_t *e)
+{
+    (void)e;
+    if (view.screen != CHAT || !view.loaded || view.oversized ||
+        !nearic_conversation_find(view.page, &view.target)) return;
+    view.audio_open = true;
+    view.dirty = true;
+}
+
 static void select_session(lv_event_t *e)
 {
     (void)e;
+    if (!view.audio_open || !yes(nearic_conversation_find(view.page, &view.target), "canSpeak")) return;
     action((nearic_conversation_request_t){.action = NEARIC_CONVERSATION_SELECT});
 }
 
@@ -302,9 +324,60 @@ static const char *title_for(const cJSON *session)
     return "Сессия";
 }
 
-static void list_row(lv_obj_t *parent, const cJSON *item, bool question)
+static nearic_session_title_t session_title(const cJSON *item)
 {
-    bool active = !question && !strcmp(text(view.page, "activeSessionId"), text(item, "sessionId"));
+    return (nearic_session_title_t){
+        .application = *text(item, "title") ? text(item, "application") : NULL,
+        .title = title_for(item)
+    };
+}
+
+static bool is_active(const cJSON *item)
+{
+    return item && !strcmp(text(view.page, "activeSessionId"), text(item, "sessionId")) &&
+           nearic_conversation_number(view.page, "activeGeneration") == nearic_conversation_number(item, "generation");
+}
+
+static void session_row(lv_obj_t *list, const cJSON *item)
+{
+    // Another page can contain an identical title, outside this snapshot.
+    const bool paged = view.session_offset || nearic_conversation_number(view.page, "nextSessionOffset");
+    bool distinguish = paged || !*text(item, "title");
+    bool same_minute = false;
+    const cJSON *other;
+    cJSON_ArrayForEach(other, field(view.page, "sessions")) {
+        if (strcmp(text(item, "sessionId"), text(other, "sessionId")) &&
+            !strcmp(title_for(other), title_for(item)) &&
+            !strcmp(text(item, "application"), text(other, "application"))) {
+            distinguish = true;
+            if (!strncmp(text(item, "connectedAt"), text(other, "connectedAt"), 16))
+                same_minute = true;
+        }
+    }
+    const char *state = text(item, "state");
+    const char *status = session_status(item);
+    const bool available = yes(item, "canSpeak");
+    if (!strcmp(state, "waiting")) status = "Есть вопрос";
+    else if (!strcmp(state, "idle") || !strcmp(state, "done"))
+        status = available ? "Нет задач" : "Недоступна для голоса";
+    else if (!available && !*state) status = "Недоступна для голоса";
+    char when[24];
+    if (distinguish) {
+        connected(item, when);
+        if ((paged || same_minute) && strlen(text(item, "connectedAt")) >= 16) {
+            size_t n = strlen(when);
+            snprintf(when + n, sizeof(when) - n, " %.6s", text(item, "sessionId"));
+        }
+    }
+    nearic_session_entry_t entry = {
+        .name = session_title(item), .status = status, .connected = distinguish ? when : NULL,
+        .unread = nearic_conversation_number(item, "unread"), .active = is_active(item), .online = available
+    };
+    nearic_session_row(list, entry, open_item, (void *)item);
+}
+
+static void question_row(lv_obj_t *parent, const cJSON *item)
+{
     lv_obj_t *row = box_row(parent);
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -314,32 +387,13 @@ static void list_row(lv_obj_t *parent, const cJSON *item, bool question)
     lv_obj_set_style_pad_ver(row, 8, 0);
     lv_obj_set_width(row, lv_pct(100));
     lv_obj_add_event_cb(row, open_item, LV_EVENT_CLICKED, (void *)item);
-    if (active) box_icon(row, "wave", BOX_REGULAR, BOX_COLORS_ACCENT);
     lv_obj_t *body = box_stack(row);
     lv_obj_set_style_pad_gap(body, 3, 0);
     lv_obj_set_flex_grow(body, 1);
-    line(body, question ? text(item, "title") : title_for(item), &box_font_heading, BOX_COLORS_TEXT, true);
+    line(body, text(item, "title"), &box_font_heading, BOX_COLORS_TEXT, true);
     lv_obj_t *detail = line(body, "", &box_font_label, BOX_COLORS_MUTED, false);
-    if (question) {
-        const char *result = question_result(item);
-        lv_label_set_text_fmt(detail, "%s%s%s", result ? result : "", result ? " · " : "", text(item, "sessionTitle"));
-    } else {
-        char when[24];
-        connected(item, when);
-        const char *app = *text(item, "title") ? text(item, "application") : "";
-        const cJSON *other;
-        cJSON_ArrayForEach(other, field(view.page, "sessions")) {
-            if (other != item && !strcmp(title_for(other), title_for(item)) &&
-                !strcmp(text(item, "application"), text(other, "application")) &&
-                !strncmp(text(item, "connectedAt"), text(other, "connectedAt"), 16)) {
-                size_t n = strlen(when);
-                snprintf(when + n, sizeof(when) - n, " %.6s", text(item, "sessionId"));
-                break;
-            }
-        }
-        lv_label_set_text_fmt(detail, "%s%s%s", app, *app ? " · " : "", when);
-        line(body, session_status(item), &box_font_label, active ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED, false);
-    }
+    const char *result = question_result(item);
+    lv_label_set_text_fmt(detail, "%s%s%s", result ? result : "", result ? " · " : "", text(item, "sessionTitle"));
     const uint32_t unread = nearic_conversation_number(item, "unread");
     if (unread) box_badge(row, unread, 99, BOX_BADGE_ACCENT, false, false, &box_font_badge);
     box_icon(row, "next", BOX_SMALL, BOX_COLORS_MUTED);
@@ -352,8 +406,15 @@ static void rebuild_list(lv_obj_t *list, bool sessions)
     if (sessions ? view.session_offset : view.question_offset)
         button(list, "В начало", BOX_QUIET, page_list, (void *)(intptr_t)(sessions ? -1 : -2));
     const cJSON *item;
-    cJSON_ArrayForEach(item, field(view.page, sessions ? "sessions" : "questions")) {
-        if (sessions || !closed(item)) list_row(list, item, !sessions);
+    if (sessions) {
+        const cJSON *items = field(view.page, "sessions");
+        // Reorder only inside this service page. Cursors stay in service order.
+        cJSON_ArrayForEach(item, items) if (is_active(item)) session_row(list, item);
+        cJSON_ArrayForEach(item, items) if (!is_active(item)) session_row(list, item);
+    } else {
+        cJSON_ArrayForEach(item, field(view.page, "questions")) {
+            if (!closed(item)) question_row(list, item);
+        }
     }
     if (nearic_conversation_number(view.page, sessions ? "nextSessionOffset" : "nextQuestionOffset"))
         button(list, "Дальше", BOX_QUIET, page_list, (void *)(intptr_t)(sessions ? 1 : 2));
@@ -365,19 +426,15 @@ static void rebuild_list(lv_obj_t *list, bool sessions)
         lv_obj_set_style_pad_top(hint, 48, 0);
         lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
     }
-    lv_obj_scroll_to_y(list, view.reset_scroll ? 0 : y, LV_ANIM_OFF);
+    bool reset = sessions ? view.reset_sessions : view.reset_scroll;
+    lv_obj_scroll_to_y(list, reset ? 0 : y, LV_ANIM_OFF);
 }
 
 static void message_bubble(const cJSON *msg)
 {
     if (strcmp(text(msg, "sessionId"), view.target.recipient.session) || !*text(msg, "text")) return;
-    bool owner = nearic_conversation_own_message(msg);
-    lv_obj_t *row = box_row(view.body);
-    lv_obj_set_width(row, lv_pct(100));
-    lv_obj_set_flex_align(row, owner ? LV_FLEX_ALIGN_END : LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    box_chat_bubble(row, text(msg, "text"), owner ? BOX_BUBBLE_OUTGOING : BOX_BUBBLE_INCOMING,
-                    false, NULL, NULL, BOX_COLORS_ACCENT, &box_font_body, &box_font_label);
+    nearic_session_bubble(view.chat.list, text(msg, "text"), nearic_conversation_own_message(msg),
+                          false, NULL, NULL, BOX_COLORS_ACCENT);
 }
 
 static void question_bubble(const cJSON *q)
@@ -385,24 +442,24 @@ static void question_bubble(const cJSON *q)
     if (strcmp(text(q, "sessionId"), view.target.recipient.session) ||
         nearic_conversation_number(q, "generation") != view.target.recipient.generation) return;
     const char *result = question_result(q);
-    lv_obj_t *bubble = box_chat_bubble(view.body, text(q, "title"), BOX_BUBBLE_INCOMING, true,
-        result ? result : "Ответить", "next", BOX_COLORS_ACCENT, &box_font_body, &box_font_label);
+    lv_obj_t *bubble = nearic_session_bubble(view.chat.list, text(q, "title"), false, true,
+                                              result ? result : "Ответить", "next", BOX_COLORS_ACCENT);
     lv_obj_add_event_cb(bubble, open_item, LV_EVENT_CLICKED, (void *)q);
-    if (*text(q,"answer")) box_chat_bubble(view.body, text(q,"answer"), BOX_BUBBLE_OUTGOING,
-        false, NULL, NULL, BOX_COLORS_ACCENT, &box_font_body, &box_font_label);
+    if (*text(q, "answer"))
+        nearic_session_bubble(view.chat.list, text(q, "answer"), true, false, NULL, NULL, BOX_COLORS_ACCENT);
 }
 
 static void render_chat(const cJSON *session)
 {
     if (!view.loaded) {
-        line(view.body, "Загружаю…", &box_font_body, BOX_COLORS_MUTED, false);
+        line(view.chat.list, "Загружаю…", &box_font_body, BOX_COLORS_MUTED, false);
         return;
     }
     if (!session && field(view.page, "currentSession")) {
-        line(view.body, "Сессия недоступна", &box_font_heading, BOX_COLORS_MUTED, true);
+        line(view.chat.list, "Сессия недоступна", &box_font_heading, BOX_COLORS_MUTED, true);
         return;
     }
-    if (*text(view.page,"before")) button(view.body, "Ранее", BOX_QUIET, page_history, (void *)1);
+    if (*text(view.page,"before")) button(view.chat.list, "Ранее", BOX_QUIET, page_history, (void *)1);
     /* The service returns messages in conversation order and the latest questions first. */
     const cJSON *questions = field(view.page, "questions");
     const cJSON *q = !*view.before && questions && questions->child ? questions->child->prev : NULL;
@@ -418,18 +475,13 @@ static void render_chat(const cJSON *session)
         question_bubble(q);
         q = q == questions->child ? NULL : q->prev;
     }
-    if (*view.before) button(view.body, "К последним", BOX_QUIET, page_history, NULL);
-    if (!lv_obj_get_child_count(view.body))
-        line(view.body, "Пока нет сообщений", &box_font_body, BOX_COLORS_MUTED, false);
-    if (view.notice) line(view.body, view.notice, &box_font_body, BOX_COLORS_WARNING, false);
-    if (!strcmp(text(view.page,"activeSessionId"), view.target.recipient.session)) {
-        line(view.footer, session && !yes(session,"canSpeak") ? "Активная · Недоступна" : "Активная сессия",
-             &box_font_control, BOX_COLORS_ACCENT, false);
-    } else if (yes(session,"canSpeak")) {
-        lv_obj_t *select = button(view.footer, "Сделать активной", BOX_TINTED, select_session, NULL);
-        if (*view.action_id && !view.reading) lv_obj_add_state(select, LV_STATE_DISABLED);
-    }
-    else line(view.footer, "Недоступна для голоса", &box_font_body, BOX_COLORS_MUTED, false);
+    if (*view.before) button(view.chat.list, "К последним", BOX_QUIET, page_history, NULL);
+    if (!*view.before && !strcmp(text(session, "state"), "working"))
+        nearic_session_activity(view.chat.list, session_status(session));
+    if (!lv_obj_get_child_count(view.chat.list))
+        line(view.chat.list, "Пока нет сообщений", &box_font_body, BOX_COLORS_MUTED, false);
+    if (view.notice && !view.audio_open)
+        line(view.chat.list, view.notice, &box_font_body, BOX_COLORS_WARNING, false);
 }
 
 static void update_jump(lv_event_t *event)
@@ -607,30 +659,37 @@ static void render_question(const cJSON *q)
 
 static void render_overlay(void)
 {
-    const int y = lv_obj_get_scroll_y(view.body);
-    const bool at_end = lv_obj_get_scroll_bottom(view.body) <= 2;
-    lv_obj_clean(view.body);
-    lv_obj_clean(view.footer);
+    const int y = lv_obj_get_scroll_y(view.chat.list);
+    const bool at_end = lv_obj_get_scroll_bottom(view.chat.list) <= 2;
+    lv_obj_clean(view.chat.list);
+    set_visible(view.audio.overlay, false);
     if (view.screen != CHAT) {
-        lv_obj_add_flag(view.overlay, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(view.title, "");
+        lv_obj_add_flag(view.chat.overlay, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(view.chat.title, "");
         if (view.screen == QUESTION) render_question(nearic_conversation_find(view.page, &view.target));
         return;
     }
-    lv_obj_remove_flag(view.overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(view.chat.overlay, LV_OBJ_FLAG_HIDDEN);
     const cJSON *item = nearic_conversation_find(view.page, &view.target);
-    const char *title = item ? title_for(item) : "";
-    if (!*title && !strcmp(view.target.recipient.session, text(view.page, "activeSessionId")))
-        title = text(view.page, "activeTitle");
-    lv_label_set_text(view.title, *title ? title : "Сессия");
-    if (view.oversized) line(view.body, "Этот текст слишком длинный для BOX. Откройте чат в кабинете.",
+    nearic_session_title_t title = session_title(item);
+    if (!item && !strcmp(view.target.recipient.session, text(view.page, "activeSessionId")) &&
+        *text(view.page, "activeTitle")) title.title = text(view.page, "activeTitle");
+    const bool active = is_active(item);
+    const bool available = yes(item, "canSpeak");
+    nearic_session_chat_header(&view.chat, title, active, available);
+    if (view.oversized) line(view.chat.list, "Этот текст слишком длинный для BOX. Откройте чат в кабинете.",
                              &box_font_body, BOX_COLORS_MUTED, true);
     else render_chat(item);
-    bool footer = lv_obj_get_child_count(view.footer) != 0;
-    lv_obj_set_height(view.body, HEIGHT - BOX_SIZE_TOUCH - (footer ? 52 : 0));
-    lv_obj_update_layout(view.body);
+    if (!item || !view.loaded || view.oversized) view.audio_open = false;
+    if (view.audio_open) {
+        nearic_session_audio_show(&view.audio, title, active, available, view.notice);
+        if (*view.action_id && !view.reading) lv_obj_add_state(view.audio.activate, LV_STATE_DISABLED);
+        else lv_obj_remove_state(view.audio.activate, LV_STATE_DISABLED);
+        set_visible(view.audio.overlay, true);
+    }
+    lv_obj_update_layout(view.chat.list);
     bool latest = !*view.before && (view.reset_scroll || at_end);
-    lv_obj_scroll_to_y(view.body, latest ? LV_COORD_MAX : view.reset_scroll ? 0 : y, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(view.chat.list, latest ? LV_COORD_MAX : view.reset_scroll ? 0 : y, LV_ANIM_OFF);
 }
 
 static void summarize(void)
@@ -673,40 +732,17 @@ void nearic_conversation_ui_create(lv_obj_t *parent, lv_obj_t *sessions, lv_obj_
     lv_obj_add_event_cb(request->scroll, update_jump, LV_EVENT_SCROLL, NULL);
     view.sessions = sessions;
     view.questions = questions;
-    view.overlay = lv_obj_create(parent);
-    lv_obj_remove_style_all(view.overlay);
-    lv_obj_set_size(view.overlay, WIDTH, HEIGHT);
-    lv_obj_set_style_bg_color(view.overlay, lv_color_hex(BOX_COLORS_CANVAS), 0);
-    lv_obj_set_style_bg_opa(view.overlay, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(view.overlay, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(view.overlay, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_t *header = box_row(view.overlay);
-    lv_obj_set_size(header, WIDTH - PAD, BOX_SIZE_TOUCH);
-    lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
-    lv_obj_t *btn = box_icon_button(header, "back", BOX_QUIET);
-    lv_obj_add_event_cb(btn, nearic_conversation_ui_back, LV_EVENT_CLICKED, NULL);
-    view.title = box_text(header, "", &box_font_heading, BOX_COLORS_TEXT);
-    lv_obj_set_flex_grow(view.title, 1);
-    lv_obj_set_height(view.title, lv_font_get_line_height(&box_font_heading));
-    lv_label_set_long_mode(view.title, LV_LABEL_LONG_MODE_DOTS);
-    view.body = box_stack(view.overlay);
-    lv_obj_set_size(view.body, INNER, HEIGHT - BOX_SIZE_TOUCH);
-    lv_obj_set_pos(view.body, PAD, BOX_SIZE_TOUCH);
-    lv_obj_set_style_pad_bottom(view.body, 8, 0);
-    lv_obj_add_flag(view.body, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(view.body, LV_DIR_VER);
-    view.footer = box_row(view.overlay);
-    lv_obj_set_size(view.footer, INNER, BOX_SIZE_TOUCH);
-    lv_obj_set_pos(view.footer, PAD, HEIGHT - BOX_SIZE_TOUCH - 6);
+    nearic_session_chat_create(&view.chat, parent, nearic_conversation_ui_back, open_audio);
+    nearic_session_audio_create(&view.audio, view.chat.overlay, nearic_conversation_ui_back, select_session);
     summarize();
 }
 
 /* Never move the read boundary while the owner is on the list, another page, or in settings. */
 static void mark_visible(void)
 {
-    if (view.screen != CHAT || !view.loaded || *view.before || *view.action_id ||
+    if (view.screen != CHAT || view.audio_open || !view.loaded || *view.before || *view.action_id ||
         (field(view.page, "currentSession") && !nearic_conversation_find(view.page, &view.target)) ||
-        lv_obj_get_scroll_bottom(view.body) > 2) return;
+        lv_obj_get_scroll_bottom(view.chat.list) > 2) return;
     const char *through = text(view.page, "lastFinalId");
     if (*through && strlen(through) < sizeof(view.read_through) && strcmp(through, view.read_through))
         action((nearic_conversation_request_t){.action = NEARIC_CONVERSATION_READ, .through = through});
@@ -756,7 +792,10 @@ static void handle_result(cJSON *result)
             view.pending_answer = false;
         } else if (view.pending_answer) {
             view.notice = !strcmp(text(result, "outcome"), "unknown") ? "Доставка неизвестна" : "Отправляю…";
-        } else view.notice = NULL;
+        } else {
+            if (!view.reading) view.audio_open = false;
+            view.notice = NULL;
+        }
         view.reading = false;
         refresh();
     }
@@ -771,6 +810,7 @@ static void handle_result(cJSON *result)
         cJSON_Delete(view.page);
         view.page = NULL;
         view.session_offset = view.question_offset = 0;
+        view.reset_sessions = true;
         view.notice = "Разговор недоступен";
         view.next_poll = now() + REFRESH_MS;
     }
@@ -792,6 +832,7 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
         view.supported = update.supported;
         view.enabled = enabled;
         view.session_offset = view.question_offset = 0;
+        view.reset_sessions = true;
         if (uncertain) view.notice = "Доставка неизвестна";
         summarize();
     }
@@ -837,7 +878,7 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
         rebuild_list(view.sessions, true);
         rebuild_list(view.questions, false);
         render_overlay();
-        view.dirty = view.reset_scroll = false;
+        view.dirty = view.reset_scroll = view.reset_sessions = false;
     }
     if (foreground) mark_visible();
     return changed;
