@@ -15,17 +15,22 @@ fi
 flags=(-std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$cjson" -I firmware/main -I tests/firmware/stubs -I "$crypto/include")
 wire=(firmware/main/voice_stream_wire.c firmware/main/wake_word_store.c firmware/main/hero_pack.c
       firmware/main/conversations.c firmware/main/json_object.c "$cjson/cJSON.c" "$crypto/library/libmbedcrypto.a")
-for test in conversations voice_stream_wire voice_stream_client; do
-    files=("tests/firmware/test_$test.c")
-    if [[ "$test" == voice_stream_client ]]; then
-        files+=(firmware/main/{voice_stream_client,voice_presence,voice_preroll,voice_waiting_clips,audio_player,voice_earcon}.c)
-    fi
-    cc "${flags[@]}" "${files[@]}" "${wire[@]}" -lm -o "$build/$test"
+for test in conversations voice_stream_wire; do
+    cc "${flags[@]}" "tests/firmware/test_$test.c" "${wire[@]}" -lm -o "$build/$test"
     "$build/$test"
     echo "$test passed"
 done
-"$build/voice_stream_client" --fail-psram
-echo "voice_stream_client with simulated PSRAM task failure passed"
+
+test_voice_stream_client() {
+    cc "${flags[@]}" "$@" tests/firmware/test_voice_stream_client.c \
+        firmware/main/{voice_stream_client,voice_presence,voice_preroll,voice_waiting_clips,audio_player,voice_earcon}.c \
+        "${wire[@]}" -lm -o "$build/voice_stream_client"
+    "$build/voice_stream_client"
+    "$build/voice_stream_client" --fail-psram
+    echo "voice_stream_client (${1:-default}) passed with and without simulated PSRAM task failure"
+}
+test_voice_stream_client
+test_voice_stream_client -DCONFIG_NEARIC_VOICE_SOFT_BARGE=1
 
 # The pinned LVGL dependency is available after the first idf.py build.
 if [[ "${1:-}" == --with-lvgl ]]; then

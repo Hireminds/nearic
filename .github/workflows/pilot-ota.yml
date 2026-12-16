@@ -57,6 +57,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
           KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
         run: |
           umask 077
           key=$(mktemp)
@@ -64,7 +65,8 @@ jobs:
           printf '%s\n' "$DEPLOY_KEY" > "$key"
           printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
           for attempt in 1 2 3 4; do
-            ssh -i "$key" -o ConnectTimeout=12 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+            ssh -i "$key" -p "$DEPLOY_PORT" -o "HostKeyAlias=$DEPLOY_HOST" \
+              -o IdentitiesOnly=yes -o ConnectTimeout=12 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
               -o BatchMode=yes -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" "root@$DEPLOY_HOST" ota < nearic.bin && exit 0
             status=$?

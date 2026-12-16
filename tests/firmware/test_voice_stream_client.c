@@ -66,6 +66,8 @@ static unsigned hero_assign_count, hero_status_sent_count, service_wake_count;
 static char last_assigned_hero[32];
 static unsigned turn_start_count;
 static bool last_turn_start_has_interrupted;
+static uint32_t last_interrupted_stream, last_interrupted_ms;
+static uint32_t yield_playback_at_ms;
 static uint16_t last_turn_start_preroll_ms;
 static char last_turn_start_id[37];
 static char last_session[NEARIC_CONVERSATION_KEY], last_question[NEARIC_CONVERSATION_KEY];
@@ -226,7 +228,13 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         last_generation = nearic_conversation_number(message, "generation");
         last_revision = nearic_conversation_number(message, "revision");
         if (last_question[0]) assert(strlen(nearic_conversation_text(message, "answerId")) == 36);
-        last_turn_start_has_interrupted = cJSON_IsObject(cJSON_GetObjectItem(message, "interrupted"));
+        const cJSON *interrupted = cJSON_GetObjectItem(message, "interrupted");
+        last_turn_start_has_interrupted = cJSON_IsObject(interrupted);
+        if (last_turn_start_has_interrupted) {
+            assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "trigger")), "barge_in"));
+            last_interrupted_stream = (uint32_t)cJSON_GetNumberValue(cJSON_GetObjectItem(interrupted, "playbackStreamId"));
+            last_interrupted_ms = (uint32_t)cJSON_GetNumberValue(cJSON_GetObjectItem(interrupted, "playedMs"));
+        }
         last_turn_start_preroll_ms = (uint16_t)cJSON_GetNumberValue(cJSON_GetObjectItem(message, "prerollMs"));
         const char *tid = cJSON_GetStringValue(cJSON_GetObjectItem(message, "turnId"));
         memset(last_turn_start_id, 0, sizeof(last_turn_start_id));
@@ -360,6 +368,11 @@ int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t speaker, int volume)
 int esp_codec_dev_write(esp_codec_dev_handle_t speaker, void *data, int bytes)
 {
     assert(speaker == output && written * 2 + bytes <= sizeof(output));
+    /* Yield before the next DAC write so the spotter can interrupt an active stream. */
+    if (yield_playback_at_ms && nearic_audio_player_get_played_ms(NULL) == yield_playback_at_ms) {
+        yield_playback_at_ms = 0;
+        longjmp(idle, 1);
+    }
     memcpy(output + written, data, bytes);
     written += bytes / 2;
     if (written == 1200 * 16) nearic_audio_player_stop(); /* One keyboard loop. */
@@ -483,6 +496,20 @@ static void test_listen_end(void)
     expect_cue(NEARIC_EARCON_LISTEN_END);
 }
 
+/* Exercise the 16-frame detector ring independently of the uplink policy. */
+static void stall_spotter(bool expect_uplink)
+{
+    const unsigned sent = bin_sent_count, calls = spotter_calls;
+    for (int f = 1; f <= 20; ++f) capture_frame((int16_t[320]){f}, false, 0, NULL);
+    tick();
+    assert(bin_sent_count == sent + (expect_uplink ? 20U : 0U));
+    if (expect_uplink) assert(last_tx_sample == 20);
+    assert(spotter_calls == calls);
+    drain_spotter();
+    assert(spotter_calls == calls + 16 && detected_sample == 20);
+}
+
+#ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
 static void open_soft_barge(const int16_t pcm[320])
 {
     const unsigned starts = turn_start_count;
@@ -559,6 +586,64 @@ static void test_soft_barge_cues(const int16_t pcm[320])
     tick();
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
 }
+#else
+static void test_wake_only(const int16_t pcm[320])
+{
+    const unsigned starts = turn_start_count, sent = bin_sent_count, pre = preroll_sent;
+    const uint8_t volume = volume_level;
+    stall_spotter(false);
+    /* Strong speech both over the voice and in a quiet gap must stay local. */
+    for (unsigned i = 0; i < 2 * VOICE_SOFT_BARGE_ACTIVE_FRAMES; ++i)
+        on_frame(pcm, true, 2900, NULL);
+    tick();
+    assert(turn_start_count == starts && bin_sent_count == sent);
+    stub_ref_rms = 0;
+    for (unsigned i = 0; i < 2 * VOICE_SOFT_BARGE_QUIET_FRAMES; ++i)
+        on_frame(pcm, true, 2900, NULL);
+    tick();
+    assert(turn_start_count == starts && bin_sent_count == sent);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
+    frame(15, 6, false);
+    frame(15, 7, true);
+    yield_playback_at_ms = 40;
+    drain();
+    assert(!yield_playback_at_ms && nearic_audio_player_voice_stream_busy(15));
+    assert(volume_level == volume && written == cue_samples + 640);
+    for (size_t i = 0; i < 640; ++i)
+        assert(output[cue_samples + i] == (i < 320 ? 0x505 : 0x606));
+
+    /* The next frame matches the name. Stop locally before any server round trip. */
+    spotter_matches = true;
+    on_frame(pcm, true, 2900, NULL);
+    spotter_matches = false;
+    assert(state() == NEARIC_PRESENCE_LISTEN && !nearic_audio_player_voice_stream_busy(15));
+    tick();
+    assert(turn_start_count == starts + 1 && last_turn_start_has_interrupted);
+    assert(last_interrupted_stream == 15 && last_interrupted_ms == 40);
+    assert(last_turn_start_preroll_ms == 500 && preroll_sent == pre + 25);
+    assert(bin_sent_count == sent + 25 && last_tx_sample == pcm[0]);
+    expect_cue(NEARIC_EARCON_LISTEN);
+    json("{\"type\":\"voice.turn.eou\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+
+    /* Speech without a name still opens a turn after the final response drains. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":16}");
+    frame(16, 8, true);
+    drain();
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    now_ms += 520;
+    for (unsigned i = 0; i < VOICE_FOLLOWUP_SPEECH_FRAMES; ++i)
+        on_frame(pcm, true, 2900, NULL);
+    tick();
+    assert(state() == NEARIC_PRESENCE_LISTEN && turn_start_count == starts + 2);
+    assert(!last_turn_start_has_interrupted);
+    drain();
+    assert(!cue_samples);
+    json("{\"type\":\"voice.turn.cancelled\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+}
+#endif
 
 static void test_document_work(bool after_eof)
 {
@@ -591,7 +676,7 @@ static void test_document_work(bool after_eof)
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
 }
 
-static void test_conversations(void)
+static void test_conversations(const int16_t speech[320])
 {
     nearic_conversation_update_t update;
     const nearic_answer_target_t question = {.recipient = {.generation = 3, .session = "B"}, .question = "q2"};
@@ -639,7 +724,23 @@ static void test_conversations(void)
     hw_muted = true;
     assert(!nearic_voice_conversation_dictate(epoch, &question));
     hw_muted = false;
+
+    /* Ordinary speech during playback must not be included in a later answer to B. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":22,\"final\":false}");
+    frame(22, 9, false);
+#ifndef CONFIG_NEARIC_VOICE_SOFT_BARGE
+    const unsigned before_answer = bin_sent_count;
+    spotter_matches = false;
+    for (unsigned f = 0; f < 2 * VOICE_SOFT_BARGE_QUIET_FRAMES; ++f)
+        on_frame(speech, true, 2900, NULL);
+    tick();
+    assert(turn_start_count == starts && bin_sent_count == before_answer);
+#else
+    (void)speech;
+#endif
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(22));
     assert(nearic_voice_conversation_dictate(epoch, &question));
+    assert(!nearic_audio_player_voice_stream_busy(22));
     assert(!nearic_voice_conversation_dictate(epoch, &question));
     assert(!nearic_voice_stream_client_tap_to_talk());
     tick();
@@ -867,11 +968,7 @@ int main(int argc, char **argv)
     expect_cue(NEARIC_EARCON_LISTEN);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 
-    /* Soft voice barge-in during SPEAK without wake word:
-     * 1) pure speaker echo (clean_rms = 1135, ref_rms = 3600) sends 0 uplink frames;
-     * 2) double-talk user speech opens soft barge_in (no `interrupted`, speaker stays in SPEAK),
-     *    and server `voice.turn.cancelled` closes uplink quietly without stopping playback + arms 1.2 s cooldown;
-     * 3) after cooldown, server `voice.playback.stop` stops playback and promotes soft barge_in to LISTEN -> WORK. */
+    /* Pure speaker echo sends no uplink frames in either build. */
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
     tick();
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":15}");
@@ -894,21 +991,16 @@ int main(int argc, char **argv)
     assert(bin_sent_count == bin_echo_before && turn_start_count == starts_echo_before);
     assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
 
+#ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
+    /* Double-talk opens a background turn. Server cancellation leaves the speaker playing. */
     for (unsigned f = 0; f < VOICE_SOFT_BARGE_ACTIVE_FRAMES; ++f) {
         on_frame(double_talk, true, 2900, NULL);
     }
     tick();
     assert(turn_start_count == starts_echo_before + 1 && !last_turn_start_has_interrupted);
     assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(15));
-    const unsigned bin_after_soft_open = bin_sent_count;
     /* Stall inference beyond ring capacity. Active uplink continues independently. */
-    const unsigned before_stall = spotter_calls;
-    for (int f = 1; f <= 20; ++f) capture_frame((int16_t[320]){f}, false, 0, NULL);
-    tick();
-    assert(bin_sent_count == bin_after_soft_open + 20 && last_tx_sample == 20);
-    assert(spotter_calls == before_stall);
-    drain_spotter();
-    assert(spotter_calls == before_stall + 16 && detected_sample == 20);
+    stall_spotter(true);
 
     char cancel_soft_msg[128];
     snprintf(cancel_soft_msg, sizeof(cancel_soft_msg),
@@ -1007,6 +1099,26 @@ int main(int argc, char **argv)
     drain();
 
     test_soft_barge_cues(double_talk);
+#else
+    test_wake_only(double_talk);
+#endif
+
+    /* A tap stops a progress message without starting a microphone turn. */
+    const unsigned starts_before_tap = turn_start_count;
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":21,\"final\":false}");
+    frame(21, 9, false);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(21));
+#ifndef CONFIG_NEARIC_VOICE_SOFT_BARGE
+    const unsigned sent_before_tap = bin_sent_count;
+    for (unsigned f = 0; f < 2 * VOICE_SOFT_BARGE_QUIET_FRAMES; ++f)
+        on_frame(double_talk, true, 2900, NULL);
+    tick();
+    assert(bin_sent_count == sent_before_tap && state() == NEARIC_PRESENCE_SPEAK);
+#endif
+    assert(nearic_voice_stream_client_tap_to_talk());
+    tick();
+    assert(state() == NEARIC_PRESENCE_SLEEP && !nearic_audio_player_voice_stream_busy(21));
+    assert(turn_start_count == starts_before_tap);
 
     /* Short system cues (cue=true) never open a voice barge-in at all. */
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":17,\"final\":false,\"cue\":true}");
@@ -1093,6 +1205,6 @@ int main(int argc, char **argv)
     assert(state() == NEARIC_PRESENCE_OFFLINE);
     drain();
     assert(cue_samples == 1600 && output[1600] == 0x606);
-    test_conversations();
+    test_conversations(double_talk);
     return 0;
 }
