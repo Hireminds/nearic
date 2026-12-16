@@ -108,14 +108,18 @@ jobs:
             firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-presence-test"
           "$RUNNER_TEMP/nearic-voice-presence-test"
-          cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
-            tests/firmware/test_voice_stream_client.c firmware/main/voice_stream_client.c \
-            firmware/main/voice_presence.c firmware/main/voice_preroll.c firmware/main/voice_waiting_clips.c \
-            firmware/main/audio_player.c firmware/main/voice_earcon.c firmware/main/voice_stream_wire.c \
-            firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
-            "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-client-test"
-          "$RUNNER_TEMP/nearic-voice-stream-client-test"
-          "$RUNNER_TEMP/nearic-voice-stream-client-test" --fail-psram
+          test_voice_stream_client() {
+            cc "${flags[@]}" "$@" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
+              tests/firmware/test_voice_stream_client.c firmware/main/voice_stream_client.c \
+              firmware/main/voice_presence.c firmware/main/voice_preroll.c firmware/main/voice_waiting_clips.c \
+              firmware/main/audio_player.c firmware/main/voice_earcon.c firmware/main/voice_stream_wire.c \
+              firmware/main/wake_word_store.c firmware/main/hero_pack.c "$cjson_dir/cJSON.c" \
+              "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-voice-stream-client-test"
+            "$RUNNER_TEMP/nearic-voice-stream-client-test"
+            "$RUNNER_TEMP/nearic-voice-stream-client-test" --fail-psram
+          }
+          test_voice_stream_client
+          test_voice_stream_client -DCONFIG_NEARIC_VOICE_SOFT_BARGE=1
           cc "${flags[@]}" -I tests/firmware/stubs -I "$mbedtls_dir/include" \
             tests/firmware/test_wake_spotter.c firmware/main/wake_spotter.c \
             firmware/main/wake_word_store.c \

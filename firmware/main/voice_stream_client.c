@@ -157,6 +157,11 @@ typedef struct {
 
 static soft_barge_state_t g_soft_barge;
 static bool active_playback_is_cue;
+#ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
+static const bool soft_barge_enabled = true;
+#else
+static const bool soft_barge_enabled = false;
+#endif
 /* Near-end over own playback statistics for the current turn diagnostic. */
 static uint32_t sb_stat_max_pct;
 static uint32_t sb_stat_voice_frames;
@@ -814,9 +819,8 @@ static void process_spotter_frame(const spotter_frame_t *frame)
             if (capped > sb_stat_max_pct) sb_stat_max_pct = capped;
             ++sb_stat_voice_frames;
         }
-        /* Hard wake-word spotter flushes speaker locally in ~40 ms; non-wake near-end speech
-         * above the AEC reference profile opens background soft barge-in so Nearic Service can
-         * filter self-echo/chatter without cutting off playback prematurely. */
+        /* A wake hit always stops playback locally. Only opt-in builds stream
+         * other speech to the service for a decision during playback. */
         if (spotter_hit && g_presence.wss_connected) {
             uint32_t tracked_id = 0;
             const uint32_t played = nearic_audio_player_flush_barge_in(&tracked_id);
@@ -839,7 +843,7 @@ static void process_spotter_frame(const spotter_frame_t *frame)
                     listen_turn = transmit_turn_start_and_preroll_locked(true, ahead);
                 }
             }
-        } else if (!g_soft_barge.active &&
+        } else if (soft_barge_enabled && !g_soft_barge.active &&
                    g_presence.wss_connected &&
                    !active_playback_is_cue &&
                    g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
