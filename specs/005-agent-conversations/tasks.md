@@ -44,4 +44,8 @@ T001 → T002 → T003. Сначала проверить выбор собес�
 
 ## Phase 8: Convergence
 
-- [x] T008 Подключить системный значок микрофона в firmware/main/conversation_ui.c для «Своего ответа», сохранить совместимость со старым пакетом и проверить обе версии на LVGL по US2/AC2 (partial)
+- [x] T008 Подключить системный значок микрофона в firmware/main/conversation_ui.c для «Записать», сохранить совместимость со старым пакетом и проверить обе версии на LVGL по US2/AC2 (partial)
+
+## Phase 9: Convergence
+
+- [x] T009 [US2] Переиспользовать экран вопроса и результата в firmware/main/request_ui.c и firmware/main/conversation_ui.c, проверить прокрутку, выделение, «Записать» и прямые действия в tests/firmware/test_conversation_ui.c по US2/AC1,2,4,8,9 (partial)

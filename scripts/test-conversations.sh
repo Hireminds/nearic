@@ -35,8 +35,8 @@ if [[ "${1:-}" == --with-lvgl ]]; then
         -DCONFIG_LV_BUILD_EXAMPLES=OFF -DCONFIG_LV_BUILD_DEMOS=OFF -DCONFIG_LV_USE_THORVG_INTERNAL=OFF
     cmake --build "$build/lvgl" -j3 --target lvgl
     cc "${flags[@]}" -I "$lv" -DLV_CONF_PATH="\"$build/lv_conf.h\"" -DLV_KCONFIG_IGNORE -DLV_LVGL_H_INCLUDE_SIMPLE \
-        tests/firmware/test_conversation_ui.c firmware/main/{conversation_ui,conversations,json_object}.c \
-        firmware/main/box_ui/{box_ui,box_font_body,box_font_heading,box_font_label,box_font_control,box_font_badge}.c \
+        tests/firmware/test_conversation_ui.c firmware/main/{conversation_ui,request_ui,conversations,json_object}.c \
+        firmware/main/box_ui/{box_ui,box_font_body,box_font_heading,box_font_title,box_font_label,box_font_control,box_font_badge}.c \
         "$cjson/cJSON.c" "$build/lvgl/lib/liblvgl.a" -lm -o "$build/ui"
     timeout 20 "$build/ui"
     echo "conversation_ui passed"
