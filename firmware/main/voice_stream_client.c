@@ -119,8 +119,9 @@ static uint32_t ws_connects;
 static uint32_t reply_turn;
 static bool turn_active;
 
+/* Writers hold both locks. TX reads under ws_lifecycle_lock, events under voice_lock. */
 static esp_websocket_client_handle_t ws_client;
-static atomic_bool ws_client_live;
+static char *ws_client_ca;
 static char ws_host[256];
 static uint16_t ws_port;
 static char *ws_ca_pem;
@@ -129,6 +130,8 @@ static char ws_auth_header[300];
 static bool ws_should_connect;
 static bool ws_recreate_needed;
 static int ws_backoff_ms = VOICE_RECONNECT_MIN_MS;
+static int ws_start_delay_ms = VOICE_RECONNECT_MIN_MS;
+static uint64_t ws_retry_at_ms;
 
 static nearic_voice_desired_wake_t pending_wake_download;
 static uint64_t next_wake_download_ms;
@@ -1373,6 +1376,16 @@ static bool receive_conversation(const char *text)
     return true;
 }
 
+/* Ordinary disconnects are retried by the SDK. Only retry a failed or finished task here. */
+static void schedule_ws_retry_locked(void)
+{
+    ws_retry_at_ms = now_monotonic_ms() + ws_start_delay_ms;
+    ws_start_delay_ms *= 2;
+    if (ws_start_delay_ms > VOICE_RECONNECT_MAX_MS) {
+        ws_start_delay_ms = VOICE_RECONNECT_MAX_MS;
+    }
+}
+
 static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)handler_args;
@@ -1382,6 +1395,12 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         return;
     }
 
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (!ws_should_connect || ws_recreate_needed || ws_client == NULL ||
+        (data != NULL && data->client != NULL && data->client != ws_client)) {
+        xSemaphoreGive(voice_lock);
+        return;
+    }
     if (event_id == WEBSOCKET_EVENT_CONNECTED) {
         text_reassembly_len = 0;
         text_frag_active = false;
@@ -1389,9 +1408,10 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         bin_frag_active = false;
         active_frag_opcode = 0;
 
-        xSemaphoreTake(voice_lock, portMAX_DELAY);
         reset_conversations_locked();
         ++ws_connects;
+        ws_retry_at_ms = 0;
+        ws_start_delay_ms = VOICE_RECONNECT_MIN_MS;
         ws_backoff_ms = VOICE_RECONNECT_MIN_MS;
         if (ws_client != NULL) {
             (void)esp_websocket_client_set_reconnect_timeout(ws_client, ws_backoff_ms);
@@ -1429,8 +1449,15 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         return;
     }
 
+    if (event_id == WEBSOCKET_EVENT_FINISH) {
+        /* FINISH runs on the client task. Only the control task may join and destroy it. */
+        ws_recreate_needed = true;
+        schedule_ws_retry_locked();
+    }
+    xSemaphoreGive(voice_lock);
+
     if (event_id == WEBSOCKET_EVENT_DISCONNECTED || event_id == WEBSOCKET_EVENT_CLOSED ||
-        event_id == WEBSOCKET_EVENT_ERROR) {
+        event_id == WEBSOCKET_EVENT_ERROR || event_id == WEBSOCKET_EVENT_FINISH) {
         text_reassembly_len = 0;
         text_frag_active = false;
         bin_reassembly_len = 0;
@@ -1676,32 +1703,41 @@ static void wake_download_worker(void *arg)
     }
 }
 
+static bool ws_wanted_locked(void)
+{
+    return ws_should_connect && ws_host[0] != '\0' && ws_token[0] != '\0';
+}
+
 static void manage_ws_lifecycle(void)
 {
     /* Fast path: skip ws_lifecycle_lock during steady-state turns so a retransmit
      * inside voice_ws_tx_worker never stalls the 50 ms local presence tick. */
     xSemaphoreTake(voice_lock, portMAX_DELAY);
-    const bool quick_want = ws_should_connect && ws_host[0] != '\0' && ws_token[0] != '\0';
-    const bool quick_recreate = ws_recreate_needed;
+    const bool want_now = ws_wanted_locked();
+    const bool pending = ws_recreate_needed ||
+        (want_now ? ws_client == NULL && now_monotonic_ms() >= ws_retry_at_ms : ws_client != NULL);
     xSemaphoreGive(voice_lock);
-    if (quick_want == atomic_load(&ws_client_live) && !quick_recreate) {
+    if (!pending) {
         return;
     }
 
     xSemaphoreTake(ws_lifecycle_lock, portMAX_DELAY);
 
     xSemaphoreTake(voice_lock, portMAX_DELAY);
-    const bool want = ws_should_connect && ws_host[0] != '\0' && ws_token[0] != '\0';
-    const bool recreate = ws_recreate_needed;
+    const bool want = ws_wanted_locked();
+    esp_websocket_client_handle_t old = NULL;
+    if (!want || ws_recreate_needed) {
+        old = ws_client;
+        ws_client = NULL;
+    }
     ws_recreate_needed = false;
     xSemaphoreGive(voice_lock);
 
-    if ((!want || recreate) && ws_client != NULL) {
-        esp_websocket_client_handle_t old = ws_client;
-        ws_client = NULL;
-        atomic_store(&ws_client_live, false);
+    if (old != NULL) {
         (void)esp_websocket_client_stop(old);
         (void)esp_websocket_client_destroy(old);
+        free(ws_client_ca);
+        ws_client_ca = NULL;
         purge_all_tx_items();
         xSemaphoreTake(voice_lock, portMAX_DELAY);
         reset_conversations_locked();
@@ -1714,15 +1750,18 @@ static void manage_ws_lifecycle(void)
         }
     }
 
-    if (want && ws_client == NULL) {
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (ws_wanted_locked() && ws_client == NULL && !ws_recreate_needed && now_monotonic_ms() >= ws_retry_at_ms) {
         char host_snapshot[sizeof(ws_host)];
-        uint16_t port_snapshot = 443U;
-        const char *ca_snapshot = NULL;
-
-        xSemaphoreTake(voice_lock, portMAX_DELAY);
         strcpy(host_snapshot, ws_host);
-        port_snapshot = ws_port;
-        ca_snapshot = ws_ca_pem;
+        const uint16_t port_snapshot = ws_port;
+        /* The SDK borrows cert_pem until destroy, even if configure replaces the endpoint. */
+        if (ws_ca_pem != NULL && (ws_client_ca = strdup(ws_ca_pem)) == NULL) {
+            schedule_ws_retry_locked();
+            xSemaphoreGive(voice_lock);
+            xSemaphoreGive(ws_lifecycle_lock);
+            return;
+        }
         snprintf(ws_auth_header, sizeof(ws_auth_header), "Authorization: Bearer %s\r\n", ws_token);
         xSemaphoreGive(voice_lock);
 
@@ -1731,7 +1770,7 @@ static void manage_ws_lifecycle(void)
             .port = port_snapshot,
             .path = VOICE_WS_PATH,
             .transport = WEBSOCKET_TRANSPORT_OVER_SSL,
-            .cert_pem = ca_snapshot,
+            .cert_pem = ws_client_ca,
             .headers = ws_auth_header,
             .buffer_size = 4096,
             .task_stack = 8192,
@@ -1743,12 +1782,31 @@ static void manage_ws_lifecycle(void)
             .reconnect_timeout_ms = VOICE_RECONNECT_MIN_MS,
             .enable_close_reconnect = true,
         };
-        ws_client = esp_websocket_client_init(&cfg);
-        if (ws_client != NULL) {
-            atomic_store(&ws_client_live, true);
-            (void)esp_websocket_register_events(ws_client, WEBSOCKET_EVENT_ANY, on_ws_event, NULL);
-            (void)esp_websocket_client_start(ws_client);
+        esp_websocket_client_handle_t candidate = esp_websocket_client_init(&cfg);
+        const bool registered = candidate != NULL &&
+            esp_websocket_register_events(candidate, WEBSOCKET_EVENT_ANY, on_ws_event, NULL) == ESP_OK;
+        xSemaphoreTake(voice_lock, portMAX_DELAY);
+        const bool start = registered && ws_wanted_locked() && !ws_recreate_needed;
+        if (start) {
+            /* The SDK may dispatch events before start() returns. */
+            ws_client = candidate;
         }
+        xSemaphoreGive(voice_lock);
+        if (!start || esp_websocket_client_start(candidate) != ESP_OK) {
+            xSemaphoreTake(voice_lock, portMAX_DELAY);
+            ws_client = NULL;
+            if (ws_wanted_locked() && !ws_recreate_needed) {
+                schedule_ws_retry_locked();
+            }
+            xSemaphoreGive(voice_lock);
+            if (candidate != NULL) {
+                (void)esp_websocket_client_destroy(candidate);
+            }
+            free(ws_client_ca);
+            ws_client_ca = NULL;
+        }
+    } else {
+        xSemaphoreGive(voice_lock);
     }
 
     xSemaphoreGive(ws_lifecycle_lock);
@@ -1972,6 +2030,8 @@ void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoi
             cancel_dictation_locked();
             reset_conversations_locked();
             nearic_presence_set_wss_connected(&g_presence, false);
+            /* Keep the stop request even if the same endpoint comes back before the next tick. */
+            ws_recreate_needed = true;
         }
         ws_should_connect = false;
         xSemaphoreGive(voice_lock);
@@ -1988,19 +2048,24 @@ void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoi
         cancel_dictation_locked();
         reset_conversations_locked();
         nearic_presence_set_wss_connected(&g_presence, false);
+        ws_recreate_needed = true;
+        if (ca_changed) {
+            char *dup_ca = strdup(endpoint->ca_pem);
+            if (dup_ca == NULL) {
+                ws_should_connect = false;
+                xSemaphoreGive(voice_lock);
+                return;
+            }
+            free(ws_ca_pem);
+            ws_ca_pem = dup_ca;
+        }
         strncpy(ws_host, endpoint->host, sizeof(ws_host) - 1U);
         ws_host[sizeof(ws_host) - 1U] = '\0';
         ws_port = target_port;
         strncpy(ws_token, endpoint->access_token, sizeof(ws_token) - 1U);
         ws_token[sizeof(ws_token) - 1U] = '\0';
-        if (endpoint->ca_pem != NULL) {
-            char *dup_ca = strdup(endpoint->ca_pem);
-            if (dup_ca != NULL) {
-                free(ws_ca_pem);
-                ws_ca_pem = dup_ca;
-            }
-        }
-        ws_recreate_needed = true;
+        ws_retry_at_ms = 0;
+        ws_start_delay_ms = VOICE_RECONNECT_MIN_MS;
     }
     ws_should_connect = true;
     xSemaphoreGive(voice_lock);
