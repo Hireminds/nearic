@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "conversations.h"
 #include "device_https.h"
 #include "esp_err.h"
 #include "hero_pack.h"
@@ -35,3 +36,10 @@ bool nearic_voice_stream_client_cancel_turn(void);
 
 /* Push a hero.status update over the active voice WSS session when connected. */
 void nearic_voice_stream_client_notify_hero_status(const nearic_hero_active_report_t *report);
+
+/* Notifications are drained on the LVGL thread. Never retain an address across epochs. */
+void nearic_voice_conversation_poll(nearic_conversation_update_t *out);
+bool nearic_voice_conversation_send(uint32_t epoch, const nearic_conversation_request_t *request,
+                                    char request_id[37]);
+bool nearic_voice_conversation_dictate(uint32_t epoch, const nearic_answer_target_t *target);
+bool nearic_voice_conversation_finish(bool cancel);

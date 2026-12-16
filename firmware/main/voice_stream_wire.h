@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "hero_pack.h"
+#include "conversations.h"
 #include "wake_word_store.h"
 
 #define NEARIC_VOICE_WIRE_HEADER_BYTES 8U
@@ -114,6 +115,7 @@ typedef struct {
     bool has_wait_cue_delay;
     nearic_voice_activation_mode_t activation_mode;
     bool has_activation_mode;
+    bool conversations;
     uint16_t gain_permille;
     uint16_t hold_ms;
     bool is_final_playback;
@@ -164,6 +166,14 @@ char *nearic_voice_wire_encode_turn_start(const char *turn_id,
                                           const char *wake_word_id,
                                           uint32_t interrupted_stream_id,
                                           uint32_t interrupted_played_ms);
+
+/* Non-NULL recipient pins a normal turn. A non-NULL target is always an addressed answer. */
+char *nearic_voice_wire_encode_addressed_turn(const char *turn_id, uint16_t turn_slot,
+                                              nearic_voice_trigger_t trigger, uint16_t preroll_ms,
+                                              const char *wake_word_id, uint32_t interrupted_stream_id,
+                                              uint32_t interrupted_played_ms,
+                                              const nearic_recipient_t *recipient,
+                                              const nearic_answer_target_t *target);
 
 char *nearic_voice_wire_encode_diag(const nearic_voice_diag_t *diag);
 char *nearic_voice_wire_encode_turn_audio_end(const char *turn_id);

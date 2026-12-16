@@ -9,6 +9,7 @@
 #include "box_ui/box_tokens.h"
 #include "box_ui/box_ui.h"
 #include "demo_runtime.h"
+#include "conversation_ui.h"
 #include "esp_timer.h"
 #include "hero_player.h"
 #include "network.h"
@@ -382,6 +383,12 @@ static const nearic_demo_question_t *current_question(void)
     return question_for_slot(ui.current_question_slot);
 }
 
+/* Local fixtures are only reachable through explicit demo activation. */
+static bool live_conversations(void)
+{
+    return !ui.state.active && !ui.local_cycle_active;
+}
+
 static nearic_demo_mode_t compute_effective_mode(void)
 {
     if (ui.state.active) {
@@ -405,6 +412,11 @@ static nearic_demo_mode_t compute_effective_mode(void)
         nearic_demo_mode_t voice_mode = NEARIC_DEMO_MODE_IDLE;
         bool wss_ok = false;
         if (nearic_voice_stream_client_get_ui_state(NULL, &voice_mode, &wss_ok, NULL)) {
+            if (wss_ok && voice_mode == NEARIC_DEMO_MODE_IDLE) {
+                const nearic_conversation_summary_t *summary = nearic_conversation_ui_summary();
+                if (summary->working) return NEARIC_DEMO_MODE_WORK;
+                if (summary->waiting) return NEARIC_DEMO_MODE_ASK;
+            }
             return wss_ok ? voice_mode : NEARIC_DEMO_MODE_OFFLINE;
         }
     }
@@ -424,6 +436,10 @@ static bool is_primary_question_answered(void)
 
 static uint8_t compute_unread_count(nearic_demo_mode_t mode)
 {
+    if (live_conversations()) {
+        const unsigned count = nearic_conversation_ui_summary()->unread;
+        return count > 99 ? 100 : (uint8_t)count;
+    }
     if (ui.state.active) {
         return ui.state.unread_count;
     }
@@ -435,6 +451,10 @@ static uint8_t compute_unread_count(nearic_demo_mode_t mode)
 
 static uint8_t compute_question_count(nearic_demo_mode_t mode)
 {
+    if (live_conversations()) {
+        const unsigned count = nearic_conversation_ui_summary()->questions;
+        return count > 99 ? 100 : (uint8_t)count;
+    }
     if (ui.state.active) {
         if (ui.state.has_question && is_primary_question_answered()) {
             return ui.state.question_count > 1 ? (uint8_t)(ui.state.question_count - 1) : 0;
@@ -690,6 +710,10 @@ static void open_chat_for_session(int session_idx)
 static void on_open_active_chat(lv_event_t *event)
 {
     (void)event;
+    if (live_conversations()) {
+        if (!nearic_conversation_ui_open_active()) on_go_sessions(NULL);
+        return;
+    }
     open_chat_for_session(ui.active_session_idx);
 }
 
@@ -726,7 +750,9 @@ static void on_home_ask_orb_clicked(lv_event_t *event)
 {
     (void)event;
     const uint8_t qcount = compute_question_count(ui.effective_mode);
-    if (qcount <= 1) {
+    if (live_conversations()) {
+        on_go_questions(NULL);
+    } else if (qcount <= 1) {
         open_question_slot(0, OVERLAY_NONE);
     } else {
         on_go_questions(NULL);
@@ -879,6 +905,7 @@ static lv_indev_t *find_pointer_indev(void)
 
 static int32_t settings_open_zone_y(void)
 {
+    if (nearic_conversation_ui_visible()) return BOX_SIZE_TOUCH;
     if (ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
         return SETTINGS_HOME_OPEN_ZONE_Y;
     }
@@ -1138,7 +1165,8 @@ static void rebuild_home_dynamic(void)
     const uint8_t qcount = compute_question_count(mode);
 
     char sess_buf[24];
-    format_session_count(sess_buf, sizeof(sess_buf), SESSION_COUNT);
+    const nearic_conversation_summary_t *summary = nearic_conversation_ui_summary();
+    format_session_count(sess_buf, sizeof(sess_buf), live_conversations() ? (int)summary->sessions : SESSION_COUNT);
     lv_label_set_text(ui.home_session_label, sess_buf);
 
     // Rebuild right-side notification orbs at exact mockup coords: right: 8px -> x=268, top: 40px & 86px
@@ -1150,7 +1178,7 @@ static void rebuild_home_dynamic(void)
         lv_obj_add_event_cb(orb, on_go_sessions, LV_EVENT_CLICKED, NULL);
         next_orb_y = 86;
     }
-    if (qcount > 0 || mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_ALERT) {
+    if (qcount > 0 || (!live_conversations() && (mode == NEARIC_DEMO_MODE_ASK || mode == NEARIC_DEMO_MODE_ALERT))) {
         const int32_t shown_q = qcount > 0 ? qcount : 1;
         lv_obj_t *orb = box_orb_ex(ui.orb_wrap, "question", BOX_LARGE, shown_q, true, &box_font_badge);
         lv_obj_set_pos(orb, 268, next_orb_y);
@@ -1181,6 +1209,27 @@ static void rebuild_home_dynamic(void)
             box_voice_bar_set_levels(&ui.home_voice_bar, levels);
         } else {
             box_voice_bar_set_playing(&ui.home_voice_bar, true);
+        }
+    } else if (live_conversations() && mode != NEARIC_DEMO_MODE_LISTEN) {
+        lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
+        lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(hit, on_open_active_chat, LV_EVENT_CLICKED, NULL);
+        const char *caption = summary->status && *summary->status ? summary->status : summary->title;
+        if (summary->working) {
+            lv_obj_t *act = box_activity(hit, caption, &box_font_body, true);
+            lv_obj_set_style_max_width(act, 296, 0);
+            lv_obj_t *status = lv_obj_get_child(act, -1);
+            lv_obj_set_style_max_width(status, 252, 0);
+            lv_obj_set_height(status, lv_font_get_line_height(&box_font_body));
+            lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_center(act);
+        } else {
+            lv_obj_t *lbl = box_text(hit, caption, &box_font_body,
+                                      summary->waiting ? BOX_COLORS_WARNING : BOX_COLORS_MUTED);
+            lv_obj_set_size(lbl, 296, lv_font_get_line_height(&box_font_body));
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_center(lbl);
         }
     } else if (mode == NEARIC_DEMO_MODE_BUSY) {
         const char *work_lbl = (ui.state.active && ui.state.work_text[0] != '\0')
@@ -1293,6 +1342,7 @@ static void add_session_row(int session_idx, const char *status_text, uint8_t un
 
 static void rebuild_sessions(void)
 {
+    if (live_conversations()) return;
     lv_obj_clean(ui.sessions_list);
     const nearic_demo_mode_t mode = ui.effective_mode;
     const uint8_t total_unread = compute_unread_count(mode);
@@ -1382,6 +1432,7 @@ static void add_question_row(lv_obj_t *list, int slot, bool show_session, bool a
 
 static void rebuild_questions(void)
 {
+    if (live_conversations()) return;
     lv_obj_clean(ui.questions_list);
     const uint8_t qcount = compute_question_count(ui.effective_mode);
     const bool primary_open = !is_primary_question_answered();
@@ -1659,7 +1710,8 @@ static void ui_tick(lv_timer_t *timer)
 
     const bool settings_fully_covering = ui.settings_open && ui.sheet_drag != SHEET_DRAG_ACTIVE &&
                                          ui.settings_sheet != NULL && lv_obj_get_y(ui.settings_sheet) == 0;
-    if (!settings_fully_covering && ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
+    if (!settings_fully_covering && !nearic_conversation_ui_visible() &&
+        ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
         nearic_hero_player_tick();
     }
     update_clock();
@@ -1711,8 +1763,14 @@ static void ui_tick(lv_timer_t *timer)
         ui.last_voice_wss = live_wss;
     }
 
+    const bool conversations_changed = nearic_conversation_ui_tick(live_conversations(),
+        !ui.settings_open && ui.sheet_drag != SHEET_DRAG_ACTIVE && ui.overlay == OVERLAY_NONE);
+    if (conversations_changed) {
+        if (ui.overlay != OVERLAY_NONE) show_overlay(OVERLAY_NONE);
+        rebuild_page_dots();
+    }
     const bool playing = nearic_audio_player_is_playing();
-    if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui || voice_changed) {
+    if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui || voice_changed || conversations_changed) {
         ui.pending_voice_stop_ui = false;
         ui.last_audio_playing = playing;
         ui.effective_mode = compute_effective_mode();
@@ -2157,6 +2215,7 @@ void nearic_demo_ui_create(lv_obj_t *home_panel, const char *version, nearic_dem
 
     // Screen overlays live inside main_layer so Settings sheet always slides down over any screen
     build_overlays(ui.main_layer);
+    nearic_conversation_ui_create(ui.main_layer, ui.sessions_list, ui.questions_list);
 
     // Top-down Settings overlay sheet (highest z-order sibling above main_layer)
     ui.settings_sheet = plain_box(home_panel, SCREEN_W, SCREEN_H);
@@ -2199,6 +2258,7 @@ void nearic_demo_ui_set_connection(nearic_registration_phase_t phase, bool servi
 
 void nearic_demo_ui_hide_overlays(void)
 {
+    nearic_conversation_ui_close();
     ui.sheet_drag = SHEET_DRAG_NONE;
     if (ui.settings_sheet != NULL &&
         (ui.settings_open || !lv_obj_has_flag(ui.settings_sheet, LV_OBJ_FLAG_HIDDEN))) {

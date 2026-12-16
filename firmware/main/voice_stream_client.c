@@ -36,7 +36,7 @@
 #define VOICE_PROGRESS_REPORT_MS 400
 
 #define VOICE_TX_QUEUE_CAP 96U
-#define VOICE_TEXT_REASSEMBLY_MAX 8192U
+#define VOICE_TEXT_REASSEMBLY_MAX (NEARIC_CONVERSATION_FRAME_MAX + 1U)
 #define VOICE_BIN_REASSEMBLY_MAX 1024U
 #define WAKE_DOWNLOAD_RETRY_MIN_MS 5000U
 #define WAKE_DOWNLOAD_RETRY_MAX_MS 30000U
@@ -47,6 +47,7 @@ typedef struct {
     uint16_t bin_len;
     uint32_t generation;
     uint32_t attempts;
+    uint32_t epoch;
     char *json_owned;
     union {
         uint8_t bin_packet[NEARIC_VOICE_WIRE_PACKET_BYTES];
@@ -88,6 +89,23 @@ static nearic_voice_preroll_t g_preroll;
 static uint8_t *g_preroll_storage;
 static uint8_t *g_preroll_drain_buf;
 static nearic_presence_sm_t g_presence;
+
+/* Also invalidate items already dequeued by the TX worker on a socket change. */
+static atomic_uint socket_epoch;
+static nearic_conversation_update_t inbox;
+static nearic_recipient_t selected;
+static nearic_answer_target_t dictation;
+static char page_request[37], action_request[37];
+
+static void reset_conversations_locked(void)
+{
+    cJSON_Delete(inbox.snapshot);
+    cJSON_Delete(inbox.result);
+    inbox = (nearic_conversation_update_t){.epoch = atomic_fetch_add(&socket_epoch, 1) + 1};
+    selected = (nearic_recipient_t){0};
+    dictation = (nearic_answer_target_t){0};
+    page_request[0] = action_request[0] = 0;
+}
 
 static voice_tx_item_t *g_tx_queue;
 static size_t g_tx_head;
@@ -244,15 +262,15 @@ static void purge_all_tx_items(void)
     xSemaphoreGive(tx_queue_lock);
 }
 
-static void enqueue_tx_json_owned(char *json_str)
+static bool enqueue_tx_json_owned(char *json_str)
 {
     if (turn_active) ++tx_attempts;
     if (json_str == NULL) {
-        return;
+        return false;
     }
     if (tx_queue_lock == NULL || g_tx_queue == NULL || ws_tx_task == NULL) {
         cJSON_free(json_str);
-        return;
+        return false;
     }
     xSemaphoreTake(tx_queue_lock, portMAX_DELAY);
     if (g_tx_count == VOICE_TX_QUEUE_CAP) {
@@ -284,12 +302,14 @@ static void enqueue_tx_json_owned(char *json_str)
     }
     g_tx_queue[g_tx_tail] = (voice_tx_item_t){
         .generation = turn_generation,
+        .epoch = inbox.epoch,
         .json_owned = json_str,
     };
     g_tx_tail = (g_tx_tail + 1U) % VOICE_TX_QUEUE_CAP;
     ++g_tx_count;
     xSemaphoreGive(tx_queue_lock);
     xTaskNotifyGive(ws_tx_task);
+    return true;
 }
 
 static void enqueue_tx_pcm_frame(uint8_t flags, uint16_t turn_slot, uint32_t seq, const uint8_t pcm[640])
@@ -298,7 +318,7 @@ static void enqueue_tx_pcm_frame(uint8_t flags, uint16_t turn_slot, uint32_t seq
         return;
     }
     ++tx_attempts;
-    voice_tx_item_t item = {.is_binary = true, .generation = turn_generation};
+    voice_tx_item_t item = {.is_binary = true, .generation = turn_generation, .epoch = inbox.epoch};
     const size_t len = nearic_voice_wire_encode_frame(
         flags, NEARIC_VOICE_CODEC_PCM_S16LE_16K, turn_slot, seq, pcm, 640U, item.bin_packet, sizeof(item.bin_packet));
     if (len == 0) {
@@ -355,6 +375,7 @@ static void enqueue_diag_locked(nearic_voice_diag_t diag)
     if (g_tx_count < VOICE_TX_QUEUE_CAP) {
         g_tx_queue[g_tx_tail] = (voice_tx_item_t){
             .is_diag = true,
+            .epoch = inbox.epoch,
             .generation = turn_generation,
             .attempts = tx_attempts,
             .diag = diag,
@@ -443,7 +464,7 @@ static void voice_ws_tx_worker(void *arg)
             const int len = item.is_binary ? item.bin_len : (int)strlen(item.json_owned);
             xSemaphoreTake(ws_lifecycle_lock, portMAX_DELAY);
             esp_websocket_client_handle_t client = ws_client;
-            if (client != NULL && esp_websocket_client_is_connected(client)) {
+            if (item.epoch == atomic_load(&socket_epoch) && client != NULL && esp_websocket_client_is_connected(client)) {
                 /* esp_websocket_client aborts the entire TCP/TLS socket when send times out.
                  * Give the dedicated Core 0 TX worker a full network retransmit budget. */
                 const TickType_t send_timeout = pdMS_TO_TICKS(VOICE_WS_SEND_TIMEOUT_MS);
@@ -515,15 +536,18 @@ static void start_soft_barge_locked(const char turn_id[37], uint32_t ahead)
     const size_t buffered_frames = drain_activation_locked(ahead, &drained_ms);
 
     /* Omit interrupted_stream_id (= 0) so Nearic Service keeps playback active until speech is verified. */
-    char *start_msg = nearic_voice_wire_encode_turn_start(
+    char *start_msg = nearic_voice_wire_encode_addressed_turn(
         g_soft_barge.turn_id,
         g_soft_barge.turn_slot,
         NEARIC_VOICE_TRIGGER_BARGE_IN,
         drained_ms,
         wake_word_id,
         0U,
-        0U);
-    enqueue_tx_json_owned(start_msg);
+        0U, inbox.supported ? &selected : NULL, NULL);
+    if (!enqueue_tx_json_owned(start_msg)) {
+        clear_soft_barge_locked(false);
+        return;
+    }
 
     for (size_t i = 0; i < buffered_frames; ++i) {
         enqueue_tx_pcm_frame(
@@ -596,15 +620,21 @@ static uint32_t transmit_turn_start_and_preroll_locked(bool spotter_hit, uint32_
     const size_t buffered_frames = drain_activation_locked(ahead, &drained_ms);
     g_presence.turn.preroll_ms = drained_ms;
 
-    char *start_msg = nearic_voice_wire_encode_turn_start(
+    char *start_msg = nearic_voice_wire_encode_addressed_turn(
         g_presence.turn.turn_id,
         g_presence.turn.turn_slot,
         g_presence.turn.trigger_source,
         drained_ms,
         wake_word_id,
         g_presence.turn.interrupted_stream_id,
-        g_presence.turn.interrupted_at_ms);
-    enqueue_tx_json_owned(start_msg);
+        g_presence.turn.interrupted_at_ms,
+        inbox.supported ? &selected : NULL, dictation.question[0] ? &dictation : NULL);
+    if (!enqueue_tx_json_owned(start_msg)) {
+        dictation = (nearic_answer_target_t){0};
+        nearic_presence_cancel_turn(&g_presence);
+        report_turn_end_locked(true);
+        return 0;
+    }
 
     for (size_t i = 0; i < buffered_frames; ++i) {
         enqueue_tx_pcm_frame(
@@ -632,6 +662,19 @@ static void cue_listen_end_locked(void)
     if (!g_presence.turn.soft_barge) nearic_audio_player_play_listen_end_earcon();
 }
 
+static void cancel_dictation_locked(void)
+{
+    if (!dictation.question[0]) return;
+    purge_unsent_tx_pcm();
+    if (nearic_presence_cancel_turn(&g_presence)) {
+        enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_presence.turn.turn_id));
+        report_turn_end_locked(true);
+    }
+    nearic_voice_preroll_reset(&g_preroll);
+    dictation = (nearic_answer_target_t){0};
+    inbox.changed = true;
+}
+
 /* Called with voice_lock on retirement or eviction. Frames already being examined
  * also count, so the control tick cannot close the window ahead of the last syllable. */
 static void retire_detection_locked(const spotter_frame_t *frame)
@@ -647,9 +690,10 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
     (void)ctx;
     const uint64_t now = now_monotonic_ms();
     xSemaphoreTake(voice_lock, portMAX_DELAY);
-    const nearic_presence_state_t st = g_presence.state;
     ++captured_frames;
     const bool muted = nearic_audio_volume_is_hw_muted();
+    if (muted && dictation.question[0]) cancel_dictation_locked();
+    const nearic_presence_state_t st = g_presence.state;
     /* Maintain the PCM clock for an already open turn. A muted sample never
      * enters either the uplink, the preroll buffer or the detector. */
     static const uint8_t silence[NEARIC_VOICE_FRAME_BYTES] = {0};
@@ -675,6 +719,11 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
         return;
     }
 
+    /* A question owns this input exclusively. Do not save it as the next command's preroll. */
+    if (dictation.question[0]) {
+        xSemaphoreGive(voice_lock);
+        return;
+    }
     /* Do not put the decay of the last reply in the next utterance. */
     if (st != NEARIC_PRESENCE_FOLLOW_UP || now >= g_presence.state_entered_ms + 320U) {
         nearic_voice_preroll_push(&g_preroll, (const uint8_t *)pcm);
@@ -989,7 +1038,27 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         if (strcmp(ev.turn_id, capture_id) != 0) return;
     }
 
+    if (dictation.question[0]) {
+        if (ev.kind == NEARIC_VOICE_SERVER_PLAYBACK_START || ev.kind == NEARIC_VOICE_SERVER_TURN_DOCUMENT_WORK ||
+            ev.kind == NEARIC_VOICE_SERVER_TURN_WAIT_CUE) return;
+        if (ev.kind == NEARIC_VOICE_SERVER_TURN_CANCELLED || ev.kind == NEARIC_VOICE_SERVER_ERROR) {
+            if (ev.turn_id[0] && strcmp(g_presence.turn.turn_id, ev.turn_id)) return;
+            inbox.answer_sent = !strcmp(ev.reason, "answer_sent");
+            inbox.empty = !strcmp(ev.reason, "empty_cancelled");
+            dictation = (nearic_answer_target_t){0};
+            inbox.changed = true;
+        }
+    }
+    if (!strcmp(ev.reason, "conversation_conflict")) inbox.conflict = inbox.changed = true;
     switch (ev.kind) {
+    case NEARIC_VOICE_SERVER_READY:
+        if (!ev.conversations && inbox.supported) {
+            cancel_dictation_locked();
+            reset_conversations_locked();
+        }
+        inbox.supported = ev.conversations;
+        inbox.changed = true;
+        break;
     case NEARIC_VOICE_SERVER_TURN_EOU:
         if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK) {
             fx->stop_player = true;
@@ -1199,7 +1268,7 @@ static void handle_server_binary(const uint8_t *raw, size_t raw_len)
     const bool mark_eof = (frame.direction_flags & NEARIC_VOICE_FLAG_EOF) != 0;
 
     xSemaphoreTake(voice_lock, portMAX_DELAY);
-    if (ignored_downlink_slot != 0 && frame.turn_slot == ignored_downlink_slot) {
+    if (dictation.question[0] || (ignored_downlink_slot != 0 && frame.turn_slot == ignored_downlink_slot)) {
         xSemaphoreGive(voice_lock);
         return;
     }
@@ -1253,6 +1322,53 @@ static void handle_server_binary(const uint8_t *raw, size_t raw_len)
     }
 }
 
+/* Parse potentially large pages outside the audio lock. A response can only fulfil its own
+ * outstanding request on this connection. No unread increments or optimistic selection here. */
+static bool receive_conversation(const char *text)
+{
+    if (!strstr(text, "\"conversation.")) return false;
+    cJSON *root = cJSON_Parse(text);
+    const char *type = nearic_conversation_text(root, "type");
+    if (strncmp(type, "conversation.", 13)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    const char *id = nearic_conversation_text(root, "requestId");
+    nearic_recipient_t active;
+    const bool snapshot = nearic_conversation_snapshot(root, &active);
+    cJSON *retired = NULL;
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (inbox.supported && g_presence.wss_connected) {
+        if (!strcmp(type, "conversation.changed")) {
+            inbox.changed = true;
+        } else if (snapshot && *id && !strcmp(id, page_request)) {
+            selected = active;
+            page_request[0] = 0;
+            if (dictation.question[0]) {
+                const cJSON *q = nearic_conversation_find(root, &dictation);
+                if (!nearic_conversation_answerable(q) ||
+                    !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(q, "allowText"))) cancel_dictation_locked();
+            }
+            retired = inbox.snapshot;
+            inbox.snapshot = root;
+            root = NULL;
+        } else if (!strcmp(type, "conversation.result") && *id) {
+            if (!strcmp(id, action_request) || !strcmp(id, page_request)) {
+                if (!strcmp(id, page_request)) page_request[0] = 0;
+                else action_request[0] = 0;
+                retired = inbox.result;
+                inbox.result = root;
+                root = NULL;
+                inbox.changed = true;
+            }
+        }
+    }
+    xSemaphoreGive(voice_lock);
+    cJSON_Delete(retired);
+    cJSON_Delete(root);
+    return true;
+}
+
 static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)handler_args;
@@ -1270,6 +1386,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         active_frag_opcode = 0;
 
         xSemaphoreTake(voice_lock, portMAX_DELAY);
+        reset_conversations_locked();
         ++ws_connects;
         ws_backoff_ms = VOICE_RECONNECT_MIN_MS;
         if (ws_client != NULL) {
@@ -1321,6 +1438,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         /* If the entire speech stream already arrived in PSRAM (EOF seen), let the player
          * finish speaking the buffered tail smoothly while the socket reconnects in background. */
         const bool drain_completed_speech = downlink_eof_seen && active_player_token != 0;
+        reset_conversations_locked();
         nearic_presence_set_wss_connected(&g_presence, false);
         clear_soft_barge_locked(true);
         reset_downlink_locked();
@@ -1403,6 +1521,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
                 text_frag_active = false;
                 active_frag_opcode = 0;
 
+                if (receive_conversation(text_reassembly)) return;
                 server_json_effects_t fx = {0};
                 xSemaphoreTake(voice_lock, portMAX_DELAY);
                 handle_server_json_locked(text_reassembly, &fx);
@@ -1581,6 +1700,7 @@ static void manage_ws_lifecycle(void)
         (void)esp_websocket_client_destroy(old);
         purge_all_tx_items();
         xSemaphoreTake(voice_lock, portMAX_DELAY);
+        reset_conversations_locked();
         nearic_presence_set_wss_connected(&g_presence, false);
         clear_soft_barge_locked(true);
         reset_downlink_locked();
@@ -1655,6 +1775,10 @@ static void voice_control_worker(void *arg)
             cue_listen_end_locked();
         }
         if (act.watchdog_timed_out) {
+            if (dictation.question[0]) {
+                dictation = (nearic_answer_target_t){0};
+                inbox.changed = true;
+            }
             purge_unsent_tx_pcm();
             reset_downlink_locked();
             enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_presence.turn.turn_id));
@@ -1662,7 +1786,7 @@ static void voice_control_worker(void *arg)
             nearic_audio_player_stop();
             if (was_listening) cue_listen_end_locked();
         }
-        if (act.trigger_wait_cue) {
+        if (act.trigger_wait_cue && !dictation.question[0]) {
             queue_wait_clip_locked("hmm_soft_01");
         }
         if (act.restore_duck_gain) {
@@ -1840,6 +1964,11 @@ void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoi
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     if (!registered_online || endpoint == NULL || endpoint->host == NULL ||
         endpoint->access_token == NULL || endpoint->access_token[0] == '\0') {
+        if (ws_should_connect || inbox.supported) {
+            cancel_dictation_locked();
+            reset_conversations_locked();
+            nearic_presence_set_wss_connected(&g_presence, false);
+        }
         ws_should_connect = false;
         xSemaphoreGive(voice_lock);
         return;
@@ -1852,6 +1981,9 @@ void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoi
                          (strcmp(ws_token, endpoint->access_token) != 0) ||
                          ca_changed;
     if (changed) {
+        cancel_dictation_locked();
+        reset_conversations_locked();
+        nearic_presence_set_wss_connected(&g_presence, false);
         strncpy(ws_host, endpoint->host, sizeof(ws_host) - 1U);
         ws_host[sizeof(ws_host) - 1U] = '\0';
         ws_port = target_port;
@@ -1877,6 +2009,8 @@ void nearic_voice_stream_client_disconnect(void)
     }
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     ws_should_connect = false;
+    cancel_dictation_locked();
+    reset_conversations_locked();
     memset(ws_token, 0, sizeof(ws_token));
     ws_recreate_needed = true;
     nearic_presence_set_wss_connected(&g_presence, false);
@@ -1923,6 +2057,18 @@ bool nearic_voice_stream_client_get_ui_state(nearic_presence_state_t *out_state,
     return true;
 }
 
+static void stop_playback_turn_locked(void)
+{
+    if (g_soft_barge.active && g_soft_barge.turn_id[0] != '\0') {
+        enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_soft_barge.turn_id));
+    }
+    clear_soft_barge_locked(false);
+    purge_unsent_tx_pcm();
+    reset_downlink_locked();
+    enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_presence.turn.turn_id));
+    report_turn_end_locked(true);
+}
+
 bool nearic_voice_stream_client_tap_to_talk(void)
 {
     if (!atomic_load(&voice_available) || voice_lock == NULL) {
@@ -1934,7 +2080,7 @@ bool nearic_voice_stream_client_tap_to_talk(void)
     uint32_t listen_turn = 0;
 
     xSemaphoreTake(voice_lock, portMAX_DELAY);
-    const bool connected = g_presence.wss_connected;
+    const bool connected = g_presence.wss_connected && !dictation.question[0];
     const bool draining_tail = (g_presence.state == NEARIC_PRESENCE_OFFLINE ||
                                 g_presence.state == NEARIC_PRESENCE_SLEEP) &&
                                nearic_audio_player_is_playing();
@@ -1952,14 +2098,7 @@ bool nearic_voice_stream_client_tap_to_talk(void)
             report_turn_end_locked(false);
             cue_listen_end_locked();
         } else if (stopped) {
-            if (g_soft_barge.active && g_soft_barge.turn_id[0] != '\0') {
-                enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_soft_barge.turn_id));
-            }
-            clear_soft_barge_locked(false);
-            purge_unsent_tx_pcm();
-            reset_downlink_locked();
-            enqueue_tx_json_owned(nearic_voice_wire_encode_turn_cancel(g_presence.turn.turn_id));
-            report_turn_end_locked(true);
+            stop_playback_turn_locked();
         }
     }
     xSemaphoreGive(voice_lock);
@@ -1980,6 +2119,7 @@ bool nearic_voice_stream_client_cancel_turn(void)
     bool play_close_cue = false;
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     if (g_presence.wss_connected) {
+        dictation = (nearic_answer_target_t){0};
         char prev_turn_id[37];
         memcpy(prev_turn_id, g_presence.turn.turn_id, sizeof(prev_turn_id));
         const bool was_cued_listen = g_presence.state == NEARIC_PRESENCE_LISTEN &&
@@ -2052,4 +2192,99 @@ void nearic_voice_stream_client_notify_hero_status(const nearic_hero_active_repo
         enqueue_tx_json_owned(msg);
     }
     xSemaphoreGive(voice_lock);
+}
+
+void nearic_voice_conversation_poll(nearic_conversation_update_t *out)
+{
+    *out = (nearic_conversation_update_t){0};
+    if (!atomic_load(&voice_available)) return;
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    *out = inbox;
+    out->muted = nearic_audio_volume_is_hw_muted();
+    out->recording = dictation.question[0] && g_presence.state == NEARIC_PRESENCE_LISTEN;
+    out->transcribing = dictation.question[0] && g_presence.state == NEARIC_PRESENCE_WORK;
+    inbox.changed = inbox.conflict = inbox.answer_sent = inbox.empty = false;
+    inbox.snapshot = inbox.result = NULL;
+    xSemaphoreGive(voice_lock);
+}
+
+bool nearic_voice_conversation_send(uint32_t epoch, const nearic_conversation_request_t *request,
+                                    char request_id[37])
+{
+    if (!atomic_load(&voice_available)) return false;
+    char id[37];
+    generate_uuid_v4(id);
+    nearic_answer_target_t target;
+    nearic_conversation_request_t req = *request;
+    if (req.action == NEARIC_CONVERSATION_ANSWER && req.target) {
+        target = *req.target;
+        generate_uuid_v4(target.answer_id);
+        req.target = &target;
+    }
+    char *json = nearic_conversation_encode(&req, id);
+    if (!json) return false;
+    bool sent = false;
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (epoch == inbox.epoch && inbox.supported && g_presence.wss_connected) {
+        sent = enqueue_tx_json_owned(json);
+        if (sent) {
+            strcpy(request->action == NEARIC_CONVERSATION_GET ? page_request : action_request, id);
+            strcpy(request_id, id);
+        }
+    } else cJSON_free(json);
+    xSemaphoreGive(voice_lock);
+    return sent;
+}
+
+bool nearic_voice_conversation_dictate(uint32_t epoch, const nearic_answer_target_t *target)
+{
+    if (!atomic_load(&voice_available) || !target || !target->question[0] ||
+        !target->recipient.session[0]) return false;
+    char turn_id[37];
+    generate_uuid_v4(turn_id);
+    uint32_t cue = 0;
+    bool started = false, stopped = false;
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (epoch == inbox.epoch && inbox.supported && g_presence.wss_connected &&
+        !nearic_audio_volume_is_hw_muted() && !dictation.question[0] &&
+        g_presence.state != NEARIC_PRESENCE_LISTEN) {
+        /* An explicit answer may interrupt playback, never an existing recording. */
+        if (g_presence.state == NEARIC_PRESENCE_SPEAK || g_presence.state == NEARIC_PRESENCE_WORK) {
+            nearic_presence_on_tap(&g_presence, turn_id, 0, now_monotonic_ms(), NULL, NULL, &stopped);
+            if (stopped) stop_playback_turn_locked();
+        }
+        nearic_presence_on_tap(&g_presence, turn_id, 0, now_monotonic_ms(), &started, NULL, NULL);
+        if (started) {
+            dictation = *target;
+            generate_uuid_v4(dictation.answer_id);
+            nearic_voice_preroll_reset(&g_preroll);
+            cue = transmit_turn_start_and_preroll_locked(false, 0);
+            started = dictation.question[0] != 0;
+        }
+    }
+    xSemaphoreGive(voice_lock);
+    if (stopped) nearic_audio_player_stop();
+    cue_listen(cue);
+    return started;
+}
+
+bool nearic_voice_conversation_finish(bool cancel)
+{
+    if (!atomic_load(&voice_available)) return false;
+    bool ok = false;
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (dictation.question[0]) {
+        if (cancel || nearic_audio_volume_is_hw_muted()) {
+            cancel_dictation_locked();
+            ok = cancel;
+        } else if (nearic_presence_on_eou(&g_presence, g_presence.wait_cue_delay_ms, now_monotonic_ms())) {
+            ok = enqueue_tx_json_owned(nearic_voice_wire_encode_turn_audio_end(g_presence.turn.turn_id));
+            if (ok) {
+                report_turn_end_locked(false);
+                cue_listen_end_locked();
+            } else cancel_dictation_locked();
+        }
+    }
+    xSemaphoreGive(voice_lock);
+    return ok;
 }
