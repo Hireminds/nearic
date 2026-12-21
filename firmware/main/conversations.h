@@ -44,6 +44,7 @@ typedef struct {
     uint32_t epoch;
     bool supported, changed, conflict, recording, transcribing, muted;
     bool answer_sent, empty;
+    bool dictation_failed; /* The voice core dropped an answer that never got a transcript. */
     cJSON *snapshot, *result; /* ownership transferred to caller */
 } nearic_conversation_update_t;
 

@@ -19,6 +19,8 @@
 | `WakeWordModel.thresholdScaled` | `uint8_t` | Порог срабатывания споттера в сотых долях вероятности; диапазон `50..98` (по умолчанию `82`). |
 | `WakeWordModel.stagedPending` | `bool` | Флаг отложенной активации: `true`, если новая модель загружена и проверена во время активного разговора и ждёт перехода автомата в `sleep`. |
 
+При разрыве последовательности кадров (вытеснении копии из очереди споттера `discontinuity`) фронтенд споттера сбрасывает аудио-контекст (`nearic_wake_spotter_reset_frontend`: перекрытие Ханна, историю мел-признаков, гистограммы контраста, счётчик заполнения, шаг и открытую попытку), сохраняя откалиброванную поканальную шумовую полку помещения (`noise_floor_db`), блоки Minimum Statistics, период охлаждения (`cooldown_remaining`), веса и арену.
+
 ---
 
 ### `PresenceStateMachine` (Автомат состояния голосового присутствия)
@@ -58,7 +60,7 @@
 | `VoiceTurnState.playedMs` | `uint32_t` | Фактически воспроизведённая через ЦАП `ES8311` длительность текущего ответа в миллисекундах (`played_samples / 16`); монотонна `0..3600000` мс. |
 | `VoiceTurnState.interruptedStreamId` | `uint32_t` | `0`, если при старте хода звук не остановлен (включая мягкий `barge_in`); иначе `playbackStreamId` прерванного ответа, передаваемый сервису вместе с `interruptedAtMs`. |
 | `VoiceTurnState.interruptedAtMs` | `uint32_t` | Фактическая позиция `playedMs` прерванного ответа на момент очистки буфера динамика (`0`, если перебивания не было). |
-| `VoiceTurnState.outcome` | `enum` | Итог хода: `in_progress`, `completed`, `barge_in_interrupted`, `cancelled_by_tap`, `offline_aborted`. |
+| `VoiceTurnState.outcome` | `enum` | Итог хода: `in_progress`, `completed`, `barge_in_interrupted`, `cancelled_by_tap`, `offline_aborted`. При таймауте ожидания расшифровки адресной диктовки вопроса (`work` watchdog) голосовой клиент сбрасывает диктовку и поднимает явный признак `dictation_failed` для экрана вопроса. |
 
 ---
 

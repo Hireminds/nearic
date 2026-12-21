@@ -107,7 +107,7 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
     } else if (strcmp(name, "nearic_voice_ctl") == 0) {
         control = fn;
     } else if (strcmp(name, "nearic_spotter") == 0) {
-        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 4);
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 5);
         assert(fail_psram && spotter_external == 1);
         ++spotter_internal;
         spotter_worker = fn;
@@ -127,7 +127,7 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
 {
     (void)ctx; (void)priority;
     if (!strcmp(name, "nearic_spotter")) {
-        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 4);
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 5);
         assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         ++spotter_external;
         if (fail_psram) return pdFAIL;
@@ -366,7 +366,14 @@ esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_w
     return ESP_OK;
 }
 esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter) { (void)spotter; return ESP_OK; }
-static unsigned profiled;
+static unsigned profiled, frontend_resets, resets_seen;
+static int16_t first_after_reset;
+void nearic_wake_spotter_reset_frontend(nearic_wake_spotter_t *spotter)
+{
+    (void)spotter;
+    assert(in_spotter_worker);
+    ++frontend_resets;
+}
 bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
                                                 bool vad, bool speaker_active, uint8_t *score,
                                                 nearic_spotter_timing_t *timing)
@@ -379,6 +386,10 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter, 
     assert(in_spotter_worker);
     ++spotter_calls;
     detected_sample = pcm[0];
+    if (resets_seen != frontend_resets) {
+        resets_seen = frontend_resets;
+        first_after_reset = pcm[0];
+    }
     last_spotter_speaker_active = speaker_active;
     if (spotter_hook != NULL) {
         void (*fn)(void) = spotter_hook;
@@ -631,7 +642,7 @@ static void test_listen_end(void)
 /* Exercise the 16-frame detector ring independently of the uplink policy. */
 static void stall_spotter(bool expect_uplink)
 {
-    const unsigned sent = bin_sent_count, calls = spotter_calls;
+    const unsigned sent = bin_sent_count, calls = spotter_calls, resets = frontend_resets;
     for (int f = 1; f <= 20; ++f) capture_frame((int16_t[320]){f}, false, 0, NULL);
     tick();
     assert(bin_sent_count == sent + (expect_uplink ? 20U : 0U));
@@ -639,6 +650,8 @@ static void stall_spotter(bool expect_uplink)
     assert(spotter_calls == calls);
     drain_spotter();
     assert(spotter_calls == calls + 16 && detected_sample == 20);
+    /* Four copies were evicted: the detector restarts its window once, at the oldest survivor. */
+    assert(frontend_resets == resets + 1 && first_after_reset == 5);
 }
 
 #ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
@@ -897,6 +910,22 @@ static void test_conversations(const int16_t speech[320])
     json("{\"type\":\"voice.turn.cancelled\",\"reason\":\"answer_sent\"}");
     nearic_voice_conversation_poll(&update);
     assert(!update.transcribing && update.answer_sent && update.changed && state() == NEARIC_PRESENCE_SLEEP);
+
+    /* A transcription that never ends is dropped with a visible retry notice, not silently. */
+    assert(nearic_voice_conversation_dictate(epoch, &question));
+    tick();
+    capture_frame((int16_t[320]){34}, true, 20, NULL);
+    assert(nearic_voice_conversation_finish(false));
+    tick();
+    nearic_voice_conversation_poll(&update);
+    assert(update.transcribing && !update.dictation_failed);
+    now_ms += NEARIC_VOICE_WORK_WATCHDOG_MS;
+    tick();
+    nearic_voice_conversation_poll(&update);
+    assert(update.dictation_failed && update.changed && !update.transcribing && !update.recording);
+    assert(state() == NEARIC_PRESENCE_SLEEP);
+    nearic_voice_conversation_poll(&update);
+    assert(!update.dictation_failed);
 
     /* Answering a background question never switches the target of regular speech. */
     assert(nearic_voice_stream_client_tap_to_talk());

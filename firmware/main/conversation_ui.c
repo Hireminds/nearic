@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include "ext_ram.h"
 #include "ui_layout.h"
 #include "session_ui.h"
 #include "esp_timer.h"
@@ -13,11 +14,15 @@ LV_FONT_DECLARE(box_font_label)
 LV_FONT_DECLARE(box_font_heading)
 LV_FONT_DECLARE(box_font_control)
 
-enum { WIDTH = 320, HEIGHT = 240, PAD = 12, INNER = WIDTH - 2 * PAD, REFRESH_MS = 4000 };
+/* WSS pushes conversation.changed, so a healthy connection needs no periodic full page.
+ * REFRESH_MS is the retry period without a page, for a lost reply or an outstanding action.
+ * RECONCILE_MS is the slow check for a missed push. */
+enum { WIDTH = 320, HEIGHT = 240, PAD = 12, INNER = WIDTH - 2 * PAD, REFRESH_MS = 4000, RECONCILE_MS = 30000 };
 typedef enum { LISTS, CHAT, QUESTION } screen_t;
 
-/* Just the current page. All addresses are copied, never pointers into a previous page. */
-static struct {
+/* Just the current page. All addresses are copied, never pointers into a previous page.
+ * LVGL tasks only, never an ISR or flash write, so the state lives in PSRAM. */
+static EXT_RAM_BSS_ATTR struct {
     lv_obj_t *sessions, *questions;
     nearic_session_chat_t chat;
     nearic_session_audio_t audio;
@@ -31,9 +36,9 @@ static struct {
     nearic_answer_target_t target;
     cJSON *page;
     uint32_t epoch, choices;
-    uint64_t next_poll, action_deadline;
+    uint64_t next_poll, get_deadline, action_deadline;
     screen_t screen;
-    bool enabled, supported, dirty, reset_scroll, from_chat, loaded;
+    bool enabled, supported, dirty, reset_scroll, from_chat, loaded, stale;
     bool muted, recording, transcribing, pending_answer, reading, oversized;
     int session_offset, question_offset;
     char before[NEARIC_CONVERSATION_KEY], read_through[NEARIC_CONVERSATION_KEY];
@@ -613,8 +618,9 @@ static void render_question(const cJSON *q)
     const char *result = question_result(q);
     const char *state = text(q, "state");
     if (!strcmp(state, "accepted") || !strcmp(state, "delivered")) {
+        /* delivered is final: the service has passed the answer to the agent session. */
         nearic_request_ui_receipt(ui, session, result, !strcmp(state, "accepted") ?
-                                  "Агент получил ваш ответ" : "Жду подтверждения агента");
+                                  "Агент получил ваш ответ" : "Ответ передан агенту");
         return;
     }
 
@@ -748,6 +754,13 @@ static void mark_visible(void)
         action((nearic_conversation_request_t){.action = NEARIC_CONVERSATION_READ, .through = through});
 }
 
+/* Keep the short period until the first page, and while an action, an answer or a
+ * transcription has no final state yet. Otherwise rely on conversation.changed. */
+static bool is_settling(void)
+{
+    return !view.page || *view.action_id || view.pending_answer || view.transcribing || view.oversized;
+}
+
 static void handle_page(cJSON *page)
 {
     if (!*view.get_id || strcmp(text(page, "requestId"), view.get_id)) {
@@ -758,6 +771,7 @@ static void handle_page(cJSON *page)
     cJSON_DeleteItemFromObjectCaseSensitive(page, "requestId");
     if (view.loaded && cJSON_Compare(page, view.page, true)) {
         cJSON_Delete(page);
+        view.next_poll = now() + (is_settling() ? REFRESH_MS : RECONCILE_MS);
         return;
     }
     if (view.screen == QUESTION) {
@@ -779,6 +793,7 @@ static void handle_page(cJSON *page)
     view.page = page;
     view.loaded = view.dirty = true;
     view.oversized = false;
+    view.next_poll = now() + (is_settling() ? REFRESH_MS : RECONCILE_MS);
 }
 
 static void handle_result(cJSON *result)
@@ -852,11 +867,17 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
     if (update.conflict) {
         view.notice = view.screen == QUESTION ? "Вопрос недоступен" : "Сессия недоступна";
         refresh();
+    } else if (update.dictation_failed) {
+        /* The voice core gave up on this transcription. Nothing was sent; ask for a retry. */
+        view.notice = "Не удалось распознать ответ, попробуйте ещё раз";
+        view.pending_answer = false;
+        refresh();
     } else if (view.screen == QUESTION && (update.answer_sent || update.empty)) {
         view.notice = update.empty ? "Не удалось расслышать" : "Отправляю…";
         view.pending_answer = update.answer_sent;
         refresh();
     }
+    if (update.changed) view.stale = true;
     if (update.snapshot) handle_page(update.snapshot);
     if (update.result) handle_result(update.result);
     if (*view.action_id && now() >= view.action_deadline) {
@@ -865,12 +886,19 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
         view.reading = false;
         refresh();
     }
-    if (view.supported && (now() >= view.next_poll || (update.changed && !*view.get_id))) {
+    /* One page request at a time. A push during a request is served right after its reply, so
+     * at most one old page and one new tree exist at once. */
+    const uint64_t t = now();
+    const bool waiting = *view.get_id != 0;
+    if (view.supported && ((!waiting && (view.stale || t >= view.next_poll)) ||
+                           (waiting && t >= view.get_deadline))) {
         nearic_conversation_request_t req = {.action = NEARIC_CONVERSATION_GET,
             .target = view.screen == LISTS ? NULL : &view.target, .before = view.before,
             .session_offset = view.session_offset, .question_offset = view.question_offset};
         nearic_voice_conversation_send(view.epoch, &req, view.get_id);
-        view.next_poll = now() + REFRESH_MS;
+        view.stale = false;
+        view.get_deadline = t + REFRESH_MS;
+        view.next_poll = t + (is_settling() ? REFRESH_MS : RECONCILE_MS);
     }
     bool changed = view.dirty;
     if (changed) {

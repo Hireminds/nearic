@@ -265,6 +265,12 @@ static void test_peak_limiter(void)
     const int16_t limited = nearic_voice_peak_limit_sample(&gain, 32767);
     assert(limited <= VOICE_PEAK_LIMIT_THRESHOLD && limited >= VOICE_PEAK_LIMIT_THRESHOLD - 2);
     assert(nearic_voice_peak_limit_sample(&gain, -32768) >= -VOICE_PEAK_LIMIT_THRESHOLD - 1);
+    assert(nearic_voice_peak_limit_sample(&gain, 0) == 0);
+    /* Oversized initial gain is clamped to unity (32768) before 32-bit unsigned multiplication. */
+    uint32_t over_gain = 100000U;
+    const int16_t clamped_out = nearic_voice_peak_limit_sample(&over_gain, 32767);
+    assert(clamped_out <= VOICE_PEAK_LIMIT_THRESHOLD && clamped_out >= VOICE_PEAK_LIMIT_THRESHOLD - 2);
+    assert(over_gain <= 32768U);
     /* Gain recovers within ~0.3 s of ordinary speech. */
     for (unsigned i = 0; i < 6000U; ++i) (void)nearic_voice_peak_limit_sample(&gain, 8000);
     assert(gain > 32000U);
@@ -283,6 +289,9 @@ static void test_ref_envelope(void)
     assert(env < VOICE_SOFT_BARGE_QUIET_REF_RMS);
     /* Louder blocks are followed at once. */
     assert(nearic_voice_ref_envelope_step(500, 3000) == 3000);
+    /* Upper 16-bit envelope bound stays overflow-free in 32-bit arithmetic. */
+    assert(nearic_voice_ref_envelope_step(65535U, 0) == (65535U * 3U) / 4U);
+    assert(nearic_voice_ref_envelope_step(100000U, 0) == (65535U * 3U) / 4U);
 }
 
 static void test_tx(void)

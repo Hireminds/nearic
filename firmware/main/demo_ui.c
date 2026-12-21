@@ -10,6 +10,7 @@
 #include "box_ui/box_ui.h"
 #include "demo_runtime.h"
 #include "conversation_ui.h"
+#include "ext_ram.h"
 #include "session_ui.h"
 #include "ui_layout.h"
 #include "esp_timer.h"
@@ -106,9 +107,10 @@ static const nearic_demo_question_t default_q_docs = {
     .negative = "Инструкция без изменений",
 };
 
-static nearic_demo_state_t scratch_state;
+/* LVGL tasks only, never touched by ISRs or during SPI flash writes. */
+static EXT_RAM_BSS_ATTR nearic_demo_state_t scratch_state;
 
-static struct {
+static EXT_RAM_BSS_ATTR struct {
     lv_obj_t *root;
 
     // Fixed main layer (Home/Sessions/Questions pager + overlays) + top-down Settings overlay sheet

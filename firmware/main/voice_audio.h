@@ -190,14 +190,18 @@ static inline uint16_t nearic_voice_followup_speech_step(uint16_t streak,
 }
 
 /* Sample peak limiter: instant attack when a sample would exceed the threshold, smooth release.
- * Average loudness and the volume setting are unchanged; only peaks above -3 dBFS are softened. */
+ * Average loudness and the volume setting are unchanged; only peaks above -3 dBFS are softened.
+ * Pure 32-bit unsigned arithmetic (mag <= 32768, gain <= 32768 -> product <= 2^30) avoids 64-bit
+ * software division (__udivdi3) in the 16 kHz playback hot loop. */
 static inline int16_t nearic_voice_peak_limit_sample(uint32_t *gain_q15, int16_t sample)
 {
     uint32_t gain = *gain_q15;
+    if (gain > 32768U) gain = 32768U;
     if (gain < 32768U) gain += ((32768U - gain) + (1U << VOICE_PEAK_LIMIT_RELEASE_SHIFT) - 1U) >> VOICE_PEAK_LIMIT_RELEASE_SHIFT;
     const uint32_t mag = (uint32_t)(sample < 0 ? -(int32_t)sample : sample);
-    if (mag > 0U && ((uint64_t)mag * gain) > ((uint64_t)VOICE_PEAK_LIMIT_THRESHOLD << 15)) {
-        gain = (uint32_t)(((uint64_t)VOICE_PEAK_LIMIT_THRESHOLD << 15) / mag);
+    const uint32_t limit_q15 = (uint32_t)VOICE_PEAK_LIMIT_THRESHOLD << 15;
+    if (mag > 0U && mag * gain > limit_q15) {
+        gain = limit_q15 / mag;
     }
     *gain_q15 = gain;
     return (int16_t)(((int32_t)sample * (int32_t)gain) / 32768);
@@ -206,7 +210,8 @@ static inline int16_t nearic_voice_peak_limit_sample(uint32_t *gain_q15, int16_t
 /* Peak-hold speaker reference level with exponential decay, updated once per DMA block. */
 static inline uint32_t nearic_voice_ref_envelope_step(uint32_t envelope, uint32_t block_rms)
 {
-    const uint32_t decayed = (uint32_t)(((uint64_t)envelope * VOICE_REF_ENVELOPE_DECAY_NUM) / VOICE_REF_ENVELOPE_DECAY_DEN);
+    const uint32_t clamped = envelope > 65535U ? 65535U : envelope;
+    const uint32_t decayed = (clamped * VOICE_REF_ENVELOPE_DECAY_NUM) / VOICE_REF_ENVELOPE_DECAY_DEN;
     return block_rms > decayed ? block_rms : decayed;
 }
 

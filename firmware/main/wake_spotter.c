@@ -424,7 +424,8 @@ static void spotter_accum_attempt_pcm(nearic_wake_spotter_t *spotter, const int1
     ++spotter->attempt_frames;
 }
 
-static void spotter_reset_frontend(nearic_wake_spotter_t *spotter)
+/* Everything derived from recent audio, but not the room noise floor or the cooldown. */
+static void spotter_clear_context(nearic_wake_spotter_t *spotter)
 {
     memset(spotter->mel_history, -128, sizeof(spotter->mel_history));
     memset(spotter->rel_q2_history, 0, sizeof(spotter->rel_q2_history));
@@ -432,23 +433,8 @@ static void spotter_reset_frontend(nearic_wake_spotter_t *spotter)
     spotter->tail.raw[0] = TAIL_FRAMES * NEARIC_SPOTTER_MEL_BINS;
     spotter->tail.sustained[0] = (TAIL_FRAMES - 2U) * NEARIC_SPOTTER_MEL_BINS;
     memset(spotter->prev_pcm, 0, sizeof(spotter->prev_pcm));
-    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
-        spotter->noise_floor_db[m] = -65.0f;
-        spotter->min_curr_db[m] = -65.0f;
-        for (size_t b = 0; b < NEARIC_SPOTTER_MIN_BLOCKS; ++b) {
-            spotter->min_ring_db[b][m] = -65.0f;
-        }
-    }
-    spotter->noise_floor_seeded = false;
     spotter->prev_pcm_valid = false;
     spotter->frames_filled = 0;
-    if (spotter->model_window_frames < 32U || spotter->model_window_frames > NEARIC_SPOTTER_MAX_WINDOW_FRAMES) {
-        spotter->model_window_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
-    }
-    spotter->cooldown_remaining = 0;
-    spotter->min_block_frames = 0;
-    spotter->min_ring_idx = 0;
-    spotter->min_ring_filled = 0;
     spotter->hit_streak = 0;
     spotter->hit_grace = 0;
     spotter->eval_phase = 0;
@@ -459,6 +445,34 @@ static void spotter_reset_frontend(nearic_wake_spotter_t *spotter)
     spotter->last_arm_score = 0;
     spotter_reset_attempt(spotter);
     memset(&spotter->pending_attempt, 0, sizeof(spotter->pending_attempt));
+}
+
+static void spotter_reset_frontend(nearic_wake_spotter_t *spotter)
+{
+    spotter_clear_context(spotter);
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        spotter->noise_floor_db[m] = -65.0f;
+        spotter->min_curr_db[m] = -65.0f;
+        for (size_t b = 0; b < NEARIC_SPOTTER_MIN_BLOCKS; ++b) {
+            spotter->min_ring_db[b][m] = -65.0f;
+        }
+    }
+    spotter->noise_floor_seeded = false;
+    if (spotter->model_window_frames < 32U || spotter->model_window_frames > NEARIC_SPOTTER_MAX_WINDOW_FRAMES) {
+        spotter->model_window_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
+    }
+    spotter->cooldown_remaining = 0;
+    spotter->min_block_frames = 0;
+    spotter->min_ring_idx = 0;
+    spotter->min_ring_filled = 0;
+}
+
+void nearic_wake_spotter_reset_frontend(nearic_wake_spotter_t *spotter)
+{
+    if (spotter == NULL || !spotter->initialized) {
+        return;
+    }
+    spotter_clear_context(spotter);
 }
 
 esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_word_store_t *store)
