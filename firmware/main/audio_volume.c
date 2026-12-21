@@ -20,9 +20,10 @@ enum {
     HAS_LOCAL_EDIT = 1,
     HAS_SENT_CHANGE = 2,
     DUPLEX_RATE_HZ = 16000,
-    /* 4 x 160 frames @ 16 kHz = 40 ms in DMA. Leaves 20 ms of slack per 20 ms write
-     * while reserving more internal SRAM for Wi-Fi/LwIP than six descriptors. */
-    DUPLEX_DMA_DESC_NUM = 4,
+    /* 8 x 160 frames @ 16 kHz = 80 ms in DMA. Gives 48 ms of RX slack above 32 ms
+     * (512-sample) AFE feed reads so duplex capture sustains 50 fps during TTS playback,
+     * while staying within the < 80 ms barge-in flush budget. */
+    DUPLEX_DMA_DESC_NUM = 8,
     DUPLEX_DMA_FRAME_NUM = 160,
 };
 

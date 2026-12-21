@@ -429,7 +429,25 @@ int main(void)
     request_refresh();
     cJSON_ReplaceItemInObject(snapshot(false), "state", cJSON_CreateString("accepted"));
     tick();
-    assert(label(overlay, "Ответ принят") && !label(overlay, "Записать"));
+    assert(label(overlay, "Ответ принят") && label(overlay, "Агент получил ваш ответ") && !label(overlay, "Записать"));
+
+    /* Terminal delivered state displays a final receipt instead of an indefinite wait. */
+    request_refresh();
+    cJSON_ReplaceItemInObject(snapshot(false), "state", cJSON_CreateString("delivered"));
+    tick();
+    assert(label(overlay, "Ответ доставлен") && label(overlay, "Ответ передан агенту") &&
+           !label(overlay, "Жду подтверждения агента") && !label(overlay, "Записать"));
+
+    /* A failed dictation surfaces a retry notice and re-enables answering. */
+    open_question(questions);
+    tick();
+    incoming.dictation_failed = true;
+    tick();
+    incoming.dictation_failed = false;
+    snapshot(false);
+    tick();
+    assert(label(request.scroll, "Не удалось распознать ответ, попробуйте ещё раз"));
+    assert(label(request.actions, "Записать"));
 
     long_question(questions, &request);
     multiple_choice(questions, &request);
@@ -464,6 +482,34 @@ int main(void)
         submit(request.actions, i ? "Second" : "First", i ? "b" : "a", NULL);
     }
     assert(dictations == 2 && selections == 1 && reads == 1);
+
+    /* Settled WSS state reconciles at 30 s, not every 4 s; pushes refresh once the in-flight GET ends. */
+    nearic_conversation_ui_close();
+    tick();
+    snapshot(false);
+    tick();
+    const unsigned settled_requests = requests;
+    time_us += 4000LL * 1000LL;
+    tick();
+    assert(requests == settled_requests);
+    time_us += 25999LL * 1000LL;
+    tick();
+    assert(requests == settled_requests);
+    time_us += 1LL * 1000LL;
+    tick();
+    assert(requests == settled_requests + 1U);
+    /* A conversation.changed push during an in-flight GET queues one follow-up after its reply. */
+    incoming.changed = true;
+    tick();
+    incoming.changed = false;
+    assert(requests == settled_requests + 1U);
+    snapshot(false);
+    tick();
+    assert(requests == settled_requests + 2U);
+    snapshot(false);
+    tick();
+    assert(requests == settled_requests + 2U);
+
     incoming.epoch++;
     incoming.supported = false;
     nearic_conversation_ui_tick(true, true);

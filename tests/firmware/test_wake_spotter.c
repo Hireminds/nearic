@@ -380,6 +380,54 @@ int main(void)
         if (t == 31) assert(!spotter.eval_phase && !spotter.skipped_frames);
         check_tail(&spotter);
     }
+
+    /* A gap in the frame sequence clears the audio context, never the room noise floor or the
+     * cooldown. The copies share weights and arena with the original and are never deinitialised. */
+    g_stub_next_prob = 4;
+    nearic_wake_spotter_t a = spotter, b = spotter;
+    float phase_b = 0.3f;
+    for (int i = 0; i < 20; ++i) {
+        fill_sine_pcm(tone, 3800.0f, 9000.0f, &phase);
+        (void)nearic_wake_spotter_process_frame_ex(&a, tone, true, true, NULL);
+        fill_sine_pcm(tone, 420.0f, 9000.0f, &phase_b);
+        (void)nearic_wake_spotter_process_frame_ex(&b, tone, true, true, NULL);
+    }
+    a.hit_streak = a.hit_grace = a.zoom_remaining = a.skipped_frames = a.vad_hangover = 1;
+    a.eval_phase = 1;
+    a.attempt_frames = 12;
+    a.pending_attempt.ready = true;
+    a.cooldown_remaining = 5;
+    assert(a.frames_filled == NEARIC_SPOTTER_HISTORY_FRAMES && a.prev_pcm_valid);
+    float floor_db[NEARIC_SPOTTER_MEL_BINS], ring_db[NEARIC_SPOTTER_MIN_BLOCKS][NEARIC_SPOTTER_MEL_BINS];
+    memcpy(floor_db, a.noise_floor_db, sizeof(floor_db));
+    memcpy(ring_db, a.min_ring_db, sizeof(ring_db));
+    const bool seeded = a.noise_floor_seeded;
+    const uint8_t ring_filled = a.min_ring_filled;
+    nearic_wake_spotter_reset_frontend(&a);
+    nearic_wake_spotter_reset_frontend(&b);
+    nearic_wake_spotter_reset_frontend(NULL);
+    assert(!a.frames_filled && !a.prev_pcm_valid && !a.hit_streak && !a.hit_grace && !a.zoom_remaining);
+    assert(!a.skipped_frames && !a.vad_hangover && !a.eval_phase && !a.attempt_frames && !a.pending_attempt.ready);
+    assert(a.cooldown_remaining == 5 && a.initialized && a.tflm_graph_ready);
+    assert(!memcmp(floor_db, a.noise_floor_db, sizeof(floor_db)) && !memcmp(ring_db, a.min_ring_db, sizeof(ring_db)));
+    assert(a.noise_floor_seeded == seeded && a.min_ring_filled == ring_filled);
+    for (size_t f = 0; f < NEARIC_SPOTTER_HISTORY_FRAMES; ++f)
+        for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) assert(!a.rel_q2_history[f][m]);
+    for (size_t i = 0; i < 160U; ++i) assert(!a.prev_pcm[i]);
+    check_tail(&a);
+    /* With equal noise floors the next row cannot depend on audio before the gap. */
+    memcpy(b.noise_floor_db, a.noise_floor_db, sizeof(a.noise_floor_db));
+    a.cooldown_remaining = b.cooldown_remaining = 0;
+    const unsigned evals_after_gap = g_eval_calls;
+    for (int i = 0; i < 15; ++i) {
+        fill_sine_pcm(tone, 1000.0f, 9000.0f, &phase);
+        assert(!nearic_wake_spotter_process_frame_ex(&a, tone, true, true, NULL));
+        assert(!nearic_wake_spotter_process_frame_ex(&b, tone, true, true, NULL));
+        assert(!memcmp(a.rel_q2_history, b.rel_q2_history, sizeof(a.rel_q2_history)));
+        check_tail(&a);
+    }
+    /* A fresh window needs 16 frames before the first inference. */
+    assert(g_eval_calls == evals_after_gap && a.frames_filled == 15);
     g_stub_input_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
 
     /* The previous interpreter must be released with its original bytes intact. */

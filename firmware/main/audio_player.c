@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "ext_ram.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -42,8 +43,8 @@ static size_t pending_bytes;
 static clip_kind_t pending_clip;
 static bool pending_loop;
 static bool mic_cue_playing; /* Protected by queue_lock, from dequeue to the next worker iteration. */
-/* Only the audio worker writes to this scratch buffer, for both clips and streams. */
-static int16_t out_mono[CHUNK_SAMPLES];
+/* Only the audio worker writes to this non-DMA scratch buffer, for both clips and streams. */
+static EXT_RAM_BSS_ATTR int16_t out_mono[CHUNK_SAMPLES];
 static uint8_t *stream_ring;
 static size_t ring_capacity;
 static TickType_t voice_wait_left;
@@ -310,7 +311,7 @@ static void play_stream(esp_codec_dev_handle_t speaker,
 
     esp_codec_dev_set_out_vol(speaker, nearic_audio_volume_level());
 
-    static int16_t mono[CHUNK_SAMPLES];
+    static EXT_RAM_BSS_ATTR int16_t mono[CHUNK_SAMPLES];
 
     /* Never trim leading samples on WSS voice streams: preserves initial unvoiced consonants
      * and keeps DAC playedMs 1:1 aligned with server audioOffsetMs timeline! */
@@ -408,7 +409,7 @@ static void play_stream(esp_codec_dev_handle_t speaker,
 
     atomic_store(&playing_now, false);
     clear_levels();
-    /* On barge-in, queue one 20 ms zero frame behind at most 40 ms of audio in DMA.
+    /* On barge-in, queue one 20 ms zero frame behind up to 80 ms of audio in DMA.
      * auto_clear keeps the output silent afterwards. */
     const int tail_chunks = atomic_load(&fast_barge_flush) ? 1 : TAIL_SILENCE_CHUNKS;
     for (int t = 0; t < tail_chunks; ++t) {

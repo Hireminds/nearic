@@ -16,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hero_store.h"
+#include "json_object.h"
 #include "network.h"
 #include "ota_startup.h"
 #include "nvs_flash.h"
@@ -79,6 +80,7 @@ static esp_err_t check_startup(bool pending_update, bool *configured, nearic_sta
 
 void app_main(void)
 {
+    nearic_json_use_external_ram();
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;
     bool pending = esp_ota_get_state_partition(running, &state) == ESP_OK &&

@@ -130,6 +130,14 @@ bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
 bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter,
                                       nearic_spotter_attempt_t *out_attempt);
 
+/*
+ * Forget audio context after a gap in the frame sequence (an evicted queue copy): the Hann
+ * overlap, the Mel and contrast history, the fill counter, stride, zoom and confirmation
+ * state and the open attempt. Keeps the per-band room noise floor and its Minimum Statistics
+ * blocks, the post-trigger cooldown, the bound model, weights and arena.
+ */
+void nearic_wake_spotter_reset_frontend(nearic_wake_spotter_t *spotter);
+
 /* Latest 20 ms frame's top-4 speech-formant (250..3800 Hz) energy above room noise floor in Q2 dB (4 = 1.0 dB). */
 uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotter);
 

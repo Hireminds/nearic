@@ -124,7 +124,8 @@ static uint32_t ws_connects;
 static uint32_t reply_turn;
 static bool turn_active;
 
-/* Writers hold both locks. TX reads under ws_lifecycle_lock, events under voice_lock. */
+/* Writers hold both locks. TX reads under ws_lifecycle_lock, events under voice_lock.
+ * ws_client_ca aliases ws_ca_pem, or holds a replaced CA until its client is destroyed. */
 static esp_websocket_client_handle_t ws_client;
 static char *ws_client_ca;
 static char ws_host[256];
@@ -152,7 +153,10 @@ static uint64_t last_progress_sent_ms;
 /* The producer and consumer only copy under voice_lock. No queue-space wait, no inference
  * under the lock. Capture timestamps and the matching speaker reference travel with PCM. */
 #define SPOTTER_QUEUE_CAP 16U
+#define SPOTTER_YIELD_FRAMES 8U /* Longest uninterrupted drain, 160 ms of audio. */
 #define SPOTTER_STACK_BYTES 16384U
+/* Above LVGL (+4) on Core 0, below the WSS receiver (+6); shares +5 with the TX worker. */
+#define SPOTTER_TASK_PRIORITY (tskIDLE_PRIORITY + 5)
 typedef struct {
     int16_t pcm[NEARIC_VOICE_FRAME_SAMPLES];
     uint64_t captured_ms, queued_us;
@@ -814,6 +818,9 @@ static void process_spotter_frame(const spotter_frame_t *frame, uint64_t dequeue
     if (spotter_ready) {
         xSemaphoreTake(spotter_lock, portMAX_DELAY);
         if (g_spotter != NULL) {
+            /* An evicted copy left a hole. Never splice the Hann overlap or the Mel window
+             * across it; the room noise floor stays. */
+            if (frame->discontinuity) nearic_wake_spotter_reset_frontend(g_spotter);
             spotter_hit = nearic_wake_spotter_process_frame_profiled(
                 g_spotter, frame->pcm, vad_speech, frame->speaker_active, NULL, dequeued_us ? &timing : NULL);
             current_voice_q2 = nearic_wake_spotter_current_voice_q2(g_spotter);
@@ -980,8 +987,9 @@ static void spotter_worker(void *arg)
                 xSemaphoreGive(voice_lock);
                 break;
             }
-            if (batch == SPOTTER_QUEUE_CAP) {
-                /* Let lower-priority work and the idle watchdog run under sustained overload. */
+            if (batch == SPOTTER_YIELD_FRAMES) {
+                /* Normally the worker blocks on the next notification. While a backlog drains,
+                 * give lower-priority Core 0 work and IDLE0 one tick (1 ms at 1 kHz). */
                 xSemaphoreGive(voice_lock);
                 vTaskDelay(1);
                 batch = 0;
@@ -1764,6 +1772,15 @@ static bool ws_wanted_locked(void)
     return ws_should_connect && ws_host[0] != '\0' && ws_token[0] != '\0';
 }
 
+/* Forget the CA lent to a destroyed client. Returns the copy to free outside the lock, or NULL
+ * while it is still the configured CA. */
+static char *release_client_ca_locked(void)
+{
+    char *retired = ws_client_ca != ws_ca_pem ? ws_client_ca : NULL;
+    ws_client_ca = NULL;
+    return retired;
+}
+
 static void manage_ws_lifecycle(void)
 {
     /* Fast path: skip ws_lifecycle_lock during steady-state turns so a retransmit
@@ -1792,15 +1809,15 @@ static void manage_ws_lifecycle(void)
     if (old != NULL) {
         (void)esp_websocket_client_stop(old);
         (void)esp_websocket_client_destroy(old);
-        free(ws_client_ca);
-        ws_client_ca = NULL;
         purge_all_tx_items();
         xSemaphoreTake(voice_lock, portMAX_DELAY);
+        char *retired_ca = release_client_ca_locked();
         reset_conversations_locked();
         nearic_presence_set_wss_connected(&g_presence, false);
         clear_soft_barge_locked(true);
         reset_downlink_locked();
         xSemaphoreGive(voice_lock);
+        free(retired_ca);
         if (!want) {
             nearic_audio_player_stop();
         }
@@ -1811,13 +1828,9 @@ static void manage_ws_lifecycle(void)
         char host_snapshot[sizeof(ws_host)];
         strcpy(host_snapshot, ws_host);
         const uint16_t port_snapshot = ws_port;
-        /* The SDK borrows cert_pem until destroy, even if configure replaces the endpoint. */
-        if (ws_ca_pem != NULL && (ws_client_ca = strdup(ws_ca_pem)) == NULL) {
-            schedule_ws_retry_locked();
-            xSemaphoreGive(voice_lock);
-            xSemaphoreGive(ws_lifecycle_lock);
-            return;
-        }
+        /* The SDK borrows cert_pem until destroy. Lend it the configured copy; a CA change
+         * while the client runs leaves that copy to release_client_ca_locked(). */
+        char *ca_snapshot = ws_client_ca = ws_ca_pem;
         snprintf(ws_auth_header, sizeof(ws_auth_header), "Authorization: Bearer %s\r\n", ws_token);
         xSemaphoreGive(voice_lock);
 
@@ -1826,7 +1839,7 @@ static void manage_ws_lifecycle(void)
             .port = port_snapshot,
             .path = VOICE_WS_PATH,
             .transport = WEBSOCKET_TRANSPORT_OVER_SSL,
-            .cert_pem = ws_client_ca,
+            .cert_pem = ca_snapshot,
             .headers = ws_auth_header,
             .buffer_size = 4096,
             .task_stack = 8192,
@@ -1858,8 +1871,10 @@ static void manage_ws_lifecycle(void)
             if (candidate != NULL) {
                 (void)esp_websocket_client_destroy(candidate);
             }
-            free(ws_client_ca);
-            ws_client_ca = NULL;
+            xSemaphoreTake(voice_lock, portMAX_DELAY);
+            char *retired_ca = release_client_ca_locked();
+            xSemaphoreGive(voice_lock);
+            free(retired_ca);
         }
     } else {
         xSemaphoreGive(voice_lock);
@@ -1894,7 +1909,9 @@ static void voice_control_worker(void *arg)
         }
         if (act.watchdog_timed_out) {
             if (dictation.question[0]) {
+                /* No transcript arrived. Tell the question screen instead of dropping it silently. */
                 dictation = (nearic_answer_target_t){0};
+                inbox.dictation_failed = true;
                 inbox.changed = true;
             }
             purge_unsent_tx_pcm();
@@ -1999,9 +2016,9 @@ esp_err_t nearic_voice_stream_client_init(void)
 
     /* Reserve the shared VAD worker before allocating optional wake-word weights. */
     if (xTaskCreatePinnedToCoreWithCaps(spotter_worker, "nearic_spotter", SPOTTER_STACK_BYTES,
-            NULL, tskIDLE_PRIORITY + 4, &spotter_task, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS &&
+            NULL, SPOTTER_TASK_PRIORITY, &spotter_task, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS &&
         xTaskCreatePinnedToCore(spotter_worker, "nearic_spotter", SPOTTER_STACK_BYTES,
-            NULL, tskIDLE_PRIORITY + 4, &spotter_task, 0) != pdPASS) {
+            NULL, SPOTTER_TASK_PRIORITY, &spotter_task, 0) != pdPASS) {
         record_init_status("failed", "spotter_task", ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
     }
@@ -2112,7 +2129,8 @@ void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoi
                 xSemaphoreGive(voice_lock);
                 return;
             }
-            free(ws_ca_pem);
+            /* A running client may still borrow the previous copy. */
+            if (ws_ca_pem != ws_client_ca) free(ws_ca_pem);
             ws_ca_pem = dup_ca;
         }
         strncpy(ws_host, endpoint->host, sizeof(ws_host) - 1U);
@@ -2328,7 +2346,7 @@ void nearic_voice_conversation_poll(nearic_conversation_update_t *out)
     out->muted = nearic_audio_volume_is_hw_muted();
     out->recording = dictation.question[0] && g_presence.state == NEARIC_PRESENCE_LISTEN;
     out->transcribing = dictation.question[0] && g_presence.state == NEARIC_PRESENCE_WORK;
-    inbox.changed = inbox.conflict = inbox.answer_sent = inbox.empty = false;
+    inbox.changed = inbox.conflict = inbox.answer_sent = inbox.empty = inbox.dictation_failed = false;
     inbox.snapshot = inbox.result = NULL;
     xSemaphoreGive(voice_lock);
 }

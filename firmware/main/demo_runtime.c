@@ -6,6 +6,7 @@
 
 #include "audio_player.h"
 #include "esp_log.h"
+#include "ext_ram.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "service_runtime.h"
@@ -16,11 +17,11 @@ enum {
 
 static const char tag[] = "nearic_demo";
 static SemaphoreHandle_t demo_lock;
-static nearic_demo_state_t current_state;
-static nearic_demo_answer_t pending_answer;
+static EXT_RAM_BSS_ATTR nearic_demo_state_t current_state;
+static EXT_RAM_BSS_ATTR nearic_demo_answer_t pending_answer;
 static uint32_t last_seen_revision;
 static uint32_t last_played_audio_revision;
-static char last_played_audio_path[sizeof(((nearic_demo_state_t *)0)->audio_path)];
+static EXT_RAM_BSS_ATTR char last_played_audio_path[sizeof(((nearic_demo_state_t *)0)->audio_path)];
 
 void nearic_demo_runtime_init(void)
 {
