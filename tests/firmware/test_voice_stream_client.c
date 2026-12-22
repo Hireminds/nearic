@@ -71,7 +71,8 @@ static unsigned spotter_calls, spotter_external, spotter_internal, preroll_sent;
 static int16_t detected_sample, last_tx_sample;
 static jmp_buf idle;
 static bool notified, tx_notified, fail_psram, hw_muted = true;
-static unsigned boot_count, turn_end_count, spotter_attempt_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
+static unsigned boot_count, turn_end_count, barge_in_diag_count, spotter_attempt_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
+static uint32_t last_diag_spotter_drops;
 static unsigned hero_assign_count, hero_status_sent_count, service_wake_count;
 static char last_assigned_hero[32];
 static unsigned turn_start_count;
@@ -107,7 +108,7 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
     } else if (strcmp(name, "nearic_voice_ctl") == 0) {
         control = fn;
     } else if (strcmp(name, "nearic_spotter") == 0) {
-        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 5);
+        assert(bytes == 16384 && core == 1 && priority == tskIDLE_PRIORITY + 4);
         assert(fail_psram && spotter_external == 1);
         ++spotter_internal;
         spotter_worker = fn;
@@ -127,7 +128,7 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
 {
     (void)ctx; (void)priority;
     if (!strcmp(name, "nearic_spotter")) {
-        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 5);
+        assert(bytes == 16384 && core == 1 && priority == tskIDLE_PRIORITY + 4);
         assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         ++spotter_external;
         if (fail_psram) return pdFAIL;
@@ -253,6 +254,10 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(cJSON_IsFalse(cJSON_GetObjectItem(message, "hwMuted")));
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "micRecoveries")) == 1);
         ++turn_end_count;
+    }
+    if (!strcmp(type, "voice.diag") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "event")), "barge_in")) {
+        last_diag_spotter_drops = (uint32_t)cJSON_GetNumberValue(cJSON_GetObjectItem(message, "spotterDrops"));
+        ++barge_in_diag_count;
     }
     if (!strcmp(type, "voice.diag") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "event")), "spotter_attempt")) {
         assert(cJSON_IsFalse(cJSON_GetObjectItem(message, "triggered")));
@@ -535,8 +540,8 @@ static void frame(uint16_t stream, uint8_t value, bool eof)
 
 static void capture_during_spotter(void)
 {
-    capture_frame((int16_t[320]){16}, false, 0, NULL);
-    capture_frame((int16_t[320]){17}, false, 0, NULL);
+    capture_frame((int16_t[320]){64}, false, 0, NULL);
+    capture_frame((int16_t[320]){65}, false, 0, NULL);
 }
 
 static void inject_concurrent_downlink_during_spotter(void)
@@ -639,17 +644,17 @@ static void test_listen_end(void)
     expect_cue(NEARIC_EARCON_LISTEN_END);
 }
 
-/* Exercise the 16-frame detector ring independently of the uplink policy. */
+/* Exercise the 64-frame detector ring independently of the uplink policy. */
 static void stall_spotter(bool expect_uplink)
 {
     const unsigned sent = bin_sent_count, calls = spotter_calls, resets = frontend_resets;
-    for (int f = 1; f <= 20; ++f) capture_frame((int16_t[320]){f}, false, 0, NULL);
+    for (int f = 1; f <= 68; ++f) capture_frame((int16_t[320]){f}, false, 0, NULL);
     tick();
-    assert(bin_sent_count == sent + (expect_uplink ? 20U : 0U));
-    if (expect_uplink) assert(last_tx_sample == 20);
+    assert(bin_sent_count == sent + (expect_uplink ? 68U : 0U));
+    if (expect_uplink) assert(last_tx_sample == 68);
     assert(spotter_calls == calls);
     drain_spotter();
-    assert(spotter_calls == calls + 16 && detected_sample == 20);
+    assert(spotter_calls == calls + 64 && detected_sample == 68);
     /* Four copies were evicted: the detector restarts its window once, at the oldest survivor. */
     assert(frontend_resets == resets + 1 && first_after_reset == 5);
 }
@@ -1191,8 +1196,38 @@ int main(int argc, char **argv)
     hw_muted = false;
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 
-    /* A full detector ring and concurrent fetch must not lose an in-flight
-     * wake or truncate the 500 ms preceding it. */
+    /* A 40-frame burst during SPEAK (> old 16 cap, <= 64 cap) drains with zero drops,
+     * zero discontinuity resets, and preserves the full 500 ms pre-roll on mid-burst wake barge-in. */
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    json("{\"type\":\"voice.playback.start\",\"turnId\":\"turn-burst-35\",\"playbackStreamId\":35}");
+    frame(35, 5, false);
+    assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(35));
+    spotter_matches = false;
+    const unsigned calls_before_burst = spotter_calls, resets_before_burst = frontend_resets;
+    for (int i = 1; i <= 40; ++i) capture_frame((int16_t[320]){i}, false, 0, NULL);
+    drain_spotter();
+    assert(spotter_calls == calls_before_burst + 40 && frontend_resets == resets_before_burst);
+    const unsigned starts_before_burst = turn_start_count, barge_diags_before = barge_in_diag_count;
+    const unsigned sent_before_burst = bin_sent_count, pre_before_burst = preroll_sent;
+    for (int i = 1; i <= 10; ++i) capture_frame((int16_t[320]){1000 + i}, false, 0, NULL);
+    capture_frame((int16_t[320]){1011}, true, 240, NULL);
+    for (int i = 12; i <= 40; ++i) capture_frame((int16_t[320]){1000 + i}, false, 0, NULL);
+    spotter_matches = true;
+    drain_spotter();
+    tick();
+    assert(state() == NEARIC_PRESENCE_LISTEN && !nearic_audio_player_voice_stream_busy(35));
+    assert(turn_start_count == starts_before_burst + 1 && last_turn_start_has_interrupted);
+    assert(last_interrupted_stream == 35);
+    assert(last_turn_start_preroll_ms == 500 && preroll_sent == pre_before_burst + 25);
+    assert(bin_sent_count == sent_before_burst + 54 && last_tx_sample == 1040);
+    assert(frontend_resets == resets_before_burst);
+    assert(barge_in_diag_count == barge_diags_before + 1 && last_diag_spotter_drops == 0);
+    expect_cue(NEARIC_EARCON_LISTEN);
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+
+    /* A full 64-frame detector ring and concurrent fetch must not lose an in-flight
+     * wake or truncate the 500 ms preceding it (25 + 65 = 90 <= PREROLL_CAP < TX_CAP). */
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
     tick();
     for (int i = 0; i < 25; ++i) on_frame((int16_t[320]){0}, false, 0, NULL);
@@ -1200,12 +1235,12 @@ int main(int argc, char **argv)
     spotter_hook = capture_during_spotter;
     const unsigned before_overlap = bin_sent_count, pre_overlap = preroll_sent;
     capture_frame(voiced_frame, true, 240, NULL);
-    for (int i = 1; i <= 15; ++i) capture_frame((int16_t[320]){i}, false, 0, NULL);
+    for (int i = 1; i <= 63; ++i) capture_frame((int16_t[320]){i}, false, 0, NULL);
     drain_spotter();
     tick();
     assert(state() == NEARIC_PRESENCE_LISTEN && last_turn_start_preroll_ms == 500);
-    assert(bin_sent_count == before_overlap + 42 && preroll_sent == pre_overlap + 25);
-    assert(last_tx_sample == 17);
+    assert(bin_sent_count == before_overlap + 90 && preroll_sent == pre_overlap + 25);
+    assert(last_tx_sample == 65);
     expect_cue(NEARIC_EARCON_LISTEN);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 

@@ -47,21 +47,26 @@ typedef struct {
     uint32_t feature_us, norm_us, infer_us, infer_calls;
 } nearic_spotter_timing_t;
 
+/* Hot per-frame 512-pt FFT workspace (~6.0 KiB), placed in Internal 8-bit SRAM when available. */
+typedef struct {
+    float re[NEARIC_SPOTTER_FFT_N];
+    float im[NEARIC_SPOTTER_FFT_N];
+    float power[NEARIC_SPOTTER_FFT_N / 2U + 1U];
+    int16_t win480[480];
+} nearic_spotter_fft_scratch_t;
+
 typedef struct {
     nearic_wake_word_store_t *store;
     uint8_t *weights_buf;
     size_t weights_len;
     uint8_t *tensor_arena;
+    nearic_spotter_fft_scratch_t *fft_scratch;
     int8_t mel_history[NEARIC_SPOTTER_MAX_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     uint8_t rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     nearic_spotter_tail_t tail;
     float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
     float min_curr_db[NEARIC_SPOTTER_MEL_BINS];
     float min_ring_db[NEARIC_SPOTTER_MIN_BLOCKS][NEARIC_SPOTTER_MEL_BINS];
-    float fft_re[NEARIC_SPOTTER_FFT_N];
-    float fft_im[NEARIC_SPOTTER_FFT_N];
-    float fft_power[NEARIC_SPOTTER_FFT_N / 2U + 1U];
-    int16_t fft_win480[480];
     int16_t prev_pcm[160];
     bool noise_floor_seeded;
     bool prev_pcm_valid;

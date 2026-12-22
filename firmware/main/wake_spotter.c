@@ -5,9 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
-#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -25,6 +23,7 @@ static uint16_t g_mel_center[NEARIC_SPOTTER_MEL_BINS];
 static uint16_t g_mel_right[NEARIC_SPOTTER_MEL_BINS];
 
 static uint8_t *spotter_alloc_aligned16(size_t bytes);
+static uint8_t *spotter_alloc_fast_aligned16(size_t bytes);
 
 static float hz_to_mel(float hz)
 {
@@ -42,16 +41,16 @@ static bool ensure_mel_tables(void)
         return true;
     }
     if (g_hann_480 == NULL) {
-        g_hann_480 = (float *)spotter_alloc_aligned16(480U * sizeof(float));
+        g_hann_480 = (float *)spotter_alloc_fast_aligned16(480U * sizeof(float));
     }
     if (g_twiddle_cos == NULL) {
-        g_twiddle_cos = (float *)spotter_alloc_aligned16((NEARIC_SPOTTER_FFT_N / 2U) * sizeof(float));
+        g_twiddle_cos = (float *)spotter_alloc_fast_aligned16((NEARIC_SPOTTER_FFT_N / 2U) * sizeof(float));
     }
     if (g_twiddle_sin == NULL) {
-        g_twiddle_sin = (float *)spotter_alloc_aligned16((NEARIC_SPOTTER_FFT_N / 2U) * sizeof(float));
+        g_twiddle_sin = (float *)spotter_alloc_fast_aligned16((NEARIC_SPOTTER_FFT_N / 2U) * sizeof(float));
     }
     if (g_bitrev == NULL) {
-        g_bitrev = (uint16_t *)spotter_alloc_aligned16(NEARIC_SPOTTER_FFT_N * sizeof(uint16_t));
+        g_bitrev = (uint16_t *)spotter_alloc_fast_aligned16(NEARIC_SPOTTER_FFT_N * sizeof(uint16_t));
     }
     if (g_hann_480 == NULL || g_twiddle_cos == NULL || g_twiddle_sin == NULL || g_bitrev == NULL) {
         return false;
@@ -129,7 +128,8 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
                                  bool speaker_active,
                                  uint8_t out_rel_q2[NEARIC_SPOTTER_MEL_BINS])
 {
-    int16_t *win480 = spotter->fft_win480;
+    nearic_spotter_fft_scratch_t *fft = spotter->fft_scratch;
+    int16_t *win480 = fft->win480;
     if (spotter->prev_pcm_valid) {
         memcpy(win480, spotter->prev_pcm, 160U * sizeof(int16_t));
     } else {
@@ -139,8 +139,8 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
     memcpy(win480 + 160U, pcm320, 320U * sizeof(int16_t));
     memcpy(spotter->prev_pcm, pcm320 + 160U, 160U * sizeof(int16_t));
 
-    float *re = spotter->fft_re;
-    float *im = spotter->fft_im;
+    float *re = fft->re;
+    float *im = fft->im;
     /* Load the window in FFT order directly. The imaginary input is all zeros. */
     for (size_t i = 480U; i < NEARIC_SPOTTER_FFT_N; ++i) re[g_bitrev[i]] = 0.0f;
     memset(im, 0, NEARIC_SPOTTER_FFT_N * sizeof(float));
@@ -153,7 +153,7 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
     }
     fft_512(re, im);
 
-    float *power = spotter->fft_power;
+    float *power = fft->power;
     for (size_t k = 0; k < SPOTTER_FFT_BINS; ++k) {
         power[k] = re[k] * re[k] + im[k] * im[k] + 1e-10f;
     }
@@ -351,23 +351,21 @@ static bool evaluate_window(nearic_wake_spotter_t *spotter, size_t frames, size_
 static uint8_t *spotter_alloc_aligned16(size_t bytes)
 {
     const size_t aligned_bytes = (bytes + 15U) & ~(size_t)15U;
-#ifdef ESP_PLATFORM
     uint8_t *p = heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p != NULL) {
         return p;
     }
-    p = heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_8BIT);
+    return heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_8BIT);
+}
+
+static uint8_t *spotter_alloc_fast_aligned16(size_t bytes)
+{
+    const size_t aligned_bytes = (bytes + 15U) & ~(size_t)15U;
+    uint8_t *p = heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (p != NULL) {
         return p;
     }
-#else
-    void *ptr = NULL;
-    if (posix_memalign(&ptr, 16U, aligned_bytes) == 0 && ptr != NULL) {
-        memset(ptr, 0, aligned_bytes);
-        return (uint8_t *)ptr;
-    }
-#endif
-    return calloc(1U, aligned_bytes);
+    return spotter_alloc_aligned16(bytes);
 }
 
 static void spotter_reset_attempt(nearic_wake_spotter_t *spotter)
@@ -488,7 +486,8 @@ esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_w
     spotter->model_window_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
     spotter->weights_buf = spotter_alloc_aligned16(NEARIC_WAKE_MAX_WEIGHTS_BYTES);
     spotter->tensor_arena = spotter_alloc_aligned16(NEARIC_SPOTTER_ARENA_BYTES);
-    if (spotter->weights_buf == NULL || spotter->tensor_arena == NULL) {
+    spotter->fft_scratch = (nearic_spotter_fft_scratch_t *)spotter_alloc_fast_aligned16(sizeof(*spotter->fft_scratch));
+    if (spotter->weights_buf == NULL || spotter->tensor_arena == NULL || spotter->fft_scratch == NULL) {
         nearic_wake_spotter_deinit(spotter);
         return ESP_ERR_NO_MEM;
     }
@@ -510,6 +509,7 @@ void nearic_wake_spotter_deinit(nearic_wake_spotter_t *spotter)
     nearic_tflm_release();
     free(spotter->weights_buf);
     free(spotter->tensor_arena);
+    free(spotter->fft_scratch);
     memset(spotter, 0, sizeof(*spotter));
 }
 
@@ -663,7 +663,8 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
     if (out_score_scaled != NULL) {
         *out_score_scaled = 0;
     }
-    if (spotter == NULL || !spotter->initialized || !spotter->tflm_graph_ready || pcm_frame == NULL) {
+    if (spotter == NULL || !spotter->initialized || !spotter->tflm_graph_ready ||
+        spotter->fft_scratch == NULL || pcm_frame == NULL) {
         return false;
     }
 
