@@ -122,7 +122,7 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
     } else if (strcmp(name, "nearic_voice_ctl") == 0) {
         control = fn;
     } else if (strcmp(name, "nearic_spotter") == 0) {
-        assert(bytes == 16384 && core == 1 && priority == tskIDLE_PRIORITY + 4);
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 3);
         assert(fail_psram && spotter_external == 1);
         ++spotter_internal;
         spotter_worker = fn;
@@ -142,7 +142,7 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
 {
     (void)ctx; (void)priority;
     if (!strcmp(name, "nearic_spotter")) {
-        assert(bytes == 16384 && core == 1 && priority == tskIDLE_PRIORITY + 4);
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 3);
         assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         ++spotter_external;
         if (fail_psram) return pdFAIL;
@@ -664,7 +664,13 @@ static void test_server_wait_cue(void)
     json("{\"type\":\"voice.turn.eou\",\"serverWaitCue\":false}");
     expect_cue(NEARIC_EARCON_LISTEN_END);
     json("{\"type\":\"voice.turn.eou\",\"turnId\":\"previous\",\"serverWaitCue\":true}");
-    now_ms += NEARIC_VOICE_WAIT_CUE_DEFAULT_MS;
+    /* The synced 300 ms default (was 350 ms) arms the local clip, never earlier. */
+    assert(NEARIC_VOICE_WAIT_CUE_DEFAULT_MS == 300U);
+    now_ms += NEARIC_VOICE_WAIT_CUE_DEFAULT_MS - 1U;
+    tick();
+    drain();
+    assert(!written && state() == NEARIC_PRESENCE_WORK);
+    now_ms += 1;
     tick();
     drain();
     assert(!cue_samples && written >= 420 * 16);
@@ -784,8 +790,10 @@ static void test_soft_barge_cues(const int16_t pcm[320])
     open_soft_barge(pcm);
     const unsigned starts = turn_start_count;
     spotter_matches = true;
+    last_spotter_speaker_active = false;
     on_frame(pcm, true, 2900, NULL);
     spotter_matches = false;
+    assert(last_spotter_speaker_active); /* the name is heard over the speaker reference */
     tick();
     assert(turn_start_count == starts && state() == NEARIC_PRESENCE_LISTEN);
     expect_cue(NEARIC_EARCON_LISTEN);
@@ -831,10 +839,14 @@ static void test_wake_only(const int16_t pcm[320])
     for (size_t i = 0; i < 640; ++i)
         assert(output[cue_samples + i] == (i < 320 ? 0x505 : 0x606));
 
-    /* The next frame matches the name. Stop locally before any server round trip. */
+    /* The next frame matches the name: loud near-end voice over the speaker reference reaches the
+     * spotter with speaker_active == true. Stop locally before any server round trip. */
+    stub_ref_rms = 3600;
     spotter_matches = true;
+    last_spotter_speaker_active = false;
     on_frame(pcm, true, 2900, NULL);
     spotter_matches = false;
+    assert(last_spotter_speaker_active);
     assert(state() == NEARIC_PRESENCE_LISTEN && !nearic_audio_player_voice_stream_busy(15));
     tick();
     assert(turn_start_count == starts + 1 && last_turn_start_has_interrupted);
@@ -1259,15 +1271,19 @@ int main(int argc, char **argv)
     expect_cue(NEARIC_EARCON_LISTEN_END);
     assert(state() == NEARIC_PRESENCE_SLEEP);
 
-    /* Voice starts at 2.9 s. Even if the control tick wins, in-window PCM owns
-     * the onset. A 60 ms consonant gap spans the deadline without another timeout. */
+    /* Voice starts 100 ms before the 4 s default deadline. Even if the control tick wins, in-window
+     * PCM owns the onset. A 60 ms consonant gap spans the deadline without another timeout. */
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":33}");
     frame(33, 9, true);
     drain();
     tick();
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
     const unsigned starts_before_edge = turn_start_count;
-    now_ms += 2900;
+    assert(NEARIC_VOICE_FOLLOWUP_DEFAULT_MS == 4000U);
+    now_ms += 3000;
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP); /* the former 3 s default no longer closes the window */
+    now_ms += NEARIC_VOICE_FOLLOWUP_DEFAULT_MS - 3000U - 100U;
     for (unsigned i = 0; i < 5; ++i, now_ms += 20) capture_frame(voiced_frame, true, 240, NULL);
     tick();
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
@@ -1295,7 +1311,7 @@ int main(int argc, char **argv)
     frame(34, 9, true);
     drain();
     tick();
-    now_ms += 2980;
+    now_ms += NEARIC_VOICE_FOLLOWUP_DEFAULT_MS - 20U;
     on_frame(voiced_frame, true, 240, NULL);
     now_ms += 20;
     on_frame((int16_t[320]){0}, false, 0, NULL);

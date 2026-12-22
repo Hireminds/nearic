@@ -155,11 +155,12 @@ static uint64_t last_progress_sent_ms;
 #define SPOTTER_QUEUE_CAP 64U
 #define SPOTTER_YIELD_FRAMES 8U /* Longest uninterrupted drain, 160 ms of audio. */
 #define SPOTTER_STACK_BYTES 16384U
-/* Core 1 strictly below nearic_audio (+7), nearic_afe_in (+6) and nearic_afe_out (+5),
- * isolated from Core 0 Wi-Fi/LwIP/TLS/WebSocket/LVGL bursts. Must stay pinned (never
- * tskNO_AFFINITY) because wake_spotter uses ESP32-S3 FPU and esp-nn PIE SIMD registers. */
-#define SPOTTER_TASK_CORE 1
-#define SPOTTER_TASK_PRIORITY (tskIDLE_PRIORITY + 4)
+/* Core 0 strictly below esp_websocket_client RX (+6), nearic_voice_tx (+5), nearic_voice_ctl (+4)
+ * and LVGL (+4), so Core 1 stays dedicated to nearic_audio (+7), nearic_afe_in (+6) and
+ * ESP-AFE / nearic_afe_out (+5). Must stay pinned to one core (never tskNO_AFFINITY) because
+ * wake_spotter uses ESP32-S3 FPU and esp-nn PIE SIMD registers. */
+#define SPOTTER_TASK_CORE 0
+#define SPOTTER_TASK_PRIORITY (tskIDLE_PRIORITY + 3)
 
 _Static_assert(NEARIC_VOICE_PREROLL_MIN_FRAMES + SPOTTER_QUEUE_CAP <= NEARIC_VOICE_PREROLL_CAPACITY_FRAMES,
                "Preroll ring must retain 500 ms across a full spotter queue");
@@ -997,7 +998,7 @@ static void spotter_worker(void *arg)
             }
             if (batch == SPOTTER_YIELD_FRAMES) {
                 /* Normally the worker blocks on the next notification. While a backlog drains,
-                 * give IDLE1 and the Core 1 TWDT one tick (1 ms at 1 kHz). */
+                 * give IDLE0 and the Core 0 TWDT one tick (1 ms at 1 kHz). */
                 xSemaphoreGive(voice_lock);
                 vTaskDelay(1);
                 batch = 0;
