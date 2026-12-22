@@ -2319,9 +2319,9 @@ bool nearic_voice_stream_client_cancel_turn(void)
         dictation = (nearic_answer_target_t){0};
         char prev_turn_id[37];
         memcpy(prev_turn_id, g_presence.turn.turn_id, sizeof(prev_turn_id));
-        const bool was_cued_listen = g_presence.state == NEARIC_PRESENCE_LISTEN &&
-            !g_presence.turn.soft_barge &&
-            g_presence.turn.trigger_source != NEARIC_VOICE_TRIGGER_FOLLOW_UP;
+        const bool was_cued_listen = (g_presence.state == NEARIC_PRESENCE_LISTEN &&
+                                      !g_presence.turn.soft_barge) ||
+                                     g_presence.state == NEARIC_PRESENCE_FOLLOW_UP;
         const bool send_cancel = nearic_presence_cancel_turn(&g_presence);
         cancelled = true;
         play_close_cue = was_cued_listen;

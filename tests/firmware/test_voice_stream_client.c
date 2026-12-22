@@ -1306,6 +1306,50 @@ int main(int argc, char **argv)
     drain();
     assert(!cue_samples);
 
+    /* VoiceBar Stop during FOLLOW_UP closes immediately to SLEEP with one listen_end cue,
+     * drops queued follow-up frames, sends no spurious turn.cancel, and never re-fires on old deadline. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":36}");
+    frame(36, 9, true);
+    drain();
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP && nearic_voice_presence_ota_locked());
+    now_ms += 600;
+    for (unsigned i = 0; i < VOICE_FOLLOWUP_SPEECH_FRAMES; ++i) {
+        capture_frame(voiced_frame, true, 240, NULL);
+    }
+    const unsigned cancels_before_fu_stop = turn_cancel_sent;
+    const unsigned starts_before_fu_stop = turn_start_count;
+    assert(nearic_voice_stream_client_cancel_turn());
+    assert(state() == NEARIC_PRESENCE_SLEEP && !nearic_voice_presence_ota_locked());
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    drain_spotter();
+    now_ms += NEARIC_VOICE_FOLLOWUP_MAX_MS;
+    tick();
+    drain();
+    assert(state() == NEARIC_PRESENCE_SLEEP && !cue_samples && !written);
+    assert(turn_cancel_sent == cancels_before_fu_stop && turn_start_count == starts_before_fu_stop);
+
+    /* VoiceBar Stop during an automatic FOLLOW_UP speech turn cancels the turn and plays listen_end once. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":37}");
+    frame(37, 9, true);
+    drain();
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    now_ms += 520;
+    for (unsigned i = 0; i < VOICE_FOLLOWUP_SPEECH_FRAMES; ++i) {
+        on_frame(voiced_frame, true, 240, NULL);
+    }
+    assert(state() == NEARIC_PRESENCE_LISTEN);
+    tick();
+    drain();
+    assert(!cue_samples);
+    const unsigned cancels_before_fu_listen = turn_cancel_sent;
+    assert(nearic_voice_stream_client_cancel_turn());
+    assert(state() == NEARIC_PRESENCE_SLEEP && !nearic_voice_presence_ota_locked());
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+    tick();
+    assert(turn_cancel_sent == cancels_before_fu_listen + 1);
+
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":14}");
     frame(14, 6, true);
     drain();

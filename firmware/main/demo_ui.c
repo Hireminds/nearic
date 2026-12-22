@@ -680,15 +680,20 @@ static void on_make_session_active(lv_event_t *event)
 static void on_stop_voice(lv_event_t *event)
 {
     (void)event;
+    bool voice_cancelled = false;
     if (!ui.state.active && nearic_voice_core_available()) {
-        (void)nearic_voice_stream_client_cancel_turn();
+        voice_cancelled = nearic_voice_stream_client_cancel_turn();
     }
-    nearic_audio_player_stop();
+    /* cancel_turn() already flushes playback before queuing listen_end; a second stop would drop that cue. */
+    if (!voice_cancelled) {
+        nearic_audio_player_stop();
+    }
     if (ui.state.active) {
         ui.stopped_speak_active = true;
         ui.stopped_speak_revision = ui.state.revision;
     }
-    if (ui.local_cycle_active && ui.local_cycle_mode == NEARIC_DEMO_MODE_SPEAK) {
+    if (ui.local_cycle_active &&
+        (ui.local_cycle_mode == NEARIC_DEMO_MODE_SPEAK || ui.local_cycle_mode == NEARIC_DEMO_MODE_LISTEN)) {
         ui.local_cycle_mode = NEARIC_DEMO_MODE_IDLE;
     }
     // Defer container rebuild to the next ui_tick so we never destroy bar.stop inside its own click callback.
@@ -1094,13 +1099,31 @@ static void rebuild_home_dynamic(void)
         } else {
             box_voice_bar_set_playing(&ui.home_voice_bar, true);
         }
-    } else if (live_conversations() && mode != NEARIC_DEMO_MODE_LISTEN) {
+    } else if (mode == NEARIC_DEMO_MODE_LISTEN) {
+        nearic_presence_state_t vst = NEARIC_PRESENCE_SLEEP;
+        uint8_t mic_levels[BOX_VOICE_BARS] = {0};
+        const bool has_live_voice = !ui.state.active && nearic_voice_core_available() &&
+            nearic_voice_stream_client_get_ui_state(&vst, NULL, NULL, mic_levels);
+        ui.home_voice_bar = box_voice_bar(ui.slot_wrap);
+        ui.home_voice_created = true;
+        lv_obj_set_width(ui.home_voice_bar.row, 296);
+        lv_obj_center(ui.home_voice_bar.row);
+        lv_obj_set_ext_click_area(ui.home_voice_bar.stop, 8);
+        lv_obj_add_event_cb(ui.home_voice_bar.open, on_open_active_chat, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_event_cb(ui.home_voice_bar.stop, on_stop_voice, LV_EVENT_CLICKED, NULL);
+        if (has_live_voice && (vst == NEARIC_PRESENCE_LISTEN || vst == NEARIC_PRESENCE_FOLLOW_UP)) {
+            box_voice_bar_set_levels(&ui.home_voice_bar, mic_levels);
+        } else {
+            box_voice_bar_set_playing(&ui.home_voice_bar, true);
+        }
+    } else if (live_conversations()) {
         lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
         lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(hit, on_open_active_chat, LV_EVENT_CLICKED, NULL);
-        const char *caption = summary->status && *summary->status ? summary->status : summary->title;
-        if (summary->working) {
-            lv_obj_t *act = box_activity(hit, caption, &box_font_body, true);
+        if (mode == NEARIC_DEMO_MODE_WORK || summary->working) {
+            const char *work_caption = (summary->working && summary->status && *summary->status)
+                ? summary->status : "В работе";
+            lv_obj_t *act = box_activity(hit, work_caption, &box_font_body, true);
             lv_obj_set_style_max_width(act, 296, 0);
             lv_obj_t *status = lv_obj_get_child(act, -1);
             lv_obj_set_style_max_width(status, 252, 0);
@@ -1108,6 +1131,7 @@ static void rebuild_home_dynamic(void)
             lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
             lv_obj_center(act);
         } else {
+            const char *caption = summary->status && *summary->status ? summary->status : summary->title;
             lv_obj_t *lbl = box_text(hit, caption, &box_font_body,
                                       summary->waiting ? BOX_COLORS_WARNING : BOX_COLORS_MUTED);
             lv_obj_set_size(lbl, 296, lv_font_get_line_height(&box_font_body));
@@ -1128,26 +1152,6 @@ static void rebuild_home_dynamic(void)
                                           &box_font_control, &box_font_label);
         lv_obj_add_event_cb(pill, on_open_primary_question, LV_EVENT_CLICKED, NULL);
         lv_obj_center(pill);
-    } else if (mode == NEARIC_DEMO_MODE_LISTEN) {
-        nearic_presence_state_t vst = NEARIC_PRESENCE_SLEEP;
-        uint8_t mic_levels[BOX_VOICE_BARS] = {0};
-        const bool has_live_voice = !ui.state.active && nearic_voice_core_available() &&
-            nearic_voice_stream_client_get_ui_state(&vst, NULL, NULL, mic_levels);
-        if (has_live_voice && vst == NEARIC_PRESENCE_LISTEN) {
-            ui.home_voice_bar = box_voice_bar(ui.slot_wrap);
-            ui.home_voice_created = true;
-            lv_obj_set_width(ui.home_voice_bar.row, 296);
-            lv_obj_center(ui.home_voice_bar.row);
-            lv_obj_set_ext_click_area(ui.home_voice_bar.stop, 8);
-            lv_obj_add_event_cb(ui.home_voice_bar.open, on_open_active_chat, LV_EVENT_CLICKED, NULL);
-            lv_obj_add_event_cb(ui.home_voice_bar.stop, on_stop_voice, LV_EVENT_CLICKED, NULL);
-            box_voice_bar_set_levels(&ui.home_voice_bar, mic_levels);
-        } else {
-            const char *listen_lbl = (has_live_voice && vst == NEARIC_PRESENCE_FOLLOW_UP)
-                ? "Жду продолжения…" : "Слушаю…";
-            lv_obj_t *act = box_activity(ui.slot_wrap, listen_lbl, &box_font_body, true);
-            lv_obj_center(act);
-        }
     } else if (mode == NEARIC_DEMO_MODE_WORK) {
         const char *caption = (ui.state.active && ui.state.work_text[0] != '\0')
             ? ui.state.work_text : "Проверяю сборку";
@@ -1155,6 +1159,11 @@ static void rebuild_home_dynamic(void)
         lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(hit, on_open_active_chat, LV_EVENT_CLICKED, NULL);
         lv_obj_t *act = box_activity(hit, caption, &box_font_body, true);
+        lv_obj_set_style_max_width(act, 296, 0);
+        lv_obj_t *status = lv_obj_get_child(act, -1);
+        lv_obj_set_style_max_width(status, 252, 0);
+        lv_obj_set_height(status, lv_font_get_line_height(&box_font_body));
+        lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_center(act);
     } else {
         lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
@@ -1577,7 +1586,9 @@ static void ui_tick(lv_timer_t *timer)
         if (ui.chat_voice_created && ui.overlay == OVERLAY_CHAT) {
             box_voice_bar_set_levels(&ui.chat_voice_bar, levels);
         }
-    } else if (has_voice && live_vst == NEARIC_PRESENCE_LISTEN && ui.home_voice_created) {
+    } else if (has_voice &&
+               (live_vst == NEARIC_PRESENCE_LISTEN || live_vst == NEARIC_PRESENCE_FOLLOW_UP) &&
+               ui.home_voice_created) {
         box_voice_bar_set_levels(&ui.home_voice_bar, live_mic_levels);
     }
 

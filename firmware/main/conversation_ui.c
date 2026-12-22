@@ -740,9 +740,10 @@ static void summarize(void)
         .title = text(view.page, "activeTitle"), .status = ""
     };
     const cJSON *item = field(view.page, "activeSession");
-    if (!item) {
+    if (!cJSON_IsObject(item)) {
+        item = NULL;
         cJSON_ArrayForEach(item, field(view.page, "sessions")) {
-            if (!strcmp(text(item, "sessionId"), text(view.page, "activeSessionId"))) break;
+            if (*text(view.page, "activeSessionId") && is_active(item)) break;
         }
     }
     if (cJSON_IsObject(item)) {
@@ -928,10 +929,14 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
         nearic_conversation_request_t req = {.action = NEARIC_CONVERSATION_GET,
             .target = view.screen == LISTS ? NULL : &view.target, .before = view.before,
             .session_offset = view.session_offset, .question_offset = view.question_offset};
-        nearic_voice_conversation_send(view.epoch, &req, view.get_id);
-        view.stale = false;
-        view.get_deadline = t + REFRESH_MS;
-        view.next_poll = t + (is_settling() ? REFRESH_MS : RECONCILE_MS);
+        if (nearic_voice_conversation_send(view.epoch, &req, view.get_id)) {
+            view.stale = false;
+            view.get_deadline = t + REFRESH_MS;
+            view.next_poll = t + (is_settling() ? REFRESH_MS : RECONCILE_MS);
+        } else {
+            view.get_id[0] = 0;
+            view.next_poll = t + REFRESH_MS;
+        }
     }
     bool changed = view.dirty;
     if (changed) {

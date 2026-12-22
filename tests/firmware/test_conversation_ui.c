@@ -528,6 +528,94 @@ static void multiple_choice(lv_obj_t *questions, nearic_request_ui_t *ui)
     submit(ui->actions, "Отправить (2)", "a", "c");
 }
 
+static void home_summary_updates(void)
+{
+    assert(!nearic_conversation_ui_visible());
+    const unsigned base_reqs = requests;
+
+    /* 1. conversation.changed on Home immediately requests a fresh snapshot and surfaces working step
+     * even when activeSession is explicitly null and only sessions[] holds the active item. */
+    incoming.changed = true;
+    assert(!nearic_conversation_ui_tick(true, true));
+    incoming.changed = false;
+    assert(requests == base_reqs + 1U);
+    snapshot(false);
+    cJSON_AddNullToObject(incoming.snapshot, "activeSession");
+    cJSON *active = cJSON_GetArrayItem(cJSON_GetObjectItem(incoming.snapshot, "sessions"), 0);
+    cJSON_AddStringToObject(active, "state", "working");
+    cJSON_AddStringToObject(active, "status", "Читаю файлы");
+    assert(nearic_conversation_ui_tick(true, true));
+    const nearic_conversation_summary_t *s = nearic_conversation_ui_summary();
+    assert(s->working && !s->waiting && !strcmp(s->status, "Читаю файлы") && !strcmp(s->title, "Other"));
+
+    /* 2. Step text change via activeSession triggers immediate conversations_changed == true. */
+    incoming.changed = true;
+    assert(!nearic_conversation_ui_tick(true, true));
+    incoming.changed = false;
+    assert(requests == base_reqs + 2U);
+    snapshot(false);
+    cJSON_DeleteItemFromArray(cJSON_GetObjectItem(incoming.snapshot, "sessions"), 0);
+    cJSON_AddItemToObject(incoming.snapshot, "activeSession", cJSON_Parse(
+        "{\"sessionId\":\"A\",\"generation\":1,\"title\":\"Other\",\"canSpeak\":true,"
+        "\"state\":\"working\",\"status\":\"Запускаю тесты\"}"));
+    assert(nearic_conversation_ui_tick(true, true));
+    s = nearic_conversation_ui_summary();
+    assert(s->working && !s->waiting && !strcmp(s->status, "Запускаю тесты"));
+
+    /* 3. Working activeSession with empty status falls back to "В работе". */
+    incoming.changed = true;
+    assert(!nearic_conversation_ui_tick(true, true));
+    incoming.changed = false;
+    assert(requests == base_reqs + 3U);
+    snapshot(false);
+    cJSON_AddItemToObject(incoming.snapshot, "activeSession", cJSON_Parse(
+        "{\"sessionId\":\"A\",\"generation\":1,\"title\":\"Other\",\"canSpeak\":true,"
+        "\"state\":\"working\",\"status\":\"\"}"));
+    assert(nearic_conversation_ui_tick(true, true));
+    s = nearic_conversation_ui_summary();
+    assert(s->working && !s->waiting && !strcmp(s->status, "В работе"));
+
+    /* 4. Transition to waiting + counts/title change returns true and updates all summary fields. */
+    incoming.changed = true;
+    assert(!nearic_conversation_ui_tick(true, true));
+    incoming.changed = false;
+    assert(requests == base_reqs + 4U);
+    snapshot(false);
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalSessions", cJSON_CreateNumber(6));
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalUnread", cJSON_CreateNumber(3));
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalQuestions", cJSON_CreateNumber(2));
+    cJSON_AddItemToObject(incoming.snapshot, "activeSession", cJSON_Parse(
+        "{\"sessionId\":\"A\",\"generation\":1,\"title\":\"Renamed\",\"canSpeak\":true,\"state\":\"waiting\"}"));
+    assert(nearic_conversation_ui_tick(true, true));
+    s = nearic_conversation_ui_summary();
+    assert(!s->working && s->waiting && !strcmp(s->status, "Ждёт ответа") && !strcmp(s->title, "Renamed"));
+    assert(s->sessions == 6 && s->unread == 3 && s->questions == 2);
+
+    /* 5. Identical snapshot does not trigger a redundant Home rebuild; idle transition does. */
+    incoming.changed = true;
+    assert(!nearic_conversation_ui_tick(true, true));
+    incoming.changed = false;
+    assert(requests == base_reqs + 5U);
+    snapshot(false);
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalSessions", cJSON_CreateNumber(6));
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalUnread", cJSON_CreateNumber(3));
+    cJSON_ReplaceItemInObject(incoming.snapshot, "totalQuestions", cJSON_CreateNumber(2));
+    cJSON_AddItemToObject(incoming.snapshot, "activeSession", cJSON_Parse(
+        "{\"sessionId\":\"A\",\"generation\":1,\"title\":\"Renamed\",\"canSpeak\":true,\"state\":\"waiting\"}"));
+    assert(!nearic_conversation_ui_tick(true, true));
+
+    incoming.changed = true;
+    assert(!nearic_conversation_ui_tick(true, true));
+    incoming.changed = false;
+    assert(requests == base_reqs + 6U);
+    snapshot(false);
+    cJSON_AddItemToObject(incoming.snapshot, "activeSession", cJSON_Parse(
+        "{\"sessionId\":\"A\",\"generation\":1,\"title\":\"Renamed\",\"canSpeak\":true,\"state\":\"idle\"}"));
+    assert(nearic_conversation_ui_tick(true, true));
+    s = nearic_conversation_ui_summary();
+    assert(!s->working && !s->waiting && !*s->status && !strcmp(s->title, "Renamed"));
+}
+
 int main(void)
 {
     lv_init();
@@ -698,6 +786,8 @@ int main(void)
     snapshot(false);
     tick();
     assert(requests == settled_requests + 2U);
+
+    home_summary_updates();
 
     incoming.epoch++;
     incoming.supported = false;
