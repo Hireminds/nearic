@@ -253,7 +253,9 @@ bool nearic_presence_cancel_turn(nearic_presence_sm_t *sm)
     const bool had_turn = (sm->state == NEARIC_PRESENCE_LISTEN ||
                            sm->state == NEARIC_PRESENCE_WORK ||
                            sm->state == NEARIC_PRESENCE_SPEAK);
-    sm->turn.outcome = NEARIC_TURN_OUTCOME_CANCELLED_BY_TAP;
+    if (had_turn) {
+        sm->turn.outcome = NEARIC_TURN_OUTCOME_CANCELLED_BY_TAP;
+    }
     sm->turn.playback_stream_id = 0;
     sm->wait_cue_armed = false;
     sm->wait_cue_playing = false;

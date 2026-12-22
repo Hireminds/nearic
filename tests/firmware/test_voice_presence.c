@@ -121,6 +121,24 @@ int main(void)
     nearic_presence_tick(&sm, 20040, &act);
     assert(act.entered_sleep && act.follow_up_expired && sm.state == NEARIC_PRESENCE_SLEEP && !sm.ota_locked);
 
+    /* 9b. Explicit VoiceBar Stop during follow_up closes cleanly to sleep without cancelling a turn or expiring later. */
+    assert(nearic_presence_on_wake_word(&sm, "33333333-3333-4333-8333-333333333334", 500));
+    assert(nearic_presence_on_eou(&sm, 350, 21000));
+    assert(nearic_presence_on_playback_audio_start(&sm, 10, &stop_wait));
+    assert(nearic_presence_on_playback_finished(&sm, 10, 800, 22000));
+    assert(sm.state == NEARIC_PRESENCE_FOLLOW_UP && sm.follow_up_deadline_ms == 25000 && sm.ota_locked);
+    sm.followup_pending = 2;
+    sm.followup_vad_streak = 4;
+    sm.followup_gap_frames = 1;
+    const uint32_t epoch_before_cancel = sm.detection_epoch;
+    assert(!nearic_presence_cancel_turn(&sm));
+    assert(sm.state == NEARIC_PRESENCE_SLEEP && sm.follow_up_deadline_ms == 0 && !sm.ota_locked);
+    assert(sm.detection_epoch != epoch_before_cancel);
+    assert(sm.followup_pending == 0 && sm.followup_vad_streak == 0 && sm.followup_gap_frames == 0);
+    assert(sm.turn.outcome == NEARIC_TURN_OUTCOME_COMPLETED);
+    nearic_presence_tick(&sm, 26000, &act);
+    assert(!act.follow_up_expired && !act.entered_sleep && sm.state == NEARIC_PRESENCE_SLEEP);
+
     /* 10. Tap-to-Talk mode: tap starts listen, second tap finishes utterance into work, disconnect -> offline! */
     assert(nearic_presence_set_activation_mode(&sm, NEARIC_VOICE_MODE_TAP_TO_TALK));
     assert(!nearic_presence_on_wake_word(&sm, "ignored-in-tap-mode", 500));
