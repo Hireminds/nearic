@@ -404,22 +404,32 @@ static void spotter_finalize_attempt(nearic_wake_spotter_t *spotter, bool trigge
     spotter_reset_attempt(spotter);
 }
 
-static void spotter_accum_attempt_pcm(nearic_wake_spotter_t *spotter, const int16_t pcm_frame[320], bool speaker_active)
+static void spotter_accum_attempt_pcm(nearic_wake_spotter_t *spotter, uint64_t frame_sum_sq, uint32_t frame_peak,
+                                      bool speaker_active)
+{
+    spotter->attempt_sum_sq += frame_sum_sq;
+    if (frame_peak > spotter->attempt_peak_pcm) {
+        spotter->attempt_peak_pcm = frame_peak;
+    }
+    if (speaker_active) {
+        spotter->attempt_speaker_active = true;
+    }
+    ++spotter->attempt_frames;
+}
+
+/* Integer energy of one 20 ms frame: sum of squares (for RMS without sqrt) and absolute peak. */
+static uint64_t pcm_frame_sum_sq(const int16_t pcm_frame[320], uint32_t *out_peak)
 {
     uint64_t sq = 0;
-    uint32_t pk = spotter->attempt_peak_pcm;
+    uint32_t pk = 0;
     for (size_t i = 0; i < 320U; ++i) {
         const int32_t v = pcm_frame[i];
         const uint32_t mag = (uint32_t)(v < 0 ? -v : v);
         sq += (uint64_t)mag * (uint64_t)mag;
         if (mag > pk) pk = mag;
     }
-    spotter->attempt_sum_sq += sq;
-    spotter->attempt_peak_pcm = pk;
-    if (speaker_active) {
-        spotter->attempt_speaker_active = true;
-    }
-    ++spotter->attempt_frames;
+    *out_peak = pk;
+    return sq;
 }
 
 /* Everything derived from recent audio, but not the room noise floor or the cooldown. */
@@ -441,6 +451,7 @@ static void spotter_clear_context(nearic_wake_spotter_t *spotter)
     spotter->vad_hangover = 0;
     spotter->last_sust_peak_q2 = 0;
     spotter->last_arm_score = 0;
+    spotter->speaker_voice_hangover = 0;
     spotter_reset_attempt(spotter);
     memset(&spotter->pending_attempt, 0, sizeof(spotter->pending_attempt));
 }
@@ -588,6 +599,22 @@ uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotte
 #define SPOTTER_ZOOM_ARM_SCORE 18U
 #define SPOTTER_LOOKBACK_ARM_SCORE 20U
 #define SPOTTER_ZOOM_HOLD_FRAMES 6U
+/* Coarse scan every 80 ms (stride = 4, 12.5 graph calls/s). The 3 skipped frames stay in
+ * rel_q2_history for retroactive lookback (NEARIC_SPOTTER_LOOKBACK_FRAMES). */
+#define SPOTTER_COARSE_STRIDE 4U
+_Static_assert(SPOTTER_COARSE_STRIDE - 1U <= NEARIC_SPOTTER_LOOKBACK_FRAMES,
+               "Every frame skipped between coarse steps must stay eligible for lookback");
+
+/* Residual speaker echo gate while the speaker plays (speaker_active == true). Post-AEC residual
+ * echo measures RMS ~15..170 and stays below +7 dB over the frozen per-band room floor, while
+ * near-end speech measures RMS ~300..1500. Until near-end voice energy appears, the graph is not
+ * called at all. Once it appears, a 240 ms window keeps evaluating through trailing unvoiced
+ * consonants (e.g. the final "-t"). Quiet-room sensitivity (+4 dB, speaker idle) is unchanged. */
+#define SPOTTER_SPEAKER_MIN_RMS 180U
+#define SPOTTER_SPEAKER_MIN_SUST_Q2 28U /* +7.0 dB in 0.25 dB steps */
+#define SPOTTER_SPEAKER_VOICE_HANGOVER_FRAMES 12U
+#define SPOTTER_SPEAKER_MIN_SUM_SQ \
+    ((uint64_t)SPOTTER_SPEAKER_MIN_RMS * (uint64_t)SPOTTER_SPEAKER_MIN_RMS * 320ULL)
 
 static void spotter_record_score(nearic_wake_spotter_t *spotter, uint8_t score)
 {
@@ -639,6 +666,7 @@ static void spotter_complete_trigger(nearic_wake_spotter_t *spotter)
     spotter->eval_phase = 0U;
     spotter->skipped_frames = 0U;
     spotter->zoom_remaining = 0U;
+    spotter->speaker_voice_hangover = 0U;
     spotter->cooldown_remaining = NEARIC_SPOTTER_COOLDOWN_FRAMES;
     spotter_finalize_attempt(spotter, true);
 }
@@ -696,6 +724,7 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
         spotter->skipped_frames = 0;
         spotter->zoom_remaining = 0;
         spotter->vad_hangover = 0;
+        spotter->speaker_voice_hangover = 0;
         spotter_reset_attempt(spotter);
         return false;
     }
@@ -708,13 +737,16 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
         spotter->eval_phase = 0;
         spotter->skipped_frames = 0;
         spotter->zoom_remaining = 0;
+        spotter->speaker_voice_hangover = 0;
         return false;
     }
     if (!vad_speech && spotter->vad_hangover > 0U) {
         --spotter->vad_hangover;
     }
 
-    spotter_accum_attempt_pcm(spotter, pcm_frame, speaker_active);
+    uint32_t frame_peak = 0;
+    const uint64_t frame_sum_sq = pcm_frame_sum_sq(pcm_frame, &frame_peak);
+    spotter_accum_attempt_pcm(spotter, frame_sum_sq, frame_peak, speaker_active);
 
     const size_t win_frames =
         (spotter->model_window_frames >= 32U && spotter->model_window_frames <= NEARIC_SPOTTER_MAX_WINDOW_FRAMES)
@@ -724,6 +756,14 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
     spotter->last_sust_peak_q2 = spotter->tail.sustained_q2[0];
     if (spotter->last_sust_peak_q2 > spotter->attempt_sust_peak_q2) {
         spotter->attempt_sust_peak_q2 = spotter->last_sust_peak_q2;
+    }
+    if (!speaker_active) {
+        spotter->speaker_voice_hangover = 0U;
+    } else if (frame_sum_sq >= SPOTTER_SPEAKER_MIN_SUM_SQ ||
+               spotter->last_sust_peak_q2 >= SPOTTER_SPEAKER_MIN_SUST_Q2) {
+        spotter->speaker_voice_hangover = SPOTTER_SPEAKER_VOICE_HANGOVER_FRAMES;
+    } else if (spotter->speaker_voice_hangover > 0U) {
+        --spotter->speaker_voice_hangover;
     }
     if (spotter->last_sust_peak_q2 < 16U) { /* +4 dB energy gate even on a skipped frame. */
         if (spotter->attempt_frames >= 150U) {
@@ -736,10 +776,21 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
         spotter->zoom_remaining = 0;
         return false;
     }
-    /* Adaptive stride: coarse scan every 40 ms (stride=2) both in background and during speaker
-     * playback so voice barge-in stays responsive, immediately zooming to 20 ms (stride=1) +
-     * retroactively checking skipped Mel frames in rel_q2_history whenever a wake candidate rises. */
-    const uint8_t coarse_stride = 2U;
+    if (speaker_active && spotter->speaker_voice_hangover == 0U &&
+        spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
+        /* Quiet residual AEC echo: keep the Mel history, call no graph. The first voiced frame
+         * evaluates at once (eval_phase == 0); later skipped frames remain eligible for lookback. */
+        if (spotter->attempt_frames >= 150U) {
+            spotter_finalize_attempt(spotter, false);
+        }
+        spotter->eval_phase = 0;
+        spotter->skipped_frames = 0;
+        return false;
+    }
+    /* Adaptive stride: coarse scan every 80 ms (stride=4) both in background and during speaker
+     * playback, immediately zooming to 20 ms (stride=1) + retroactively checking the up to 3
+     * skipped Mel frames in rel_q2_history (-60, -40, -20 ms) whenever a wake candidate rises. */
+    const uint8_t coarse_stride = SPOTTER_COARSE_STRIDE;
     if (spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
         if (spotter->eval_phase > 0U) {
             --spotter->eval_phase;

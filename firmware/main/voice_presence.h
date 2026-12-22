@@ -7,11 +7,11 @@
 #include "voice_stream_wire.h"
 
 #define NEARIC_VOICE_FOLLOWUP_MIN_MS 2000U
-#define NEARIC_VOICE_FOLLOWUP_DEFAULT_MS 3000U
+#define NEARIC_VOICE_FOLLOWUP_DEFAULT_MS 4000U
 #define NEARIC_VOICE_FOLLOWUP_MAX_MS 10000U
 
 #define NEARIC_VOICE_WAIT_CUE_MIN_MS 200U
-#define NEARIC_VOICE_WAIT_CUE_DEFAULT_MS 350U
+#define NEARIC_VOICE_WAIT_CUE_DEFAULT_MS 300U
 #define NEARIC_VOICE_WAIT_CUE_MAX_MS 1500U
 
 /* Emergency fuses only: dictation ends on the speaker's own pause, and the agent may work for long.

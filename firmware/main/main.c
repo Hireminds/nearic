@@ -155,7 +155,7 @@ void app_main(void)
             }
             return;
         }
-        /* Let Core 1 I2S DMA + ESP-AFE + TFLM run initial blocks before confirming OTA
+        /* Let Core 1 I2S DMA + ESP-AFE and the Core 0 TFLM spotter run initial blocks before confirming OTA
          * so any driver/DSP panic triggers automatic bootloader rollback. */
         vTaskDelay(pdMS_TO_TICKS(120));
         if (!nearic_startup_claim(&startup_check)) {

@@ -89,6 +89,10 @@ static uint8_t g_stub_next_prob = 0;
 static unsigned g_eval_calls = 0;
 static size_t g_stub_input_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
 static int8_t g_last_window[NEARIC_SPOTTER_MAX_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS];
+/* Optional per-call score script (consumed in call order) and captured windows of scripted calls. */
+static const uint8_t *g_score_script;
+static size_t g_score_script_len, g_score_script_pos;
+static int8_t g_script_windows[4][NEARIC_SPOTTER_MAX_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS];
 
 size_t nearic_tflm_input_frames(void)
 {
@@ -118,8 +122,14 @@ bool nearic_tflm_eval_window(const int8_t *mel_flat, size_t elem_count, uint8_t 
     }
     memcpy(g_last_window, mel_flat, expected);
     ++g_eval_calls;
+    uint8_t prob = g_stub_next_prob;
+    if (g_score_script != NULL) {
+        assert(g_score_script_pos < g_score_script_len);
+        if (g_score_script_pos < 4U) memcpy(g_script_windows[g_score_script_pos], mel_flat, expected);
+        prob = g_score_script[g_score_script_pos++];
+    }
     if (out_prob_scaled != NULL) {
-        *out_prob_scaled = g_stub_next_prob;
+        *out_prob_scaled = prob;
     }
     return true;
 }
@@ -140,6 +150,26 @@ static void fill_sine_pcm(int16_t pcm[320], float freq_hz, float amp, float *pha
         *phase += step;
     }
 }
+
+/* Uniform white noise in [-amp, amp]: RMS = amp / sqrt(3). */
+static void fill_noise_pcm(int16_t pcm[320], int amp, uint32_t *lcg)
+{
+    for (size_t i = 0; i < 320U; ++i) {
+        *lcg = *lcg * 1664525U + 1013904223U;
+        pcm[i] = (int16_t)((int32_t)((*lcg >> 8) % (uint32_t)(2 * amp + 1)) - amp);
+    }
+}
+
+static uint32_t frame_rms(const int16_t pcm[320])
+{
+    uint64_t sq = 0;
+    for (size_t i = 0; i < 320U; ++i) sq += (uint64_t)((int32_t)pcm[i] * (int32_t)pcm[i]);
+    return (uint32_t)sqrt((double)sq / 320.0);
+}
+
+/* 80 ms coarse stride skips 3 frames; all of them stay in the 64 + 3 frame history for lookback. */
+_Static_assert(NEARIC_SPOTTER_LOOKBACK_FRAMES == 3U, "3-frame retroactive lookback");
+_Static_assert(NEARIC_SPOTTER_HISTORY_FRAMES == 67U, "64-frame window + 3 lookback frames");
 
 int main(int argc, char **argv)
 {
@@ -189,12 +219,12 @@ int main(int argc, char **argv)
     float phase = 0.0f;
     g_stub_next_prob = 10;
     const unsigned eval_before_low = g_eval_calls;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 8; ++i) {
         fill_sine_pcm(tone, 420.0f, 12000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame(&spotter, tone, true, NULL));
     }
-    /* Background low-probability speech uses 40 ms coarse stride (3 of 6 frames -> 50% TFLM load!). */
-    assert(g_eval_calls - eval_before_low == 3);
+    /* Background low-probability speech uses 80 ms coarse stride (2 of 8 frames -> 25% TFLM load!). */
+    assert(g_eval_calls - eval_before_low == 2);
     const int8_t *last_mel = &g_last_window[(g_stub_input_frames - 1U) * NEARIC_SPOTTER_MEL_BINS];
     int low_peak = -128, high_peak = -128;
     for (size_t b = 2; b <= 8; ++b) {
@@ -270,8 +300,10 @@ int main(int argc, char **argv)
         fill_sine_pcm(tone, 900.0f, 6000.0f, &phase);
         assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
     }
-    /* During speaker playback (speaker_active=true), low-score echo scans at 40 ms stride (12 of 24 frames) for fast barge-in. */
-    assert(g_eval_calls - eval_before_spk == 12);
+    /* During speaker playback (speaker_active=true), loud near-end voice (RMS ~4200 >= 180) passes the
+     * residual echo gate and low-score frames scan at 80 ms stride (6 of 24 frames) for barge-in. */
+    assert(g_eval_calls - eval_before_spk == 6);
+    assert(spotter.speaker_voice_hangover == 12U);
     assert(nearic_wake_spotter_current_voice_q2(&spotter) >= 44U);
     for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
         assert(spotter.noise_floor_db[m] <= floor_before_echo[m] + 1e-4f);
@@ -450,6 +482,7 @@ int main(int argc, char **argv)
         (void)nearic_wake_spotter_process_frame_ex(&b, tone, true, true, NULL);
     }
     a.hit_streak = a.hit_grace = a.zoom_remaining = a.skipped_frames = a.vad_hangover = 1;
+    a.speaker_voice_hangover = 9;
     a.eval_phase = 1;
     a.attempt_frames = 12;
     a.pending_attempt.ready = true;
@@ -465,6 +498,7 @@ int main(int argc, char **argv)
     nearic_wake_spotter_reset_frontend(NULL);
     assert(!a.frames_filled && !a.prev_pcm_valid && !a.hit_streak && !a.hit_grace && !a.zoom_remaining);
     assert(!a.skipped_frames && !a.vad_hangover && !a.eval_phase && !a.attempt_frames && !a.pending_attempt.ready);
+    assert(!a.speaker_voice_hangover);
     assert(a.cooldown_remaining == 5 && a.initialized && a.tflm_graph_ready && a.fft_scratch == spotter.fft_scratch);
     assert(!memcmp(floor_db, a.noise_floor_db, sizeof(floor_db)) && !memcmp(ring_db, a.min_ring_db, sizeof(ring_db)));
     assert(a.noise_floor_seeded == seeded && a.min_ring_filled == ring_filled);
@@ -486,6 +520,109 @@ int main(int argc, char **argv)
     /* A fresh window needs 16 frames before the first inference. */
     assert(g_eval_calls == evals_after_gap && a.frames_filled == 15);
     g_stub_input_frames = NEARIC_SPOTTER_WINDOW_FRAMES;
+
+    /* 7. Residual speaker echo gate (speaker_active == true). Quiet post-AEC echo (RMS < 180 and
+     * < +7 dB over the frozen room floor) never calls the graph even with a would-be hit score; a
+     * near-end voice frame evaluates at once, a 240 ms window holds through quiet trailing frames,
+     * and a narrow 2-frame peak between 80 ms coarse steps is still confirmed by 3-frame lookback. */
+    assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
+    uint32_t echo_lcg = 0xC0FFEEU;
+    for (int i = 0; i < 80; ++i) { /* Room noise RMS ~104 seeds and settles the per-band floor. */
+        fill_noise_pcm(tone, 180, &echo_lcg);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, false, false, NULL));
+    }
+    static const int echo_amps[3] = {160, 180, 200}; /* RMS ~92 / ~104 / ~115 */
+    static const int trail_amps[3] = {140, 150, 160}; /* RMS ~81 / ~87 / ~92 */
+    unsigned echo_frames_over_4db = 0;
+    g_stub_next_prob = 95; /* Any graph call on echo would confirm a false wake. */
+    const unsigned eval_before_echo = g_eval_calls;
+    for (int i = 0; i < 60; ++i) {
+        fill_noise_pcm(tone, echo_amps[i % 3], &echo_lcg);
+        assert(frame_rms(tone) >= 80U && frame_rms(tone) < 180U);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+        assert(spotter.last_sust_peak_q2 < 28U && spotter.speaker_voice_hangover == 0U);
+        assert(!spotter.eval_phase && !spotter.skipped_frames && !spotter.hit_streak);
+        if (spotter.last_sust_peak_q2 >= 16U) ++echo_frames_over_4db;
+        check_tail(&spotter);
+    }
+    /* The new gate, not the +4 dB quiet-room gate, rejected most of the echo. */
+    assert(g_eval_calls == eval_before_echo && echo_frames_over_4db >= 30U);
+
+    /* One near-end voice frame (RMS >= 180) opens the window and evaluates the graph immediately. */
+    g_stub_next_prob = 5;
+    fill_noise_pcm(tone, 320, &echo_lcg); /* RMS ~185, only ~+5 dB over the room floor */
+    assert(frame_rms(tone) >= 180U);
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    assert(g_eval_calls == eval_before_echo + 1U && spotter.speaker_voice_hangover == 12U);
+    assert(spotter.last_sust_peak_q2 < 28U && spotter.eval_phase == 3U);
+    /* Quiet trailing frames (an unvoiced final consonant) keep the 80 ms scan for 240 ms. */
+    for (unsigned k = 1; k <= 11; ++k) {
+        fill_noise_pcm(tone, trail_amps[k % 3], &echo_lcg);
+        assert(frame_rms(tone) < 180U);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+        assert(spotter.last_sust_peak_q2 >= 16U && spotter.last_sust_peak_q2 < 28U);
+        assert(spotter.speaker_voice_hangover == 12U - k);
+        assert(g_eval_calls == eval_before_echo + 1U + k / 4U);
+    }
+    /* The window closes exactly 12 frames after the voice: the coarse step at +240 ms is skipped. */
+    fill_noise_pcm(tone, trail_amps[0], &echo_lcg);
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    assert(spotter.speaker_voice_hangover == 0U && !spotter.eval_phase && !spotter.skipped_frames);
+    assert(g_eval_calls == eval_before_echo + 3U);
+    for (int i = 0; i < 8; ++i) {
+        fill_noise_pcm(tone, trail_amps[i % 3], &echo_lcg);
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    }
+    assert(g_eval_calls == eval_before_echo + 3U && !spotter.speaker_voice_hangover);
+    while (nearic_wake_spotter_take_attempt(&spotter, &att)) {
+    }
+
+    /* "Та-" onset opens the window; the name's 2-frame peak lands on the next two skipped frames. */
+    static const uint8_t onset_script[1] = {5};
+    g_score_script = onset_script, g_score_script_len = 1, g_score_script_pos = 0;
+    fill_sine_pcm(tone, 420.0f, 900.0f, &phase);
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    assert(g_score_script_pos == 1 && spotter.eval_phase == 3U && spotter.speaker_voice_hangover == 12U);
+    g_score_script = NULL;
+    const unsigned eval_before_peak = g_eval_calls;
+    int8_t expected_peak[2][sizeof(g_last_window)];
+    for (int k = 0; k < 2; ++k) {
+        fill_sine_pcm(tone, 1200.0f, 1500.0f, &phase);
+        nearic_wake_spotter_t probe = spotter;
+        probe.eval_phase = 0;
+        assert(!nearic_wake_spotter_process_frame_ex(&probe, tone, true, true, NULL));
+        memcpy(expected_peak[k], g_last_window, sizeof(g_last_window));
+        assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+        assert(spotter.skipped_frames == (uint8_t)(k + 1));
+    }
+    fill_noise_pcm(tone, echo_amps[1], &echo_lcg); /* quiet closure, still inside the window */
+    assert(frame_rms(tone) < 180U);
+    assert(!nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, NULL));
+    assert(spotter.skipped_frames == 3U && spotter.speaker_voice_hangover > 0U);
+    assert(g_eval_calls == eval_before_peak + 2U); /* only the two discarded probes */
+    for (size_t back = 1; back <= 3U; ++back) assert(spotter.tail.sustained_q2[back] >= 16U);
+    /* Coarse step at +80 ms: 24 arms lookback, then -60 ms (90) arms and -40 ms (88) confirms. */
+    static const uint8_t peak_script[3] = {24, 90, 88};
+    g_score_script = peak_script, g_score_script_len = 3, g_score_script_pos = 0;
+    fill_noise_pcm(tone, echo_amps[2], &echo_lcg);
+    assert(nearic_wake_spotter_process_frame_ex(&spotter, tone, true, true, &score));
+    g_score_script = NULL;
+    assert(score == 88 && g_score_script_pos == 3 && g_eval_calls == eval_before_peak + 5U);
+    const size_t win_bytes = g_stub_input_frames * NEARIC_SPOTTER_MEL_BINS;
+    /* Both lookback inputs equal immediate inferences on the -60 ms and -40 ms frames. */
+    assert(!memcmp(g_script_windows[1], expected_peak[0], win_bytes));
+    assert(!memcmp(g_script_windows[2], expected_peak[1], win_bytes));
+    assert(spotter.cooldown_remaining == NEARIC_SPOTTER_COOLDOWN_FRAMES && !spotter.speaker_voice_hangover);
+    assert(nearic_wake_spotter_take_attempt(&spotter, &att));
+    assert(att.triggered && att.speaker_active && att.peak_score == 90 && att.second_score == 88);
+    check_tail(&spotter);
+
+    /* Without playback the window is cleared and the quiet-room +4 dB path is unchanged. */
+    spotter.cooldown_remaining = 0;
+    spotter.speaker_voice_hangover = 7U;
+    fill_noise_pcm(tone, echo_amps[1], &echo_lcg);
+    (void)nearic_wake_spotter_process_frame_ex(&spotter, tone, true, false, NULL);
+    assert(spotter.speaker_voice_hangover == 0U);
 
     /* The previous interpreter must be released with its original bytes intact. */
     builtin_nearic[sizeof(builtin_nearic) - 1U] ^= 1;
