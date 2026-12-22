@@ -23,6 +23,9 @@ bool nearic_https_valid_endpoint(const nearic_update_endpoint_t *endpoint);
 esp_err_t nearic_https_request(const nearic_update_endpoint_t *endpoint, const char *path,
                               esp_http_client_method_t method, esp_http_client_handle_t *client);
 
+// Release any cached keep-alive TLS session before opening a separate HTTPS transfer.
+void nearic_https_close_keepalive(void);
+
 // Read a bounded JSON response from HTTP 200 or 201. The caller owns the returned object.
 esp_err_t nearic_https_post_json(const nearic_update_endpoint_t *endpoint, const char *path,
                                 const char *body, int *http_status, cJSON **reply);

@@ -10,6 +10,7 @@ typedef struct {
 
 static esp_err_t open_download(download_t *download)
 {
+    nearic_https_close_keepalive();
     esp_err_t error = nearic_https_request(download->endpoint, download->path, HTTP_METHOD_GET,
                                            &download->http);
     if (error == ESP_OK) {
