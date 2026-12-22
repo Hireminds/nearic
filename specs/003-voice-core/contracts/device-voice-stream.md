@@ -62,8 +62,8 @@
 {
   "type": "voice.ready",
   "codec": "pcm_s16le_16k",
-  "followUpWindowMs": 3000,
-  "waitCueDelayMs": 350,
+  "followUpWindowMs": 4000,
+  "waitCueDelayMs": 300,
   "desiredWakeWord": {
     "wordId": "tamagent",
     "displayName": "Тамагент",
@@ -125,7 +125,7 @@
 - **`Service -> BOX`: `voice.playback.start` / `voice.playback.end`** — открывает и завершает поток `downlink` с новым `playbackStreamId` (`turn_slot`). При приходе первого аудио-кадра устройство мгновенно останавливает локальный `WaitingClip` и переводит героя в `speak`. Необязательное `cue: true` помечает короткую системную реакцию ожидания: её можно перебить только именем или касанием. Пока BOX в `listen`, новый поток игнорируется.
 - **`Service -> BOX`: `voice.turn.heard`** — `{ "type": "voice.turn.heard", "turnId": "..." }` — в фоновом `barge_in` распознаны настоящие слова (не эхо и не поддакивание). Если ответ доиграет раньше остановки, BOX продолжает этот ход в `listen`.
 - **`BOX -> Service`: `voice.playback.progress`** — каждые `200 мс` во время `speak` и по завершении/остановке потока сообщает `{ "type": "voice.playback.progress", "playbackStreamId": 13, "playedMs": 4200, "finished": false }`, чтобы сервис точно знал последнее реально услышанное слово ответа (`FR-008`).
-- **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 350 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и по умолчанию запускает локальный отсчёт `waitCueDelayMs` до `WaitingClip`.
+- **`Service -> BOX`: `voice.turn.eou`** — `{ "type": "voice.turn.eou", "turnId": "...", "waitCueDelayMs": 300 }` — подтверждает смысловой конец фразы владельца (`listen -> work`) и по умолчанию запускает локальный отсчёт `waitCueDelayMs` до `WaitingClip`.
 - Начиная с `0.1.2-rc.55` BOX объявляет `server_wait_cue_v1` с доступным споттером и без него. Сервис может добавить к `voice.turn.eou` поле `"serverWaitCue": true` с обязательным `turnId`. Совпадение с текущим ходом отключает автоматический клип на один ход, в том числе если касание уже перевело устройство в `work`. Отсутствие флага или `false` сохраняет локальное поведение.
 - **`Service -> BOX`: `voice.wait.cue`** — `{ "type": "voice.wait.cue", "turnId": "...", "clipId": "hmm_soft_01" }`. Если вступление задержалось, сервис может явно запустить один запасной локальный клип в `work`. Повтор команды при воспроизведении клипа и сообщения с другим `turnId` игнорируются.
 - **`Service -> BOX`** — команда `voice.turn.document_work` включает `work_keys_loop` сразу или после EOF и вывода последнего кадра текущего вступления. Вступление считается промежуточным даже при `final: true` в `voice.playback.end`.
