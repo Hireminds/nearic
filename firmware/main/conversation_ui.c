@@ -28,10 +28,10 @@ static EXT_RAM_BSS_ATTR struct {
     nearic_session_audio_t audio;
     bool audio_open, reset_sessions;
     nearic_request_ui_t *request;
+    box_voice_bar_t voice_bar;
     lv_obj_t *first_option, *jump;
-    int32_t before_recording;
     unsigned option_count;
-    bool at_options, restore_position;
+    bool at_options;
     nearic_conversation_summary_t home;
     nearic_answer_target_t target;
     cJSON *page;
@@ -103,12 +103,12 @@ static void navigate(screen_t next)
 {
     if (view.screen == QUESTION) {
         view.first_option = view.jump = NULL;
+        view.voice_bar = (box_voice_bar_t){0};
         set_visible(view.request->overlay, false);
         lv_obj_clean(view.request->scroll);
         lv_obj_clean(view.request->actions);
         lv_label_set_text(view.request->header, "");
     }
-    view.restore_position = false;
     view.audio_open = false;
     view.screen = next;
     view.action_id[0] = 0;
@@ -237,7 +237,7 @@ static void send_choices(lv_event_t *e)
 {
     (void)e;
     const cJSON *q = nearic_conversation_find(view.page, &view.target);
-    if (!nearic_conversation_answerable(q) || view.pending_answer) return;
+    if (!nearic_conversation_answerable(q) || view.pending_answer || view.recording || view.transcribing) return;
     nearic_conversation_request_t req = {.action = NEARIC_CONVERSATION_ANSWER};
     unsigned index = 0;
     const cJSON *option;
@@ -263,7 +263,7 @@ static void choose(lv_event_t *e)
 
 static void direct_answer(lv_event_t *e)
 {
-    if (view.pending_answer) return;
+    if (view.pending_answer || view.recording || view.transcribing) return;
     view.choices = 1U << (uintptr_t)lv_event_get_user_data(e);
     send_choices(e);
 }
@@ -275,22 +275,21 @@ static void dictate(lv_event_t *e)
     if (!nearic_conversation_answerable(q) || !yes(q, "allowText") || view.pending_answer ||
         view.muted || view.recording || view.transcribing) return;
     if (nearic_voice_conversation_dictate(view.epoch, &view.target)) {
-        view.before_recording = lv_obj_get_scroll_y(view.request->scroll);
-        view.restore_position = true;
         view.recording = true;
-        view.reset_scroll = true;
         view.notice = NULL;
     } else view.notice = "Микрофон недоступен";
     view.dirty = true;
 }
 
-static void finish(lv_event_t *e)
+static void stop_dictation(lv_event_t *e)
 {
-    const bool cancel = lv_event_get_user_data(e) != NULL;
-    if (nearic_voice_conversation_finish(cancel)) {
-        view.transcribing = !cancel;
+    (void)e;
+    if (!view.recording) return;
+    if (nearic_voice_conversation_finish(true)) {
         view.recording = false;
+        view.transcribing = false;
         view.notice = NULL;
+        /* Defer rebuild to the next tick so bar.stop is never destroyed inside its own click callback. */
         view.dirty = true;
     }
 }
@@ -544,29 +543,38 @@ static void add_option(const cJSON *opt, unsigned i)
     if (*text(opt, "description")) line(labels, text(opt, "description"), &box_font_label, BOX_COLORS_MUTED, true);
 }
 
-static void render_choices(const cJSON *q, unsigned count)
+static bool is_compact_pair(const cJSON *q, unsigned count)
+{
+    if (count != 2 || yes(q, "multiple") || yes(q, "allowText")) return false;
+    const cJSON *options = field(q, "options");
+    const cJSON *a = cJSON_GetArrayItem(options, 0), *b = cJSON_GetArrayItem(options, 1);
+    return !*text(a, "description") && !*text(b, "description") &&
+           nearic_request_ui_fits(text(a, "label"), text(b, "label"));
+}
+
+static void render_options(const cJSON *q, unsigned count)
+{
+    if (!count) return;
+    line(view.request->scroll, yes(q, "multiple") ? "Можно выбрать несколько" : "Выберите один вариант",
+         &box_font_label, BOX_COLORS_MUTED, true);
+    unsigned i = 0;
+    const cJSON *opt;
+    cJSON_ArrayForEach(opt, field(q, "options")) add_option(opt, i++);
+}
+
+static void render_choice_actions(const cJSON *q, unsigned count)
 {
     nearic_request_ui_t *ui = view.request;
-    const cJSON *options = field(q, "options");
     const bool allow_text = yes(q, "allowText"), multiple = yes(q, "multiple");
-    if (count == 2 && !multiple && !allow_text) {
+    if (is_compact_pair(q, count)) {
+        const cJSON *options = field(q, "options");
         const cJSON *a = cJSON_GetArrayItem(options, 0), *b = cJSON_GetArrayItem(options, 1);
-        const char *left = text(a, "label"), *right = text(b, "label");
-        if (!*text(a, "description") && !*text(b, "description") && nearic_request_ui_fits(left, right)) {
-            box_decisions_t pair = nearic_request_ui_pair(ui, left, right);
-            lv_obj_add_event_cb(pair.secondary, direct_answer, LV_EVENT_CLICKED, NULL);
-            lv_obj_add_event_cb(pair.primary, direct_answer, LV_EVENT_CLICKED, (void *)1);
-            return;
-        }
+        box_decisions_t pair = nearic_request_ui_pair(ui, text(a, "label"), text(b, "label"));
+        lv_obj_add_event_cb(pair.secondary, direct_answer, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_event_cb(pair.primary, direct_answer, LV_EVENT_CLICKED, (void *)1);
+        return;
     }
 
-    if (count) {
-        line(ui->scroll, multiple ? "Можно выбрать несколько" : "Выберите один вариант",
-             &box_font_label, BOX_COLORS_MUTED, true);
-        unsigned i = 0;
-        const cJSON *opt;
-        cJSON_ArrayForEach(opt, options) add_option(opt, i++);
-    }
     lv_obj_t *actions = box_row(ui->actions);
     lv_obj_set_size(actions, INNER, BOX_SIZE_TOUCH);
     lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
@@ -600,11 +608,35 @@ static void render_choices(const cJSON *q, unsigned count)
     lv_obj_set_style_pad_hor(right, BOX_SPACE_COMPACT, 0);
 }
 
+static void render_voice_bar(nearic_request_ui_t *ui)
+{
+    view.voice_bar = box_voice_bar(ui->actions);
+    lv_obj_set_size(view.voice_bar.row, INNER, BOX_SIZE_TOUCH);
+    lv_obj_center(view.voice_bar.row);
+    lv_obj_remove_flag(view.voice_bar.open, LV_OBJ_FLAG_CLICKABLE);
+    if (view.voice_bar.stop) {
+        lv_obj_set_ext_click_area(view.voice_bar.stop, 8);
+        lv_obj_add_event_cb(view.voice_bar.stop, stop_dictation, LV_EVENT_CLICKED, NULL);
+    }
+}
+
+static void sync_voice_bar_levels(void)
+{
+    if (view.screen != QUESTION || !view.recording || !view.voice_bar.row) return;
+    nearic_presence_state_t vst = NEARIC_PRESENCE_SLEEP;
+    uint8_t mic_levels[BOX_VOICE_BARS] = {0};
+    if (nearic_voice_stream_client_get_ui_state(&vst, NULL, NULL, mic_levels) &&
+        vst == NEARIC_PRESENCE_LISTEN) {
+        box_voice_bar_set_levels(&view.voice_bar, mic_levels);
+    }
+}
+
 static void render_question(const cJSON *q)
 {
     nearic_request_ui_t *ui = view.request;
     int32_t y = view.reset_scroll ? 0 : lv_obj_get_scroll_y(ui->scroll);
     view.jump = view.first_option = NULL;
+    view.voice_bar = (box_voice_bar_t){0};
     set_visible(ui->overlay, true);
     if (!view.loaded || !q) {
         const char *info = view.oversized ? "Откройте вопрос в кабинете" :
@@ -624,40 +656,41 @@ static void render_question(const cJSON *q)
         return;
     }
 
-    if ((view.recording || view.transcribing) && !closed(q)) {
-        nearic_request_ui_prompt(ui, view.recording ? "Слушаю…" : "Распознаю…", text(q, "title"), session);
-        set_visible(ui->later, false);
-        if (view.recording) {
-            box_decisions_t pair = nearic_request_ui_pair(ui, "Отмена", "Готово");
-            lv_obj_add_event_cb(pair.secondary, finish, LV_EVENT_CLICKED, (void *)1);
-            lv_obj_add_event_cb(pair.primary, finish, LV_EVENT_CLICKED, NULL);
-        } else button(ui->actions, "Отмена", BOX_SECONDARY, finish, (void *)1);
-        nearic_request_ui_scroll(ui, y);
-        return;
-    }
-    if (view.restore_position) {
-        y = view.before_recording;
-        view.restore_position = false;
-    }
     nearic_request_ui_prompt(ui, session, text(q, "title"), text(q, "context"));
     nearic_answer_target_t target = view.target;
     target.question[0] = 0;
     const char *app = text(nearic_conversation_find(view.page, &target), "application");
     if (*app && strcmp(app, session)) lv_label_set_text_fmt(ui->header, "%s · %s", app, session);
 
+    const bool recording = view.recording && !closed(q);
+    const bool sending = !closed(q) && (view.transcribing || view.pending_answer || !strcmp(state, "sending"));
+    set_visible(ui->later, !recording && !sending);
+
     const unsigned count = cJSON_GetArraySize(field(q, "options"));
-    bool can_answer = nearic_conversation_answerable(q) && !view.pending_answer &&
-                      count <= NEARIC_CONVERSATION_OPTIONS && (count || yes(q, "allowText"));
+    const bool supported_form = count <= NEARIC_CONVERSATION_OPTIONS && (count || yes(q, "allowText"));
+    const bool can_answer = nearic_conversation_answerable(q) && !recording && !sending && supported_form;
+    const bool compact_pair = is_compact_pair(q, count);
+
     if (*text(q, "answer"))
         line(ui->scroll, text(q, "answer"), &box_font_body, BOX_COLORS_ACCENT, true);
     if (can_answer) {
         const char *notice = view.notice ? view.notice : result;
         if (view.muted && yes(q, "allowText")) notice = "Микрофон отключён";
         if (notice) line(ui->scroll, notice, &box_font_label, BOX_COLORS_WARNING, true);
-        render_choices(q, count);
+    }
+    if ((can_answer || recording || sending) && supported_form && !compact_pair)
+        render_options(q, count);
+
+    if (recording) {
+        render_voice_bar(ui);
+    } else if (can_answer) {
+        render_choice_actions(q, count);
     } else {
-        const char *info = result ? result : view.notice ? view.notice : "Ответьте в приложении";
-        line(ui->actions, info, &box_font_control, BOX_COLORS_MUTED, true);
+        const char *info = sending
+            ? (view.notice ? view.notice : "Отправляю…")
+            : (result ? result : view.notice ? view.notice : "Ответьте в приложении");
+        lv_obj_t *status = line(ui->actions, info, &box_font_control, BOX_COLORS_MUTED, true);
+        lv_obj_align(status, LV_ALIGN_LEFT_MID, 0, 0);
     }
     nearic_request_ui_scroll(ui, y);
     update_jump(NULL);
@@ -781,7 +814,6 @@ static void handle_page(cJSON *page)
         if (((options || prior_options) && !cJSON_Compare(options, prior_options, true)) ||
             yes(q, "multiple") != yes(previous, "multiple")) {
             view.choices = 0;
-            view.restore_position = false;
             view.reset_scroll = true;
         }
         if (q && question_result(q)) {
@@ -816,6 +848,7 @@ static void handle_result(cJSON *result)
     }
     if (!strcmp(error, "too_large") && *view.get_id && !strcmp(view.get_id, id)) {
         if (view.recording || view.transcribing) nearic_voice_conversation_finish(true);
+        view.recording = view.transcribing = false;
         view.loaded = false;
         view.get_id[0] = 0;
         view.oversized = view.dirty = true;
@@ -908,6 +941,7 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
         render_overlay();
         view.dirty = view.reset_scroll = view.reset_sessions = false;
     }
+    sync_voice_bar_levels();
     if (foreground) mark_visible();
     return changed;
 }
