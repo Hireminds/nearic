@@ -140,10 +140,15 @@ static bool mock_voice_core_available = false;
 static bool mock_voice_spotter_available = false;
 static bool mock_hero_ready = false;
 static bool mock_hero_pending_dl = false;
+static bool mock_hero_has_deferred = false;
+static uint32_t mock_hero_ws_seq = 0;
+static bool mock_supersede_mid_download = false;
 static nearic_hero_desired_t mock_hero_desired;
 static unsigned hero_stream_downloads;
 static unsigned hero_stage_calls;
 static unsigned hero_ws_notifications;
+static unsigned hero_set_desired_calls;
+static unsigned hero_failed_status_calls;
 
 bool nearic_voice_core_available(void)
 {
@@ -200,10 +205,21 @@ esp_err_t nearic_https_stream_binary(const nearic_update_endpoint_t *endpoint, c
                                      size_t max_bytes, nearic_https_chunk_cb_t on_chunk, void *context,
                                      int *http_status)
 {
-    assert(endpoint != NULL && path != NULL && strcmp(path, "/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp") == 0);
+    assert(endpoint != NULL && path != NULL);
     assert(max_bytes == 512U && on_chunk != NULL);
     uint8_t chunk[512];
     memset(chunk, 0x5A, sizeof(chunk));
+    if (mock_supersede_mid_download) {
+        mock_supersede_mid_download = false;
+        ++mock_hero_ws_seq;
+        mock_hero_pending_dl = false;
+        const esp_err_t chunk_err = on_chunk(chunk, sizeof(chunk), context);
+        assert(chunk_err == ESP_ERR_INVALID_STATE);
+        ++hero_stream_downloads;
+        if (http_status != NULL) *http_status = 200;
+        return chunk_err;
+    }
+    assert(strcmp(path, "/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp") == 0);
     assert(on_chunk(chunk, sizeof(chunk), context) == ESP_OK);
     ++hero_stream_downloads;
     if (http_status != NULL) *http_status = 200;
@@ -211,11 +227,14 @@ esp_err_t nearic_https_stream_binary(const nearic_update_endpoint_t *endpoint, c
 }
 
 bool nearic_hero_runtime_ready(void) { return mock_hero_ready; }
+uint32_t nearic_hero_runtime_ws_seq(void) { return mock_hero_ws_seq; }
+bool nearic_hero_runtime_has_deferred(void) { return mock_hero_has_deferred; }
 void nearic_hero_runtime_set_desired(const nearic_hero_desired_t *desired, bool voice_busy)
 {
     assert(desired != NULL && desired->present && !voice_busy);
     mock_hero_desired = *desired;
     mock_hero_pending_dl = true;
+    ++hero_set_desired_calls;
 }
 bool nearic_hero_runtime_has_pending_work(void) { return mock_hero_pending_dl; }
 bool nearic_hero_runtime_process_pending(bool voice_busy, nearic_hero_desired_t *out_desired)
@@ -230,7 +249,10 @@ bool nearic_hero_runtime_process_pending(bool voice_busy, nearic_hero_desired_t 
 }
 void nearic_hero_runtime_set_status(nearic_hero_sync_status_t status, const char *error_code)
 {
-    (void)status; (void)error_code;
+    (void)error_code;
+    if (status == NEARIC_HERO_SYNC_FAILED) {
+        ++hero_failed_status_calls;
+    }
 }
 esp_err_t nearic_hero_runtime_stage_downloaded(const nearic_hero_desired_t *desired,
                                                const uint8_t *bytes,
@@ -244,6 +266,17 @@ esp_err_t nearic_hero_runtime_stage_downloaded(const nearic_hero_desired_t *desi
     ++hero_stage_calls;
     if (out_activated_now != NULL) *out_activated_now = false;
     return ESP_OK;
+}
+esp_err_t nearic_hero_runtime_stage_downloaded_if_current(const nearic_hero_desired_t *desired,
+                                                          const uint8_t *bytes,
+                                                          size_t len,
+                                                          uint32_t expected_ws_seq,
+                                                          bool *out_activated_now)
+{
+    if (expected_ws_seq != mock_hero_ws_seq) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return nearic_hero_runtime_stage_downloaded(desired, bytes, len, true, out_activated_now);
 }
 bool nearic_hero_runtime_get_report(nearic_hero_active_report_t *out_report)
 {
@@ -285,7 +318,7 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
                strcmp(input->capabilities[6], "hero_pack_v1") == 0);
         assert(strcmp(input->voice_init_status->state, "spotter_degraded") == 0);
         assert(input->active_hero != NULL && strcmp(input->active_hero->hero_id, "explorer") == 0);
-    } else if (sync_calls == 7 || sync_calls == 8) {
+    } else if (sync_calls == 7 || sync_calls == 8 || sync_calls == 9) {
         assert(input->capability_count == 6 && strcmp(input->capabilities[5], "hero_pack_v1") == 0);
         assert(input->active_hero != NULL && strcmp(input->active_hero->hero_id, "explorer") == 0);
     } else {
@@ -410,18 +443,42 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         }
         assert(!nearic_service_runtime_begin_setup());
         ota->staged = false;
+        /* Simulate a newer WSS hero.assign arriving mid-sync: stale sync desiredHero must be ignored. */
+        ++mock_hero_ws_seq;
+        output->desired_hero.present = true;
+        strcpy(output->desired_hero.hero_id, "explorer");
+        strcpy(output->desired_hero.version, "1.0.0");
+        output->desired_hero.size_bytes = 512U;
+        strcpy(output->desired_hero.download_path, "/device/v1/assets/hero_pack/explorer/1.0.0.nhp");
         second_uptime_ms = now / 1000;
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-2\",\"bindingId\":\"b\"}}");
         break;
     case 9:
-        /* Once OTA staging clears, the pending hero downloads and stages cleanly. */
+        /* Stale sync desiredHero from case 8 was skipped; gyrobot downloaded and staged cleanly. */
+        assert(hero_set_desired_calls == 1);
         assert(hero_stream_downloads == 1 && hero_stage_calls == 1 && hero_ws_notifications >= 1);
-        mock_hero_ready = false;
+        assert(hero_failed_status_calls == 0);
         assert(second_uptime_ms > first_uptime_ms);
         // The voice connection resumes once no image waits for activation.
         assert(configure_calls == configure_before_staged + 1);
         expect_result(input->operation_result, "op-2", "b", second_uptime_ms);
+        /* Queue a hero download that gets superseded mid-stream by a newer WSS hero.assign:
+         * on_hero_chunk must abort cleanly without staging or marking FAILED. */
+        mock_hero_desired.present = true;
+        strcpy(mock_hero_desired.hero_id, "sberkot");
+        strcpy(mock_hero_desired.version, "1.0.0");
+        mock_hero_desired.size_bytes = 512U;
+        strcpy(mock_hero_desired.download_path, "/device/v1/assets/hero_pack/sberkot/1.0.0.nhp");
+        mock_hero_pending_dl = true;
+        mock_supersede_mid_download = true;
+        output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
+            "\"acknowledgedOperationId\":\"op-2\"}");
+        break;
+    case 10:
+        assert(hero_stream_downloads == 2 && hero_stage_calls == 1 && hero_failed_status_calls == 0);
+        mock_hero_pending_dl = false;
+        mock_hero_ready = false;
         // Setup may take the link offline while the server rejects the grant.
         assert(nearic_service_runtime_begin_setup());
         nearic_join_status_t join;
@@ -479,17 +536,18 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay)
     case 7:
     case 8:
     case 9:
+    case 10:
         assert(sync_calls == waits - 1 && reachable && registration.phase == NEARIC_REGISTRATION_BOUND);
         break;
-    case 10:
-        assert(sync_calls == 9 && !reachable && registration.phase == NEARIC_REGISTRATION_WAITING);
+    case 11:
+        assert(sync_calls == 10 && !reachable && registration.phase == NEARIC_REGISTRATION_WAITING);
         nearic_service_runtime_set_online(true);
         assert(!nearic_service_runtime_get_registration(&registration, &join));
         assert(registration.phase == NEARIC_REGISTRATION_WAITING);
         break;
-    case 11:
+    case 12:
         assert(join.step == NEARIC_JOIN_DENIED && join.failed);
-        assert(sync_calls == 9 && clear_calls == 1 && delay == portMAX_DELAY);
+        assert(sync_calls == 10 && clear_calls == 1 && delay == portMAX_DELAY);
         assert(volume_snapshots == 2);
         assert(nearic_service_runtime_begin_setup());
         longjmp(finished, 1);

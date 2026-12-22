@@ -123,15 +123,41 @@ int main(void)
     assert(hello_json != NULL);
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hello_json, "type")), "voice.hello") == 0);
     const cJSON *caps = cJSON_GetObjectItem(hello_json, "capabilities");
-    assert(cJSON_GetArraySize(caps) == 7);
+    assert(cJSON_GetArraySize(caps) == 8);
     assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 4)), "local_wait_cues_v1"));
     assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 5)), "server_wait_cue_v1"));
     assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 6)), "conversations_v1"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(caps, 7)), "hero_pack_v1"));
     cJSON_Delete(hello_json);
     cJSON_free(hello);
     hello = nearic_voice_wire_encode_hello_ex(NULL, false, NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP, 65);
     assert(hello && strstr(hello, "server_wait_cue_v1") && strstr(hello, "local_wait_cues_v1"));
     assert(!strstr(hello, "wake_word_hotswap_tflite_v1") && strstr(hello, "conversations_v1"));
+    assert(strstr(hello, "hero_pack_v1"));
+    cJSON_free(hello);
+
+    nearic_hero_active_report_t hello_hero = {
+        .hero_id = "explorer",
+        .version = "1.0.0",
+        .sync_status = NEARIC_HERO_SYNC_SYNCED,
+    };
+    assert(nearic_hero_decode_sha256_hex(
+        "0fbe942fbe5104378ff45eeb1afc0271dd5257d10ca8d4e6314434601da80959", hello_hero.sha256));
+    hello = nearic_voice_wire_encode_hello_full(
+        &wake, true, false, NULL, NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP, 65);
+    assert(hello && !strstr(hello, "hero_pack_v1") && !strstr(hello, "activeHero"));
+    cJSON_free(hello);
+    hello = nearic_voice_wire_encode_hello_full(
+        &wake, true, true, &hello_hero, NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP, 65);
+    assert(hello != NULL);
+    hello_json = cJSON_Parse(hello);
+    assert(hello_json != NULL);
+    const cJSON *active_hero = cJSON_GetObjectItemCaseSensitive(hello_json, "activeHero");
+    assert(cJSON_IsObject(active_hero));
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_hero, "heroId")), "explorer") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_hero, "version")), "1.0.0") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(active_hero, "status")), "synced") == 0);
+    cJSON_Delete(hello_json);
     cJSON_free(hello);
 
     char *barge = nearic_voice_wire_encode_turn_start(
@@ -169,13 +195,20 @@ int main(void)
         "\"desiredWakeWord\":{\"wordId\":\"claw\",\"displayName\":\"Claw\",\"version\":\"1.0.0\","
         "\"sha256\":\"8d0fb56597345b77f8e5597371924eb4bd968be8cd3324320fe132d1decdfb3a\","
         "\"sizeBytes\":61440,\"downloadPath\":\"/device/v1/voice/wake-words/claw/1.0.0.tflite\","
-        "\"thresholdScaled\":82}}", &ev));
+        "\"thresholdScaled\":82},"
+        "\"desiredHero\":{\"heroId\":\"sberkot\",\"displayName\":\"Sberkot\",\"version\":\"1.0.0\","
+        "\"sha256\":\"d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca\","
+        "\"sizeBytes\":700000,\"isBuiltinFallback\":false,"
+        "\"downloadPath\":\"/device/v1/assets/hero_pack/sberkot/1.0.0.nhp\"}}", &ev));
     assert(ev.kind == NEARIC_VOICE_SERVER_READY);
     assert(ev.has_follow_up_window && ev.follow_up_window_ms == 3000);
     assert(ev.has_wait_cue_delay && ev.wait_cue_delay_ms == 350);
     assert(ev.desired_wake.present);
     assert(strcmp(ev.desired_wake.word_id, "claw") == 0);
     assert(ev.desired_wake.size_bytes == 61440);
+    assert(ev.desired_hero.present);
+    assert(strcmp(ev.desired_hero.hero_id, "sberkot") == 0);
+    assert(ev.desired_hero.size_bytes == 700000U);
 
     assert(nearic_voice_wire_parse_server_event(
         "{\"type\":\"voice.ready\",\"codec\":\"pcm_s16le_16k\",\"followUpWindowMs\":1500,"

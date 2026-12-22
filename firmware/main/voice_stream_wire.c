@@ -107,37 +107,52 @@ bool nearic_voice_wire_decode_frame(const uint8_t *raw,
     return true;
 }
 
-char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_wake,
-                                        bool spotter_available,
-                                        nearic_voice_activation_mode_t mode,
-                                        uint8_t volume_percent)
+static bool add_hero_report_fields(cJSON *obj, const nearic_hero_active_report_t *report)
+{
+    if (obj == NULL || report == NULL || !nearic_hero_valid_id(report->hero_id) ||
+        !nearic_hero_valid_version(report->version)) {
+        return false;
+    }
+    char sha_hex[65];
+    nearic_hero_encode_sha256_hex(report->sha256, sha_hex);
+    const bool err_ok = (report->error_code[0] != '\0' && nearic_hero_valid_error_code(report->error_code))
+        ? (cJSON_AddStringToObject(obj, "errorCode", report->error_code) != NULL)
+        : (cJSON_AddNullToObject(obj, "errorCode") != NULL);
+    return cJSON_AddStringToObject(obj, "heroId", report->hero_id) != NULL &&
+           cJSON_AddStringToObject(obj, "version", report->version) != NULL &&
+           cJSON_AddStringToObject(obj, "sha256", sha_hex) != NULL &&
+           cJSON_AddStringToObject(obj, "status", nearic_hero_sync_status_str(report->sync_status)) != NULL &&
+           err_ok;
+}
+
+char *nearic_voice_wire_encode_hello_full(const nearic_wake_word_model_t *active_wake,
+                                          bool spotter_available,
+                                          bool hero_available,
+                                          const nearic_hero_active_report_t *active_hero,
+                                          nearic_voice_activation_mode_t mode,
+                                          uint8_t volume_percent)
 {
     if (spotter_available && active_wake == NULL) {
         return NULL;
     }
-    static const char *const caps_full[] = {
-        "voice_duplex_v1",
-        "afe_aec_2mic_es7210",
-        "wake_word_hotswap_tflite_v1",
-        "barge_in_80ms",
-        "local_wait_cues_v1",
-        "server_wait_cue_v1",
-        "conversations_v1",
-    };
-    static const char *const caps_no_spotter[] = {
-        "voice_duplex_v1",
-        "afe_aec_2mic_es7210",
-        "barge_in_80ms",
-        "local_wait_cues_v1",
-        "server_wait_cue_v1",
-        "conversations_v1",
-    };
+    const char *caps[8];
+    int cap_count = 0;
+    caps[cap_count++] = "voice_duplex_v1";
+    caps[cap_count++] = "afe_aec_2mic_es7210";
+    if (spotter_available) {
+        caps[cap_count++] = "wake_word_hotswap_tflite_v1";
+    }
+    caps[cap_count++] = "barge_in_80ms";
+    caps[cap_count++] = "local_wait_cues_v1";
+    caps[cap_count++] = "server_wait_cue_v1";
+    caps[cap_count++] = "conversations_v1";
+    if (hero_available) {
+        caps[cap_count++] = "hero_pack_v1";
+    }
     static const char *const codecs[] = {"pcm_s16le_16k"};
 
     cJSON *root = cJSON_CreateObject();
-    cJSON *caps_arr = spotter_available
-        ? cJSON_CreateStringArray(caps_full, sizeof(caps_full) / sizeof(caps_full[0]))
-        : cJSON_CreateStringArray(caps_no_spotter, sizeof(caps_no_spotter) / sizeof(caps_no_spotter[0]));
+    cJSON *caps_arr = cJSON_CreateStringArray(caps, cap_count);
     cJSON *codecs_arr = cJSON_CreateStringArray(codecs, 1);
     if (root == NULL || caps_arr == NULL || codecs_arr == NULL) {
         cJSON_Delete(root);
@@ -171,10 +186,30 @@ char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_w
         cJSON_Delete(root);
         return NULL;
     }
+    if (hero_available && active_hero != NULL &&
+        nearic_hero_valid_id(active_hero->hero_id) &&
+        nearic_hero_valid_version(active_hero->version)) {
+        cJSON *hero = cJSON_CreateObject();
+        if (hero == NULL || !add_hero_report_fields(hero, active_hero) ||
+            !cJSON_AddItemToObject(root, "activeHero", hero)) {
+            cJSON_Delete(hero);
+            cJSON_Delete(root);
+            return NULL;
+        }
+    }
 
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return out;
+}
+
+char *nearic_voice_wire_encode_hello_ex(const nearic_wake_word_model_t *active_wake,
+                                        bool spotter_available,
+                                        nearic_voice_activation_mode_t mode,
+                                        uint8_t volume_percent)
+{
+    return nearic_voice_wire_encode_hello_full(
+        active_wake, spotter_available, true, NULL, mode, volume_percent);
 }
 
 char *nearic_voice_wire_encode_hello(const nearic_wake_word_model_t *active_wake,
@@ -520,21 +555,12 @@ char *nearic_voice_wire_encode_hero_status(const nearic_hero_active_report_t *re
         !nearic_hero_valid_version(report->version)) {
         return NULL;
     }
-    char sha_hex[65];
-    nearic_hero_encode_sha256_hex(report->sha256, sha_hex);
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
         return NULL;
     }
-    const bool err_ok = (report->error_code[0] != '\0' && nearic_hero_valid_error_code(report->error_code))
-        ? (cJSON_AddStringToObject(root, "errorCode", report->error_code) != NULL)
-        : (cJSON_AddNullToObject(root, "errorCode") != NULL);
     if (!cJSON_AddStringToObject(root, "type", "hero.status") ||
-        !cJSON_AddStringToObject(root, "heroId", report->hero_id) ||
-        !cJSON_AddStringToObject(root, "version", report->version) ||
-        !cJSON_AddStringToObject(root, "sha256", sha_hex) ||
-        !cJSON_AddStringToObject(root, "status", nearic_hero_sync_status_str(report->sync_status)) ||
-        !err_ok) {
+        !add_hero_report_fields(root, report)) {
         cJSON_Delete(root);
         return NULL;
     }
@@ -595,6 +621,7 @@ bool nearic_voice_wire_parse_server_event(const char *json_text,
         out_event->kind = NEARIC_VOICE_SERVER_READY;
         out_event->conversations = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "conversations"));
         parse_desired_wake(cJSON_GetObjectItemCaseSensitive(root, "desiredWakeWord"), &out_event->desired_wake);
+        parse_desired_hero(cJSON_GetObjectItemCaseSensitive(root, "desiredHero"), &out_event->desired_hero);
         const cJSON *sdt = cJSON_GetObjectItemCaseSensitive(root, "spotterDiagTtlSec");
         if (cJSON_IsNumber(sdt) && sdt->valuedouble > 0) {
             out_event->has_spotter_diag = true;

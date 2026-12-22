@@ -1,5 +1,6 @@
 #include "hero_store.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -634,6 +635,8 @@ esp_err_t nearic_hero_store_set_desired(nearic_hero_store_t *store,
         cached->last_used_seq = ++store->lru_clock;
         esp_err_t perr = persist_pack_to_flash(store, &cached->view, cached->data, cached->size);
         if (perr != ESP_OK && store->hal.slot_write != NULL) {
+            store->desired.present = false;
+            store->staged_pack = NULL;
             store->sync_status = NEARIC_HERO_SYNC_FAILED;
             set_error_code(store, "flash_error");
             return perr;
@@ -661,10 +664,13 @@ esp_err_t nearic_hero_store_set_desired(nearic_hero_store_t *store,
 
     /* Network download required. */
     if (desired->download_path[0] != '/') {
+        store->desired.present = false;
+        store->staged_pack = NULL;
         store->sync_status = NEARIC_HERO_SYNC_FAILED;
         set_error_code(store, "invalid_path");
         return ESP_ERR_INVALID_ARG;
     }
+    store->staged_pack = NULL;
     store->sync_status = NEARIC_HERO_SYNC_PENDING;
     store->error_code[0] = '\0';
     if (out_needs_download != NULL) {
@@ -754,6 +760,8 @@ bool nearic_hero_store_commit_staged(nearic_hero_store_t *store)
 
 static HERO_EXT_BSS_ATTR nearic_hero_store_t g_hero_store;
 static HERO_EXT_BSS_ATTR nearic_hero_desired_t g_deferred_desired;
+static atomic_uint g_ws_assign_seq;
+static atomic_bool g_has_deferred;
 #ifdef ESP_PLATFORM
 static SemaphoreHandle_t g_hero_lock;
 #endif
@@ -776,7 +784,7 @@ static void hero_lock_give(void)
 #endif
 }
 
-esp_err_t nearic_hero_runtime_init(void)
+esp_err_t nearic_hero_runtime_init_with_hal(const nearic_hero_store_hal_t *custom_hal)
 {
 #ifdef ESP_PLATFORM
     if (g_hero_lock == NULL) {
@@ -790,10 +798,25 @@ esp_err_t nearic_hero_runtime_init(void)
     esp_err_t err = ESP_OK;
     if (!g_hero_store.initialized) {
         /* Pure in-memory builtin setup during display init (before backlight on & nvs_flash_init). */
-        err = nearic_hero_store_init_builtin(&g_hero_store, NULL);
+        err = nearic_hero_store_init_builtin(&g_hero_store, custom_hal);
     }
     hero_lock_give();
     return err;
+}
+
+esp_err_t nearic_hero_runtime_init(void)
+{
+    return nearic_hero_runtime_init_with_hal(NULL);
+}
+
+void nearic_hero_runtime_deinit(void)
+{
+    hero_lock_take();
+    nearic_hero_store_deinit(&g_hero_store);
+    memset(&g_deferred_desired, 0, sizeof(g_deferred_desired));
+    atomic_store(&g_has_deferred, false);
+    atomic_store(&g_ws_assign_seq, 0U);
+    hero_lock_give();
 }
 
 void nearic_hero_runtime_load_persisted(void)
@@ -821,20 +844,81 @@ bool nearic_hero_runtime_ready(void)
     return ready;
 }
 
+uint32_t nearic_hero_runtime_ws_seq(void)
+{
+    return (uint32_t)atomic_load(&g_ws_assign_seq);
+}
+
+bool nearic_hero_runtime_has_deferred(void)
+{
+    return atomic_load(&g_has_deferred);
+}
+
+static void set_desired_runtime_locked(const nearic_hero_desired_t *desired,
+                                       bool voice_busy,
+                                       bool *out_report_now)
+{
+    if (out_report_now != NULL) {
+        *out_report_now = false;
+    }
+    if (!g_hero_store.initialized || desired == NULL || !desired->present) {
+        return;
+    }
+    /* Already active with matching ID and SHA-256: confirm immediately even during a voice turn. */
+    if (pack_matches(g_hero_store.active_pack, desired->hero_id, desired->sha256)) {
+        g_deferred_desired.present = false;
+        atomic_store(&g_has_deferred, false);
+        g_hero_store.desired.present = false;
+        g_hero_store.staged_pack = NULL;
+        g_hero_store.sync_status = NEARIC_HERO_SYNC_SYNCED;
+        g_hero_store.error_code[0] = '\0';
+        if (out_report_now != NULL) {
+            *out_report_now = true;
+        }
+        return;
+    }
+    if (voice_busy) {
+        if (pack_matches(g_hero_store.staged_pack, desired->hero_id, desired->sha256)) {
+            g_deferred_desired.present = false;
+            atomic_store(&g_has_deferred, false);
+            g_hero_store.desired.present = false;
+            return;
+        }
+        /* Never erase SPI Flash during an active voice turn; defer until idle. */
+        g_deferred_desired = *desired;
+        atomic_store(&g_has_deferred, true);
+        g_hero_store.desired.present = false;
+        g_hero_store.staged_pack = NULL;
+        g_hero_store.sync_status = NEARIC_HERO_SYNC_PENDING;
+        g_hero_store.error_code[0] = '\0';
+        return;
+    }
+    g_deferred_desired.present = false;
+    atomic_store(&g_has_deferred, false);
+    /* Always stage for LVGL render thread so LVGL objects are only updated on the UI thread. */
+    bool needs_dl = false;
+    const esp_err_t err = nearic_hero_store_set_desired(&g_hero_store, desired, true, &needs_dl);
+    if (out_report_now != NULL && (err != ESP_OK || (!needs_dl && g_hero_store.staged_pack == NULL))) {
+        *out_report_now = true;
+    }
+}
+
 void nearic_hero_runtime_set_desired(const nearic_hero_desired_t *desired, bool voice_busy)
 {
     hero_lock_take();
-    if (g_hero_store.initialized && desired != NULL && desired->present) {
-        if (voice_busy) {
-            /* Never erase SPI Flash during an active voice turn; defer until idle. */
-            g_deferred_desired = *desired;
-        } else {
-            g_deferred_desired.present = false;
-            /* Always stage for LVGL render thread so LVGL objects are only updated on the UI thread. */
-            bool needs_dl = false;
-            (void)nearic_hero_store_set_desired(&g_hero_store, desired, true, &needs_dl);
-        }
+    set_desired_runtime_locked(desired, voice_busy, NULL);
+    hero_lock_give();
+}
+
+void nearic_hero_runtime_set_desired_ws(const nearic_hero_desired_t *desired,
+                                        bool voice_busy,
+                                        bool *out_report_now)
+{
+    hero_lock_take();
+    if (desired != NULL && desired->present) {
+        atomic_fetch_add(&g_ws_assign_seq, 1U);
     }
+    set_desired_runtime_locked(desired, voice_busy, out_report_now);
     hero_lock_give();
 }
 
@@ -857,6 +941,7 @@ bool nearic_hero_runtime_process_pending(bool voice_busy, nearic_hero_desired_t 
         if (!voice_busy && g_deferred_desired.present) {
             nearic_hero_desired_t pending = g_deferred_desired;
             g_deferred_desired.present = false;
+            atomic_store(&g_has_deferred, false);
             bool dl = false;
             (void)nearic_hero_store_set_desired(&g_hero_store, &pending, true, &dl);
         }
@@ -895,6 +980,22 @@ esp_err_t nearic_hero_runtime_stage_downloaded(const nearic_hero_desired_t *desi
     hero_lock_take();
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (g_hero_store.initialized) {
+        /* Always stage for LVGL thread commit when idle; never mutate LVGL off-thread. */
+        err = nearic_hero_store_stage_downloaded(&g_hero_store, desired, bytes, len, true, out_activated_now);
+    }
+    hero_lock_give();
+    return err;
+}
+
+esp_err_t nearic_hero_runtime_stage_downloaded_if_current(const nearic_hero_desired_t *desired,
+                                                          const uint8_t *bytes,
+                                                          size_t len,
+                                                          uint32_t expected_ws_seq,
+                                                          bool *out_activated_now)
+{
+    hero_lock_take();
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (g_hero_store.initialized && (uint32_t)atomic_load(&g_ws_assign_seq) == expected_ws_seq) {
         /* Always stage for LVGL thread commit when idle; never mutate LVGL off-thread. */
         err = nearic_hero_store_stage_downloaded(&g_hero_store, desired, bytes, len, true, out_activated_now);
     }

@@ -236,6 +236,22 @@ void nearic_hero_player_set_state(nearic_demo_mode_t mode, bool audio_playing)
     }
 }
 
+void nearic_hero_player_commit_pending(void)
+{
+    if (!initialized || nearic_voice_presence_ota_locked()) {
+        return;
+    }
+    uint32_t gen = 0U;
+    bool switched = false;
+    const nearic_hero_pack_view_t *pack = nearic_hero_runtime_acquire_for_render(true, &gen, &switched);
+    if (pack != NULL) {
+        nearic_hero_runtime_release_render();
+        if (switched) {
+            notify_hero_switched();
+        }
+    }
+}
+
 void nearic_hero_player_tick(void)
 {
     if (!initialized) {

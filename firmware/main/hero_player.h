@@ -13,3 +13,6 @@ void nearic_hero_player_set_state(nearic_demo_mode_t mode, bool audio_playing);
 
 // Advance animation frames on schedule; call from an LVGL timer (~33-40 ms).
 void nearic_hero_player_tick(void);
+
+// Commit a staged hero pack on the LVGL thread while the hero stage is hidden.
+void nearic_hero_player_commit_pending(void);
