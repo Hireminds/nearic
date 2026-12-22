@@ -73,8 +73,22 @@ static jmp_buf idle;
 static bool notified, tx_notified, fail_psram, hw_muted = true;
 static unsigned boot_count, turn_end_count, barge_in_diag_count, spotter_attempt_count, tx_psram_attempts, tx_internal_attempts, bin_sent_count;
 static uint32_t last_diag_spotter_drops;
-static unsigned hero_assign_count, hero_status_sent_count, service_wake_count;
+static unsigned hero_assign_count, hero_status_sent_count, service_wake_count, hello_sent_count;
 static char last_assigned_hero[32];
+static bool last_hero_voice_busy;
+static bool stub_hero_ready = true;
+static bool stub_hero_has_deferred;
+static bool stub_hero_report_now;
+static uint32_t stub_hero_ws_seq;
+static nearic_hero_active_report_t stub_hero_report = {
+    .hero_id = "explorer",
+    .version = "1.0.0",
+    .sync_status = NEARIC_HERO_SYNC_SYNCED,
+};
+static char last_hero_status_id[32];
+static char last_hero_status_state[24];
+static bool last_hello_has_hero_cap;
+static char last_hello_active_hero[32];
 static unsigned turn_start_count;
 static bool last_turn_start_has_interrupted;
 static uint32_t last_interrupted_stream, last_interrupted_ms;
@@ -294,9 +308,31 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "playedMs")) == 40);
         ++lead_ins_finished;
     }
+    if (!strcmp(type, "voice.hello")) {
+        ++hello_sent_count;
+        last_hello_has_hero_cap = false;
+        last_hello_active_hero[0] = '\0';
+        const cJSON *caps = cJSON_GetObjectItem(message, "capabilities");
+        if (cJSON_IsArray(caps)) {
+            const cJSON *cap = NULL;
+            cJSON_ArrayForEach(cap, caps) {
+                if (cJSON_IsString(cap) && !strcmp(cap->valuestring, "hero_pack_v1")) {
+                    last_hello_has_hero_cap = true;
+                }
+            }
+        }
+        const cJSON *ah = cJSON_GetObjectItem(message, "activeHero");
+        if (cJSON_IsObject(ah)) {
+            const char *hid = cJSON_GetStringValue(cJSON_GetObjectItem(ah, "heroId"));
+            if (hid != NULL) strncpy(last_hello_active_hero, hid, sizeof(last_hello_active_hero) - 1U);
+        }
+    }
     if (!strcmp(type, "hero.status")) {
-        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "heroId")), "gyrobot") == 0);
-        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "status")), "synced") == 0);
+        const char *hid = cJSON_GetStringValue(cJSON_GetObjectItem(message, "heroId"));
+        const char *st = cJSON_GetStringValue(cJSON_GetObjectItem(message, "status"));
+        assert(hid != NULL && st != NULL);
+        strncpy(last_hero_status_id, hid, sizeof(last_hero_status_id) - 1U);
+        strncpy(last_hero_status_state, st, sizeof(last_hero_status_state) - 1U);
         ++hero_status_sent_count;
     }
     if (!strcmp(type, "voice.turn.start")) {
@@ -321,12 +357,45 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
     cJSON_Delete(message);
     return len;
 }
+bool nearic_hero_runtime_ready(void)
+{
+    return stub_hero_ready;
+}
+uint32_t nearic_hero_runtime_ws_seq(void)
+{
+    return stub_hero_ws_seq;
+}
+bool nearic_hero_runtime_has_deferred(void)
+{
+    return stub_hero_has_deferred;
+}
+bool nearic_hero_runtime_get_report(nearic_hero_active_report_t *out_report)
+{
+    if (!stub_hero_ready || out_report == NULL) {
+        return false;
+    }
+    *out_report = stub_hero_report;
+    return true;
+}
 void nearic_hero_runtime_set_desired(const nearic_hero_desired_t *desired, bool voice_busy)
 {
-    (void)voice_busy;
     assert(desired != NULL && desired->present);
     strncpy(last_assigned_hero, desired->hero_id, sizeof(last_assigned_hero) - 1);
+    last_hero_voice_busy = voice_busy;
     ++hero_assign_count;
+}
+void nearic_hero_runtime_set_desired_ws(const nearic_hero_desired_t *desired,
+                                        bool voice_busy,
+                                        bool *out_report_now)
+{
+    assert(desired != NULL && desired->present);
+    strncpy(last_assigned_hero, desired->hero_id, sizeof(last_assigned_hero) - 1);
+    last_hero_voice_busy = voice_busy;
+    ++stub_hero_ws_seq;
+    ++hero_assign_count;
+    if (out_report_now != NULL) {
+        *out_report_now = stub_hero_report_now;
+    }
 }
 void nearic_service_runtime_wake(void)
 {
@@ -960,6 +1029,58 @@ static void test_conversations(const int16_t speech[320])
     assert(!nearic_voice_conversation_dictate(epoch, &question));
 }
 
+static void test_hero_sync_ws(void)
+{
+    const unsigned hellos_before = hello_sent_count;
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+    tick();
+    assert(hello_sent_count == hellos_before + 1);
+    assert(last_hello_has_hero_cap && strcmp(last_hello_active_hero, "explorer") == 0);
+
+    /* voice.ready carrying desiredHero routes directly to hero_store and wakes service_runtime. */
+    const unsigned assigns_before = hero_assign_count;
+    const unsigned wakes_before = service_wake_count;
+    const unsigned statuses_before = hero_status_sent_count;
+    stub_hero_report_now = true;
+    json("{\"type\":\"voice.ready\",\"desiredHero\":{\"heroId\":\"sberkot\",\"displayName\":\"Sberkot\","
+         "\"version\":\"1.0.0\","
+         "\"sha256\":\"d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca\","
+         "\"sizeBytes\":700000,\"isBuiltinFallback\":false,"
+         "\"downloadPath\":\"/device/v1/assets/hero_pack/sberkot/1.0.0.nhp\"}}");
+    assert(hero_assign_count == assigns_before + 1 && service_wake_count == wakes_before + 1);
+    assert(strcmp(last_assigned_hero, "sberkot") == 0 && !last_hero_voice_busy);
+    tick();
+    /* Immediate hero.status confirmation sent when report_now is set. */
+    assert(hero_status_sent_count == statuses_before + 1);
+    assert(strcmp(last_hero_status_id, "explorer") == 0 && strcmp(last_hero_status_state, "synced") == 0);
+    stub_hero_report_now = false;
+
+    /* Deferred hero.assign during an active turn wakes service_runtime once when the turn finishes. */
+    json("{\"type\":\"voice.turn.document_work\",\"turnId\":\"turn-hero-defer\"}");
+    assert(nearic_voice_presence_ota_locked());
+    stub_hero_has_deferred = true;
+    json("{\"type\":\"hero.assign\",\"desiredHero\":{\"heroId\":\"gyrobot\",\"displayName\":\"Gyrobot\","
+         "\"version\":\"1.0.0\","
+         "\"sha256\":\"d67915c8a5edd836f20dd4d272a6dd1fc0352ce7f7d2681aae280d0712d37bca\","
+         "\"sizeBytes\":681454,\"isBuiltinFallback\":false,"
+         "\"downloadPath\":\"/device/v1/assets/hero_pack/gyrobot/1.0.0.nhp\"}}");
+    assert(last_hero_voice_busy && service_wake_count == wakes_before + 2);
+    tick();
+    assert(service_wake_count == wakes_before + 2);
+
+    json("{\"type\":\"voice.turn.cancelled\",\"turnId\":\"turn-hero-defer\"}");
+    assert(!nearic_voice_presence_ota_locked());
+    tick();
+    assert(service_wake_count == wakes_before + 3);
+    /* Calling tick() again while deferred work is still in flight must not spam wakes. */
+    tick();
+    assert(service_wake_count == wakes_before + 3);
+    stub_hero_has_deferred = false;
+
+    ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+    drain();
+}
+
 static void test_websocket_recovery(void)
 {
     /* A rapid offline/online transition may happen between two control ticks. */
@@ -1489,12 +1610,14 @@ int main(int argc, char **argv)
     nearic_voice_stream_client_notify_hero_status(&hero_rep);
     tick();
     assert(hero_status_sent_count == 1);
+    assert(strcmp(last_hero_status_id, "gyrobot") == 0 && strcmp(last_hero_status_state, "synced") == 0);
 
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
     assert(state() == NEARIC_PRESENCE_OFFLINE);
     drain();
     assert(cue_samples == 1600 && output[1600] == 0x606);
     test_conversations(double_talk);
+    test_hero_sync_ws();
     test_websocket_recovery();
     return 0;
 }

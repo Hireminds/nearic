@@ -307,6 +307,62 @@ int main(void)
     assert(hw.nvs_loads == loads_before + 1U);
 
     nearic_hero_store_deinit(&store);
+
+    /* 11. Runtime wrappers: WSS sequence tracking, immediate confirm, voice-busy defer, and stale download rejection. */
+    memset(&hw, 0, sizeof(hw));
+    assert(nearic_hero_runtime_init_with_hal(&hal) == ESP_OK);
+    assert(nearic_hero_runtime_ready());
+    assert(nearic_hero_runtime_ws_seq() == 0U);
+    assert(!nearic_hero_runtime_has_deferred());
+
+    /* Already active built-in explorer confirms immediately even when voice_busy=true. */
+    bool report_now = false;
+    nearic_hero_runtime_set_desired_ws(&d_explorer, true, &report_now);
+    assert(nearic_hero_runtime_ws_seq() == 1U);
+    assert(report_now);
+    assert(!nearic_hero_runtime_has_deferred());
+    assert(nearic_hero_runtime_get_report(&rep));
+    assert(strcmp(rep.hero_id, "explorer") == 0 && rep.sync_status == NEARIC_HERO_SYNC_SYNCED);
+
+    /* Assigning gyrobot during an active voice turn defers with PENDING and sets has_deferred. */
+    report_now = true;
+    nearic_hero_runtime_set_desired_ws(&d_gyro, true, &report_now);
+    const uint32_t gyro_seq = nearic_hero_runtime_ws_seq();
+    assert(gyro_seq == 2U);
+    assert(!report_now);
+    assert(nearic_hero_runtime_has_deferred());
+    assert(nearic_hero_runtime_has_pending_work());
+    assert(nearic_hero_runtime_get_report(&rep) && rep.sync_status == NEARIC_HERO_SYNC_PENDING);
+
+    /* Once voice becomes idle, process_pending promotes deferred gyrobot into a download job. */
+    nearic_hero_desired_t dl_job = {0};
+    assert(nearic_hero_runtime_process_pending(false, &dl_job));
+    assert(!nearic_hero_runtime_has_deferred());
+    assert(strcmp(dl_job.hero_id, "gyrobot") == 0);
+
+    /* Superseding with sberkot bumps ws_seq so staging stale gyrobot is rejected cleanly. */
+    size_t sber_len = 0;
+    uint8_t sber_sha[NEARIC_HERO_SHA256_BYTES];
+    uint8_t *sber_bytes = make_pack("sberkot", "1.0.0", 0x77, &sber_len, sber_sha);
+    const nearic_hero_desired_t d_sber = make_desired("sberkot", "1.0.0", sber_sha, sber_len, false);
+    nearic_hero_runtime_set_desired_ws(&d_sber, false, &report_now);
+    const uint32_t sber_seq = nearic_hero_runtime_ws_seq();
+    assert(sber_seq == 3U && !report_now);
+    assert(nearic_hero_runtime_stage_downloaded_if_current(&dl_job, gyro_bytes, gyro_len, gyro_seq, NULL)
+           == ESP_ERR_INVALID_STATE);
+
+    /* Staging sberkot with current ws_seq succeeds, and acquire_for_render commits it. */
+    assert(nearic_hero_runtime_stage_downloaded_if_current(&d_sber, sber_bytes, sber_len, sber_seq, NULL) == ESP_OK);
+    bool switched = false;
+    uint32_t gen = 0U;
+    const nearic_hero_pack_view_t *active = nearic_hero_runtime_acquire_for_render(true, &gen, &switched);
+    assert(active != NULL && switched && strcmp(active->hero_id, "sberkot") == 0);
+    nearic_hero_runtime_release_render();
+    assert(nearic_hero_runtime_get_report(&rep));
+    assert(strcmp(rep.hero_id, "sberkot") == 0 && rep.sync_status == NEARIC_HERO_SYNC_SYNCED);
+
+    nearic_hero_runtime_deinit();
+    free(sber_bytes);
     free(gyro_bytes);
     return 0;
 }

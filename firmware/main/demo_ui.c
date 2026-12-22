@@ -1495,6 +1495,8 @@ static void ui_tick(lv_timer_t *timer)
     if (!settings_fully_covering && !nearic_conversation_ui_visible() &&
         ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
         nearic_hero_player_tick();
+    } else {
+        nearic_hero_player_commit_pending();
     }
     update_clock();
 

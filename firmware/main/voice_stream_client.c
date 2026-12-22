@@ -1109,12 +1109,6 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         }
     }
 
-    if (ev.desired_hero.present) {
-        fx->has_desired_hero = true;
-        fx->hero_voice_busy = g_presence.ota_locked;
-        fx->desired_hero = ev.desired_hero;
-    }
-
     if (dictation.question[0]) {
         if (ev.kind == NEARIC_VOICE_SERVER_PLAYBACK_START || ev.kind == NEARIC_VOICE_SERVER_TURN_DOCUMENT_WORK ||
             ev.kind == NEARIC_VOICE_SERVER_TURN_WAIT_CUE) return;
@@ -1135,6 +1129,18 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
         }
         inbox.supported = ev.conversations;
         inbox.changed = true;
+        if (ev.desired_hero.present) {
+            fx->has_desired_hero = true;
+            fx->hero_voice_busy = g_presence.ota_locked;
+            fx->desired_hero = ev.desired_hero;
+        }
+        break;
+    case NEARIC_VOICE_SERVER_HERO_ASSIGN:
+        if (ev.desired_hero.present) {
+            fx->has_desired_hero = true;
+            fx->hero_voice_busy = g_presence.ota_locked;
+            fx->desired_hero = ev.desired_hero;
+        }
         break;
     case NEARIC_VOICE_SERVER_TURN_EOU:
         if (g_soft_barge.active && g_presence.state == NEARIC_PRESENCE_SPEAK) {
@@ -1329,7 +1335,14 @@ static void apply_server_json_effects(const server_json_effects_t *fx)
         nearic_audio_player_play_chime(NEARIC_CHIME_ALERT);
     }
     if (fx->has_desired_hero) {
-        nearic_hero_runtime_set_desired(&fx->desired_hero, fx->hero_voice_busy);
+        bool report_now = false;
+        nearic_hero_runtime_set_desired_ws(&fx->desired_hero, fx->hero_voice_busy, &report_now);
+        if (report_now) {
+            nearic_hero_active_report_t report = {0};
+            if (nearic_hero_runtime_get_report(&report)) {
+                nearic_voice_stream_client_notify_hero_status(&report);
+            }
+        }
         nearic_service_runtime_wake();
     }
 }
@@ -1467,6 +1480,15 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         return;
     }
 
+    /* Snapshot hero state outside voice_lock so SPI flash work in hero_store never stalls Core 1 audio. */
+    bool hero_ready = false;
+    bool has_hero = false;
+    nearic_hero_active_report_t active_hero = {0};
+    if (event_id == WEBSOCKET_EVENT_CONNECTED) {
+        hero_ready = nearic_hero_runtime_ready();
+        has_hero = hero_ready && nearic_hero_runtime_get_report(&active_hero);
+    }
+
     xSemaphoreTake(voice_lock, portMAX_DELAY);
     if (!ws_should_connect || ws_recreate_needed || ws_client == NULL ||
         (data != NULL && data->client != NULL && data->client != ws_client)) {
@@ -1495,8 +1517,13 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         if (has_spotter) {
             nearic_wake_word_store_get_active(&g_store, &active_wake);
         }
-        char *hello = nearic_voice_wire_encode_hello_ex(
-            has_spotter ? &active_wake : NULL, has_spotter, g_presence.activation_mode, nearic_audio_volume_level());
+        char *hello = nearic_voice_wire_encode_hello_full(
+            has_spotter ? &active_wake : NULL,
+            has_spotter,
+            hero_ready,
+            has_hero ? &active_hero : NULL,
+            g_presence.activation_mode,
+            nearic_audio_volume_level());
         turn_active = false;
         enqueue_tx_json_owned(hello);
         const nearic_audio_duplex_metadata_t meta = nearic_audio_duplex_get_metadata();
@@ -1891,6 +1918,9 @@ static void manage_ws_lifecycle(void)
     xSemaphoreGive(ws_lifecycle_lock);
 }
 
+static bool hero_deferred_woken;
+static uint32_t hero_deferred_woken_seq;
+
 static void voice_control_worker(void *arg)
 {
     (void)arg;
@@ -1982,9 +2012,24 @@ static void voice_control_worker(void *arg)
             }
         }
 
+        const bool cur_ota_locked = g_presence.ota_locked;
         xSemaphoreGive(voice_lock);
 
         try_activate_staged_wake_word();
+        if (!cur_ota_locked) {
+            if (nearic_hero_runtime_has_deferred()) {
+                const uint32_t cur_seq = nearic_hero_runtime_ws_seq();
+                if (!hero_deferred_woken || cur_seq != hero_deferred_woken_seq) {
+                    hero_deferred_woken = true;
+                    hero_deferred_woken_seq = cur_seq;
+                    nearic_service_runtime_wake();
+                }
+            } else {
+                hero_deferred_woken = false;
+            }
+        } else {
+            hero_deferred_woken = false;
+        }
 
         if (restore_duck) {
             nearic_audio_player_set_duck_gain(NEARIC_VOICE_DUCK_GAIN_FULL);

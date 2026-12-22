@@ -98,9 +98,16 @@ bool nearic_hero_store_commit_staged(nearic_hero_store_t *store);
 
 /* Global thread-safe runtime wrappers used by hero_player, service_runtime, and voice_stream_client. */
 esp_err_t nearic_hero_runtime_init(void);
+esp_err_t nearic_hero_runtime_init_with_hal(const nearic_hero_store_hal_t *custom_hal);
+void nearic_hero_runtime_deinit(void);
 void nearic_hero_runtime_load_persisted(void);
 bool nearic_hero_runtime_ready(void);
+uint32_t nearic_hero_runtime_ws_seq(void);
+bool nearic_hero_runtime_has_deferred(void);
 void nearic_hero_runtime_set_desired(const nearic_hero_desired_t *desired, bool voice_busy);
+void nearic_hero_runtime_set_desired_ws(const nearic_hero_desired_t *desired,
+                                        bool voice_busy,
+                                        bool *out_report_now);
 bool nearic_hero_runtime_has_pending_work(void);
 bool nearic_hero_runtime_process_pending(bool voice_busy, nearic_hero_desired_t *out_desired);
 bool nearic_hero_runtime_peek_download(nearic_hero_desired_t *out_desired);
@@ -110,6 +117,11 @@ esp_err_t nearic_hero_runtime_stage_downloaded(const nearic_hero_desired_t *desi
                                                size_t len,
                                                bool voice_busy,
                                                bool *out_activated_now);
+esp_err_t nearic_hero_runtime_stage_downloaded_if_current(const nearic_hero_desired_t *desired,
+                                                          const uint8_t *bytes,
+                                                          size_t len,
+                                                          uint32_t expected_ws_seq,
+                                                          bool *out_activated_now);
 bool nearic_hero_runtime_get_report(nearic_hero_active_report_t *out_report);
 /* Acquires the runtime lock ONLY when returning non-NULL. Call release_render() iff return != NULL. */
 const nearic_hero_pack_view_t *nearic_hero_runtime_acquire_for_render(bool allow_commit,

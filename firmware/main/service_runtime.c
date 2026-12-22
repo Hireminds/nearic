@@ -198,13 +198,15 @@ typedef struct {
     size_t cap;
     size_t len;
     uint32_t generation;
+    uint32_t assign_seq;
 } hero_download_buf_t;
 
 static esp_err_t on_hero_chunk(const uint8_t *data, size_t len, void *context)
 {
     hero_download_buf_t *dl = context;
     const service_link_t link = read_link();
-    if (!link.online || link.generation != dl->generation || nearic_voice_presence_ota_locked()) {
+    if (!link.online || link.generation != dl->generation || nearic_voice_presence_ota_locked() ||
+        nearic_hero_runtime_ws_seq() != dl->assign_seq) {
         return ESP_ERR_INVALID_STATE;
     }
     if (len > dl->cap - dl->len) {
@@ -234,8 +236,13 @@ static bool try_download_pending_hero(const nearic_update_endpoint_t *endpoint,
         endpoint == NULL || endpoint->access_token == NULL) {
         return false;
     }
+    const uint32_t seq_before = nearic_hero_runtime_ws_seq();
+    const bool had_deferred = nearic_hero_runtime_has_deferred();
     nearic_hero_desired_t job = {0};
     if (!nearic_hero_runtime_process_pending(false, &job)) {
+        if (had_deferred && !nearic_hero_runtime_has_pending_work()) {
+            push_hero_status_ws();
+        }
         return false;
     }
     char sha_hex[65];
@@ -251,12 +258,22 @@ static bool try_download_pending_hero(const nearic_update_endpoint_t *endpoint,
     if (*next_dl_us > now_us) {
         return false;
     }
+    if (nearic_hero_runtime_ws_seq() != seq_before) {
+        *next_dl_us = 0;
+        *backoff_ms = HERO_DOWNLOAD_RETRY_MIN_MS;
+        return true;
+    }
 
     nearic_hero_runtime_set_status(NEARIC_HERO_SYNC_DOWNLOADING, NULL);
     push_hero_status_ws();
 
     uint8_t *buf = heap_caps_malloc(job.size_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (buf == NULL) {
+        if (nearic_hero_runtime_ws_seq() != seq_before) {
+            *next_dl_us = 0;
+            *backoff_ms = HERO_DOWNLOAD_RETRY_MIN_MS;
+            return true;
+        }
         nearic_hero_runtime_set_status(NEARIC_HERO_SYNC_FAILED, "oom");
         push_hero_status_ws();
         *next_dl_us = esp_timer_get_time() + (int64_t)(*backoff_ms) * INT64_C(1000);
@@ -274,26 +291,39 @@ static bool try_download_pending_hero(const nearic_update_endpoint_t *endpoint,
         .cap = job.size_bytes,
         .len = 0,
         .generation = generation,
+        .assign_seq = seq_before,
     };
     int http_status = 0;
     const esp_err_t dl_err = nearic_https_stream_binary(
         endpoint, job.download_path, job.size_bytes, on_hero_chunk, &dl, &http_status);
+    bool superseded = nearic_hero_runtime_ws_seq() != seq_before;
     esp_err_t stage_err = ESP_FAIL;
-    if (dl_err == ESP_OK && http_status == 200 && dl.len == job.size_bytes) {
-        stage_err = nearic_hero_runtime_stage_downloaded(&job, buf, dl.len, true, NULL);
-    } else {
-        if (dl_err == ESP_ERR_INVALID_STATE) {
-            nearic_hero_runtime_set_status(NEARIC_HERO_SYNC_PENDING, NULL);
+    if (!superseded) {
+        if (dl_err == ESP_OK && http_status == 200 && dl.len == job.size_bytes) {
+            stage_err = nearic_hero_runtime_stage_downloaded_if_current(&job, buf, dl.len, seq_before, NULL);
+            if (stage_err == ESP_ERR_INVALID_STATE && nearic_hero_runtime_ws_seq() != seq_before) {
+                superseded = true;
+            }
         } else {
-            const char *err_code = http_status >= 400 ? "http_error" : "download_failed";
-            nearic_hero_runtime_set_status(NEARIC_HERO_SYNC_FAILED, err_code);
-            push_hero_status_ws();
+            if (dl_err == ESP_ERR_INVALID_STATE) {
+                nearic_hero_runtime_set_status(NEARIC_HERO_SYNC_PENDING, NULL);
+                push_hero_status_ws();
+            } else {
+                const char *err_code = http_status >= 400 ? "http_error" : "download_failed";
+                nearic_hero_runtime_set_status(NEARIC_HERO_SYNC_FAILED, err_code);
+                push_hero_status_ws();
+            }
+            ESP_LOGW("nearic_service", "Hero pack %s download failed/interrupted (err=0x%x http=%d got=%u/%u)",
+                     job.hero_id, (unsigned)dl_err, http_status, (unsigned)dl.len, (unsigned)job.size_bytes);
         }
-        ESP_LOGW("nearic_service", "Hero pack %s download failed/interrupted (err=0x%x http=%d got=%u/%u)",
-                 job.hero_id, (unsigned)dl_err, http_status, (unsigned)dl.len, (unsigned)job.size_bytes);
     }
     free(buf);
 
+    if (superseded) {
+        *next_dl_us = 0;
+        *backoff_ms = HERO_DOWNLOAD_RETRY_MIN_MS;
+        return true;
+    }
     if (stage_err == ESP_OK) {
         *next_dl_us = 0;
         *backoff_ms = HERO_DOWNLOAD_RETRY_MIN_MS;
@@ -450,6 +480,7 @@ static void poll_service(void *context)
             };
             static SERVICE_EXT_BSS_ATTR nearic_service_sync_output_t output;
             memset(&output, 0, sizeof(output));
+            const uint32_t hero_ws_seq_before = hero_ready ? nearic_hero_runtime_ws_seq() : 0U;
             error = status.pending && result == NULL ? ESP_ERR_NO_MEM
                 : nearic_service_sync(&ota, &endpoint, &input, &output);
             http_status = output.http_status;
@@ -473,7 +504,8 @@ static void poll_service(void *context)
                     last_demo_revision = next_demo_rev;
                     nearic_demo_runtime_receive(&output.demo_state, &endpoint);
                     nearic_service_status_receive(&status, output.snapshot, (uint64_t)esp_timer_get_time() / 1000);
-                    if (hero_ready && output.desired_hero.present) {
+                    if (hero_ready && output.desired_hero.present &&
+                        nearic_hero_runtime_ws_seq() == hero_ws_seq_before) {
                         nearic_hero_runtime_set_desired(&output.desired_hero, nearic_voice_presence_ota_locked());
                     }
                     // Do not reopen the voice link just before a staged image restarts the device.
