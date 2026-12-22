@@ -11,7 +11,8 @@
 
 #define THROUGH "bd552bab-8b4c-445f-b16b-33a8b3bf92c9"
 static nearic_conversation_update_t incoming = {.epoch = 1, .supported = true};
-static unsigned requests, reads, selections, answers, dictations;
+static unsigned requests, reads, selections, answers, dictations, finish_cancels;
+static uint8_t mock_mic_levels[BOX_VOICE_BARS] = {6, 10, 14, 18, 22, 18, 14, 10, 6};
 static const char *expected_ids[2];
 static char current[37];
 static int64_t time_us;
@@ -63,8 +64,51 @@ bool nearic_voice_conversation_dictate(uint32_t epoch, const nearic_answer_targe
 bool nearic_voice_conversation_finish(bool cancel)
 {
     assert(cancel);
+    ++finish_cancels;
     incoming.recording = false;
+    incoming.transcribing = false;
     return true;
+}
+
+bool nearic_voice_stream_client_get_ui_state(nearic_presence_state_t *out_state,
+                                             nearic_demo_mode_t *out_hero_mode,
+                                             bool *out_wss_connected,
+                                             uint8_t out_mic_levels[BOX_VOICE_BARS])
+{
+    if (out_state) {
+        *out_state = incoming.recording ? NEARIC_PRESENCE_LISTEN
+                   : incoming.transcribing ? NEARIC_PRESENCE_WORK
+                   : NEARIC_PRESENCE_SLEEP;
+    }
+    if (out_hero_mode) *out_hero_mode = NEARIC_DEMO_MODE_IDLE;
+    if (out_wss_connected) *out_wss_connected = true;
+    if (out_mic_levels) memcpy(out_mic_levels, mock_mic_levels, sizeof(mock_mic_levels));
+    return true;
+}
+
+static lv_obj_t *assert_voice_bar(lv_obj_t *actions, const uint8_t expected_levels[BOX_VOICE_BARS])
+{
+    assert(lv_obj_get_child_count(actions) == 1);
+    lv_obj_t *row = lv_obj_get_child(actions, 0);
+    assert(lv_obj_get_child_count(row) == 2);
+    lv_obj_t *open = lv_obj_get_child(row, 0);
+    lv_obj_t *stop = lv_obj_get_child(row, 1);
+    assert(!lv_obj_has_flag(open, LV_OBJ_FLAG_CLICKABLE));
+    assert(lv_obj_has_flag(stop, LV_OBJ_FLAG_CLICKABLE));
+    assert(lv_obj_get_child_count(open) == BOX_VOICE_BARS);
+    for (int i = 0; i < BOX_VOICE_BARS; ++i) {
+        int32_t expected = expected_levels[i];
+        if (expected < 4) expected = 4;
+        if (expected > 24) expected = 24;
+        assert(lv_obj_get_height(lv_obj_get_child(open, i)) == expected);
+    }
+    lv_obj_t *face = lv_obj_get_child(stop, 0);
+    lv_obj_t *glyph = lv_obj_get_child(face, 0);
+    assert(glyph && lv_obj_check_type(glyph, &lv_image_class));
+    lv_obj_t *reference = box_icon(lv_screen_active(), "stop", BOX_SMALL, BOX_COLORS_ON_ACTION);
+    assert(reference && lv_image_get_src(glyph) == lv_image_get_src(reference));
+    lv_obj_delete(reference);
+    return stop;
 }
 
 static lv_obj_t *label(lv_obj_t *obj, const char *text)
@@ -293,6 +337,7 @@ static void session_navigation(lv_obj_t *sessions)
     /* Switching to demo bypasses the next live render. Both overlays must close immediately. */
     nearic_conversation_ui_tick(false, false);
     assert(!label(screen, "Сделать активной") && !label(screen, "Keyboard"));
+    lv_anim_delete(pointer, NULL);
     lv_indev_delete(pointer);
 }
 
@@ -320,18 +365,22 @@ static void submit(lv_obj_t *actions, const char *button, const char *first, con
     expected_ids[0] = expected_ids[1] = NULL;
 }
 
-static void long_question(lv_obj_t *questions, nearic_request_ui_t *ui)
+static void fill_long_question(cJSON *q, const char *first, const char *second, const char *detail)
 {
-    const char *first = "Включить в отчёт результаты испытаний только первой группы";
-    const char *second = "Включить в отчёт результаты испытаний обеих групп";
-    const char *detail = "Результаты второй группы пока предварительные.";
-    cJSON *q = open_question(questions);
     cJSON_AddStringToObject(q, "context", "Выберите состав отчёта. В первой группе испытания уже "
                             "завершены. Во второй группе проверка будет продолжаться ещё неделю.");
     cJSON *options = cJSON_GetObjectItem(q, "options");
     cJSON_ReplaceItemInObject(cJSON_GetArrayItem(options, 0), "label", cJSON_CreateString(first));
     cJSON_ReplaceItemInObject(cJSON_GetArrayItem(options, 1), "label", cJSON_CreateString(second));
     cJSON_AddStringToObject(cJSON_GetArrayItem(options, 1), "description", detail);
+}
+
+static void long_question(lv_obj_t *questions, nearic_request_ui_t *ui)
+{
+    const char *first = "Включить в отчёт результаты испытаний только первой группы";
+    const char *second = "Включить в отчёт результаты испытаний обеих групп";
+    const char *detail = "Результаты второй группы пока предварительные.";
+    fill_long_question(open_question(questions), first, second, detail);
     tick();
     assert(label(ui->scroll, "Which?") && label(ui->scroll, detail));
     lv_obj_t *option = label(ui->scroll, first);
@@ -352,12 +401,111 @@ static void long_question(lv_obj_t *questions, nearic_request_ui_t *ui)
     assert(y > 0 && lv_obj_get_scroll_y(ui->scroll) == y);
     click(ui->actions, "Записать");
     tick();
-    click(ui->actions, "Отмена");
+    assert(lv_obj_get_scroll_y(ui->scroll) == y);
+    assert(label(ui->overlay, "Codex · Work") && label(ui->scroll, "Which?") && label(ui->scroll, detail));
+    assert(!label(ui->overlay, "Слушаю…") && !label(ui->overlay, "Распознаю…") && !label(ui->overlay, "Позже"));
+    lv_obj_t *stop = assert_voice_bar(ui->actions, mock_mic_levels);
+    /* Clicking bar.stop defers rebuilding ui->actions until the next tick. */
+    lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
+    assert(lv_obj_get_child(lv_obj_get_child(ui->actions, 0), 1) == stop);
     tick();
-    assert(lv_obj_get_scroll_y(ui->scroll) == y && label(ui->actions, "Отправить"));
+    assert(lv_obj_get_scroll_y(ui->scroll) == y && label(ui->actions, "Отправить") &&
+           label(ui->actions, "Записать") && label(ui->overlay, "Позже"));
+
+    /* Silence (empty) after EOU restores buttons and preserves scroll position. */
+    click(ui->actions, "Записать");
+    tick();
+    assert(lv_obj_get_scroll_y(ui->scroll) == y);
+    incoming.recording = false;
+    incoming.transcribing = true;
+    tick();
+    assert(lv_obj_get_scroll_y(ui->scroll) == y && label(ui->actions, "Отправляю…") &&
+           !label(ui->overlay, "Распознаю…") && !label(ui->overlay, "Позже"));
+    incoming.transcribing = false;
+    incoming.empty = true;
+    tick();
+    incoming.empty = false;
+    assert(lv_obj_get_scroll_y(ui->scroll) == y);
+    assert(label(ui->scroll, "Не удалось расслышать"));
+    assert(label(ui->actions, "Записать") && label(ui->actions, "Отправить") && label(ui->overlay, "Позже"));
+
+    /* Dictation failure after EOU restores buttons and preserves scroll position. */
+    click(ui->actions, "Записать");
+    tick();
+    assert(lv_obj_get_scroll_y(ui->scroll) == y);
+    incoming.recording = false;
+    incoming.transcribing = true;
+    tick();
+    assert(label(ui->actions, "Отправляю…") && !label(ui->overlay, "Распознаю…"));
+    incoming.transcribing = false;
+    incoming.dictation_failed = true;
+    tick();
+    incoming.dictation_failed = false;
+    assert(lv_obj_get_scroll_y(ui->scroll) == y);
+    fill_long_question(snapshot(false), first, second, detail);
+    tick();
+    assert(lv_obj_get_scroll_y(ui->scroll) == y);
+    assert(label(ui->scroll, "Не удалось распознать ответ, попробуйте ещё раз"));
+    assert(label(ui->actions, "Записать") && label(ui->actions, "Отправить") && label(ui->overlay, "Позже"));
+
     lv_obj_scroll_to_y(ui->scroll, 0, LV_ANIM_OFF);
     tick();
     submit(ui->actions, "Отправить", "b", NULL);
+}
+
+static void voice_answer_flow(lv_obj_t *questions, nearic_request_ui_t *ui, const char *terminal_state,
+                              const char *expected_heading, const char *expected_caption)
+{
+    open_question(questions);
+    tick();
+    lv_obj_t *overlay = ui->overlay;
+    click(ui->actions, "Записать");
+    tick();
+    assert(label(overlay, "Codex · Work") && label(ui->scroll, "Which?") &&
+           label(ui->scroll, "First") && label(ui->scroll, "Second"));
+    assert(!label(overlay, "Слушаю…") && !label(overlay, "Распознаю…") &&
+           !label(overlay, "Отмена") && !label(overlay, "Готово") && !label(overlay, "Позже"));
+    lv_obj_t *stop = assert_voice_bar(ui->actions, mock_mic_levels);
+
+    /* Lightweight mic level updates must not rebuild the question scroll tree or VoiceBar. */
+    lv_obj_t *scroll_first = lv_obj_get_child(ui->scroll, 0);
+    lv_obj_t *bar_row = lv_obj_get_child(ui->actions, 0);
+    lv_obj_t *bar_open = lv_obj_get_child(bar_row, 0);
+    lv_obj_t *bar0 = lv_obj_get_child(bar_open, 0);
+    const uint8_t updated_levels[BOX_VOICE_BARS] = {4, 8, 12, 20, 24, 20, 12, 8, 4};
+    memcpy(mock_mic_levels, updated_levels, sizeof(updated_levels));
+    assert(!nearic_conversation_ui_tick(true, true));
+    lv_obj_update_layout(lv_screen_active());
+    assert(lv_obj_get_child(ui->scroll, 0) == scroll_first);
+    assert(lv_obj_get_child(ui->actions, 0) == bar_row);
+    assert(lv_obj_get_child(bar_open, 0) == bar0);
+    assert(assert_voice_bar(ui->actions, updated_levels) == stop);
+
+    /* EOU transitions directly to standard sending state without "Распознаю…". */
+    incoming.recording = false;
+    incoming.transcribing = true;
+    tick();
+    assert(label(overlay, "Codex · Work") && label(ui->scroll, "Which?") && label(ui->scroll, "First"));
+    assert(label(ui->actions, "Отправляю…"));
+    assert(!label(overlay, "Слушаю…") && !label(overlay, "Распознаю…") &&
+           !label(overlay, "Отмена") && !label(overlay, "Позже"));
+    /* Option clicks remain blocked during transcribing. */
+    click(ui->scroll, "First");
+    tick();
+    assert(label(ui->actions, "Отправляю…"));
+
+    /* Server confirms answer_sent; UI stays on "Отправляю…" until terminal receipt. */
+    incoming.transcribing = false;
+    incoming.answer_sent = true;
+    tick();
+    incoming.answer_sent = false;
+    assert(label(ui->actions, "Отправляю…") && !label(overlay, "Распознаю…") && !label(overlay, "Позже"));
+
+    cJSON *done = snapshot(false);
+    cJSON_ReplaceItemInObject(done, "state", cJSON_CreateString(terminal_state));
+    tick();
+    assert(label(overlay, expected_heading) && label(overlay, expected_caption) &&
+           !label(overlay, "Записать") && !label(overlay, "Распознаю…"));
 }
 
 static void multiple_choice(lv_obj_t *questions, nearic_request_ui_t *ui)
@@ -408,11 +556,26 @@ int main(void)
     assert(reference && lv_image_get_src(glyph) == lv_image_get_src(reference));
     lv_obj_delete(reference);
     click(overlay, "Записать");
-    nearic_conversation_ui_tick(true, true);
-    assert(dictations == 1 && !label(overlay, "Second"));
-    click(overlay, "Отмена");
     tick();
-    assert(label(request.scroll, "First") && label(request.scroll, "Second"));
+    assert(dictations == 1);
+    assert(label(overlay, "Codex · Work") && label(request.scroll, "Which?") &&
+           label(request.scroll, "First") && label(request.scroll, "Second"));
+    assert(!label(overlay, "Слушаю…") && !label(overlay, "Распознаю…") &&
+           !label(overlay, "Отмена") && !label(overlay, "Готово") && !label(overlay, "Позже"));
+    /* Option clicks are blocked while recording; VoiceBar replaces the action buttons. */
+    click(request.scroll, "First");
+    tick();
+    lv_obj_t *stop = assert_voice_bar(request.actions, mock_mic_levels);
+    unsigned cancels_before = finish_cancels;
+    lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
+    /* bar.stop stays intact inside its click callback; rebuild happens on the next tick. */
+    assert(finish_cancels == cancels_before + 1);
+    assert(lv_obj_get_child(lv_obj_get_child(request.actions, 0), 1) == stop);
+    tick();
+    assert(nearic_conversation_ui_visible());
+    assert(label(request.scroll, "First") && label(request.scroll, "Second") &&
+           label(request.actions, "Записать") && !label(request.actions, "Отправить") &&
+           label(overlay, "Позже"));
     click(overlay, "Second");
     tick();
     assert(!answers && label(request.actions, "Отправить"));
@@ -451,6 +614,32 @@ int main(void)
 
     long_question(questions, &request);
     multiple_choice(questions, &request);
+    voice_answer_flow(questions, &request, "accepted", "Ответ принят", "Агент получил ваш ответ");
+    voice_answer_flow(questions, &request, "delivered", "Ответ доставлен", "Ответ передан агенту");
+
+    /* Back arrow during recording cancels dictation and closes the question cleanly. */
+    open_question(questions);
+    tick();
+    click(request.actions, "Записать");
+    tick();
+    assert_voice_bar(request.actions, mock_mic_levels);
+    unsigned back_cancels = finish_cancels;
+    nearic_conversation_ui_back(NULL);
+    tick();
+    assert(finish_cancels == back_cancels + 1 && !nearic_conversation_ui_visible());
+
+    /* Free-text-only question renders VoiceBar in place and restores "Записать" on Stop. */
+    cJSON *free_text = open_question(questions);
+    cJSON_ReplaceItemInObject(free_text, "options", cJSON_CreateArray());
+    tick();
+    assert(label(request.actions, "Записать"));
+    click(request.actions, "Записать");
+    tick();
+    assert(label(overlay, "Codex · Work") && label(request.scroll, "Which?") && !label(overlay, "Слушаю…"));
+    lv_obj_t *ft_stop = assert_voice_bar(request.actions, mock_mic_levels);
+    lv_obj_send_event(ft_stop, LV_EVENT_CLICKED, NULL);
+    tick();
+    assert(nearic_conversation_ui_visible() && label(request.actions, "Записать"));
 
     /* No scroll shortcut when the prompt and all choices already fit. */
     cJSON *single = open_question(questions);
@@ -481,7 +670,7 @@ int main(void)
         assert(lv_obj_get_x(lv_obj_get_parent(left)) < lv_obj_get_x(lv_obj_get_parent(right)));
         submit(request.actions, i ? "Second" : "First", i ? "b" : "a", NULL);
     }
-    assert(dictations == 2 && selections == 1 && reads == 1);
+    assert(dictations == 8 && selections == 1 && reads == 1);
 
     /* Settled WSS state reconciles at 30 s, not every 4 s; pushes refresh once the in-flight GET ends. */
     nearic_conversation_ui_close();
