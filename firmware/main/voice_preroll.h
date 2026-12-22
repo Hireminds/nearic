@@ -9,8 +9,8 @@
 #define NEARIC_VOICE_FRAME_SAMPLES 320U
 #define NEARIC_VOICE_FRAME_BYTES 640U
 
-/* 1000 ms circular ring (50 x 20 ms frames = 32,000 bytes in PSRAM). */
-#define NEARIC_VOICE_PREROLL_CAPACITY_FRAMES 50U
+/* 1800 ms circular ring (90 x 20 ms frames = 57,600 bytes in PSRAM). */
+#define NEARIC_VOICE_PREROLL_CAPACITY_FRAMES 90U
 #define NEARIC_VOICE_PREROLL_MIN_FRAMES 25U /* 500 ms mandatory pre-roll */
 #define NEARIC_VOICE_PREROLL_STORAGE_BYTES \
     (NEARIC_VOICE_PREROLL_CAPACITY_FRAMES * NEARIC_VOICE_FRAME_BYTES)
@@ -29,7 +29,7 @@ void nearic_voice_preroll_reset(nearic_voice_preroll_t *ring);
 /* Push one 20 ms (640-byte) 16 kHz s16le mono frame into the circular buffer. */
 bool nearic_voice_preroll_push(nearic_voice_preroll_t *ring, const uint8_t frame[NEARIC_VOICE_FRAME_BYTES]);
 
-/* Number of buffered milliseconds currently available (0..1000 ms). */
+/* Number of buffered milliseconds currently available (0..1800 ms). */
 uint16_t nearic_voice_preroll_available_ms(const nearic_voice_preroll_t *ring);
 
 /*

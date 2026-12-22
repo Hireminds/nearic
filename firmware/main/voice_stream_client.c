@@ -152,11 +152,19 @@ static uint64_t last_progress_sent_ms;
 
 /* The producer and consumer only copy under voice_lock. No queue-space wait, no inference
  * under the lock. Capture timestamps and the matching speaker reference travel with PCM. */
-#define SPOTTER_QUEUE_CAP 16U
+#define SPOTTER_QUEUE_CAP 64U
 #define SPOTTER_YIELD_FRAMES 8U /* Longest uninterrupted drain, 160 ms of audio. */
 #define SPOTTER_STACK_BYTES 16384U
-/* Above LVGL (+4) on Core 0, below the WSS receiver (+6); shares +5 with the TX worker. */
-#define SPOTTER_TASK_PRIORITY (tskIDLE_PRIORITY + 5)
+/* Core 1 strictly below nearic_audio (+7), nearic_afe_in (+6) and nearic_afe_out (+5),
+ * isolated from Core 0 Wi-Fi/LwIP/TLS/WebSocket/LVGL bursts. Must stay pinned (never
+ * tskNO_AFFINITY) because wake_spotter uses ESP32-S3 FPU and esp-nn PIE SIMD registers. */
+#define SPOTTER_TASK_CORE 1
+#define SPOTTER_TASK_PRIORITY (tskIDLE_PRIORITY + 4)
+
+_Static_assert(NEARIC_VOICE_PREROLL_MIN_FRAMES + SPOTTER_QUEUE_CAP <= NEARIC_VOICE_PREROLL_CAPACITY_FRAMES,
+               "Preroll ring must retain 500 ms across a full spotter queue");
+_Static_assert(NEARIC_VOICE_PREROLL_CAPACITY_FRAMES + 4U <= VOICE_TX_QUEUE_CAP,
+               "TX queue must hold turn_start, diagnostics and a full preroll drain");
 typedef struct {
     int16_t pcm[NEARIC_VOICE_FRAME_SAMPLES];
     uint64_t captured_ms, queued_us;
@@ -989,7 +997,7 @@ static void spotter_worker(void *arg)
             }
             if (batch == SPOTTER_YIELD_FRAMES) {
                 /* Normally the worker blocks on the next notification. While a backlog drains,
-                 * give lower-priority Core 0 work and IDLE0 one tick (1 ms at 1 kHz). */
+                 * give IDLE1 and the Core 1 TWDT one tick (1 ms at 1 kHz). */
                 xSemaphoreGive(voice_lock);
                 vTaskDelay(1);
                 batch = 0;
@@ -2016,9 +2024,10 @@ esp_err_t nearic_voice_stream_client_init(void)
 
     /* Reserve the shared VAD worker before allocating optional wake-word weights. */
     if (xTaskCreatePinnedToCoreWithCaps(spotter_worker, "nearic_spotter", SPOTTER_STACK_BYTES,
-            NULL, SPOTTER_TASK_PRIORITY, &spotter_task, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS &&
+            NULL, SPOTTER_TASK_PRIORITY, &spotter_task, SPOTTER_TASK_CORE,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS &&
         xTaskCreatePinnedToCore(spotter_worker, "nearic_spotter", SPOTTER_STACK_BYTES,
-            NULL, SPOTTER_TASK_PRIORITY, &spotter_task, 0) != pdPASS) {
+            NULL, SPOTTER_TASK_PRIORITY, &spotter_task, SPOTTER_TASK_CORE) != pdPASS) {
         record_init_status("failed", "spotter_task", ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
     }

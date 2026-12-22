@@ -1,8 +1,10 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "wake_spotter.h"
 #include "esp_timer.h"
 
@@ -12,6 +14,42 @@
 
 static int64_t clock_us;
 int64_t esp_timer_get_time(void) { return ++clock_us; }
+
+static bool g_fail_psram, g_fail_internal;
+static int g_fail_after_success = -1;
+static unsigned g_alloc_internal_calls, g_alloc_psram_calls, g_alloc_any8_calls;
+static size_t g_alloc_internal_bytes, g_alloc_psram_bytes;
+
+void *heap_caps_aligned_calloc(size_t alignment, size_t n, size_t size, unsigned caps)
+{
+    assert(alignment == 16U && n == 1U && size > 0U && (size & 15U) == 0U);
+    if (caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) {
+        ++g_alloc_internal_calls;
+        if (g_fail_internal) return NULL;
+    } else if (caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
+        ++g_alloc_psram_calls;
+        if (g_fail_psram) return NULL;
+    } else {
+        assert(caps == MALLOC_CAP_8BIT);
+        ++g_alloc_any8_calls;
+    }
+    if (g_fail_after_success == 0) {
+        return NULL;
+    }
+    void *ptr = NULL;
+    assert(posix_memalign(&ptr, alignment, size) == 0 && ptr != NULL);
+    assert(((uintptr_t)ptr & 15U) == 0U);
+    memset(ptr, 0, size);
+    if (caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) {
+        g_alloc_internal_bytes += size;
+    } else if (caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
+        g_alloc_psram_bytes += size;
+    }
+    if (g_fail_after_success > 0) {
+        --g_fail_after_success;
+    }
+    return ptr;
+}
 
 /* Reference calculation over a complete 32-frame tail, independent of incremental updates. */
 static void check_tail(const nearic_wake_spotter_t *s)
@@ -103,8 +141,11 @@ static void fill_sine_pcm(int16_t pcm[320], float freq_hz, float amp, float *pha
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    g_fail_psram = argc == 2 && !strcmp(argv[1], "--fail-psram");
+    g_fail_internal = argc == 2 && !strcmp(argv[1], "--fail-internal");
+
     FILE *fp = fopen("firmware/main/models/wake_nearic_default.tflite", "rb");
     assert(fp != NULL);
     static uint8_t builtin_nearic[58768];
@@ -121,6 +162,22 @@ int main(void)
     nearic_wake_spotter_t spotter;
     assert(nearic_wake_spotter_init(&spotter, &store) == ESP_OK);
     assert(spotter.tflm_graph_ready && g_stub_bound);
+    assert(spotter.fft_scratch != NULL && (((uintptr_t)spotter.fft_scratch & 15U) == 0U));
+    assert(g_alloc_internal_calls == 5U);
+    if (!g_fail_internal) {
+        /* 4 static FFT/Mel tables (~5.0 KiB) + per-frame FFT scratch (~6.0 KiB) <= 12 KiB internal SRAM. */
+        assert(g_alloc_internal_bytes == 4992U + ((sizeof(nearic_spotter_fft_scratch_t) + 15U) & ~(size_t)15U));
+        assert(g_alloc_internal_bytes <= 12U * 1024U);
+        assert(g_alloc_psram_calls == 2U);
+    } else {
+        assert(g_alloc_internal_bytes == 0U);
+        assert(g_alloc_psram_calls == 7U);
+    }
+    if (g_fail_psram) {
+        assert(g_alloc_psram_bytes == 0U && g_alloc_any8_calls == (g_fail_internal ? 7U : 2U));
+    } else {
+        assert(g_alloc_psram_bytes >= NEARIC_WAKE_MAX_WEIGHTS_BYTES + NEARIC_SPOTTER_ARENA_BYTES);
+    }
 
     /* 1. Verify 512-pt Hann FFT log-mel frontend separates low (420 Hz) vs high (3800 Hz) formants! */
     int16_t silence[320] = {0};
@@ -408,7 +465,7 @@ int main(void)
     nearic_wake_spotter_reset_frontend(NULL);
     assert(!a.frames_filled && !a.prev_pcm_valid && !a.hit_streak && !a.hit_grace && !a.zoom_remaining);
     assert(!a.skipped_frames && !a.vad_hangover && !a.eval_phase && !a.attempt_frames && !a.pending_attempt.ready);
-    assert(a.cooldown_remaining == 5 && a.initialized && a.tflm_graph_ready);
+    assert(a.cooldown_remaining == 5 && a.initialized && a.tflm_graph_ready && a.fft_scratch == spotter.fft_scratch);
     assert(!memcmp(floor_db, a.noise_floor_db, sizeof(floor_db)) && !memcmp(ring_db, a.min_ring_db, sizeof(ring_db)));
     assert(a.noise_floor_seeded == seeded && a.min_ring_filled == ring_filled);
     for (size_t f = 0; f < NEARIC_SPOTTER_HISTORY_FRAMES; ++f)
@@ -443,6 +500,25 @@ int main(void)
     assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
 
     nearic_wake_spotter_deinit(&spotter);
-    assert(!g_stub_bound);
+    assert(!g_stub_bound && spotter.weights_buf == NULL && spotter.tensor_arena == NULL &&
+           spotter.fft_scratch == NULL && !spotter.initialized);
+
+    /* Verify internal-SRAM fallback for fft_scratch and leak-free partial OOM cleanup. */
+    const bool prev_fail_internal = g_fail_internal;
+    g_fail_internal = true;
+    const unsigned psram_before_fb = g_alloc_psram_calls;
+    assert(nearic_wake_spotter_init(&spotter, &store) == ESP_OK);
+    assert(spotter.fft_scratch != NULL && g_alloc_psram_calls == psram_before_fb + 3U);
+    assert(!nearic_wake_spotter_process_frame(&spotter, silence, false, NULL));
+    nearic_wake_spotter_deinit(&spotter);
+    assert(!g_stub_bound && spotter.fft_scratch == NULL);
+    g_fail_internal = prev_fail_internal;
+
+    /* Partial OOM: weights_buf and tensor_arena succeed, fft_scratch fails -> no leaks. */
+    g_fail_after_success = 2;
+    assert(nearic_wake_spotter_init(&spotter, &store) == ESP_ERR_NO_MEM);
+    assert(!g_stub_bound && spotter.weights_buf == NULL && spotter.tensor_arena == NULL &&
+           spotter.fft_scratch == NULL && !spotter.initialized);
+    g_fail_after_success = -1;
     return 0;
 }

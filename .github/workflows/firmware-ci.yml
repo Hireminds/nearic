@@ -109,6 +109,8 @@ jobs:
             firmware/main/wake_word_store.c \
             "$mbedtls_dir/library/libmbedcrypto.a" -lm -o "$RUNNER_TEMP/nearic-wake-spotter-test"
           "$RUNNER_TEMP/nearic-wake-spotter-test"
+          "$RUNNER_TEMP/nearic-wake-spotter-test" --fail-psram
+          "$RUNNER_TEMP/nearic-wake-spotter-test" --fail-internal
 
       - name: Check for a verified pilot manifest pin
         id: pin

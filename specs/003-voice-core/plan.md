@@ -81,7 +81,7 @@ firmware/
     ├── audio_duplex.h
     ├── audio_player.c                   # Старт 240 мс, восстановление 60 мс, ducking, сброс буфера < 80 мс и счётчик playedMs
     ├── audio_player.h
-    ├── voice_preroll.c                  # Кольцевой PCM-пребуфер 500..1000 мс в PSRAM
+    ├── voice_preroll.c                  # Кольцевой PCM-пребуфер 500..1800 мс в PSRAM
     ├── voice_preroll.h
     ├── wake_spotter.c                   # Инференс TFLite Micro (microWakeWord int8) и горячая подмена модели
     ├── wake_spotter.h
