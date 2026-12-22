@@ -781,7 +781,8 @@ static const char *join_description(nearic_join_status_t join)
     case NEARIC_JOIN_CHALLENGE: return join.failed ? "Не получен запрос проверки ключа" : "Запрашиваем проверку ключа";
     case NEARIC_JOIN_PROOF: return join.failed ? "Не удалось подписать запрос Nearic" : "Подписываем запрос Nearic";
     case NEARIC_JOIN_ACCESS: return join.failed ? "Не удалось получить доступ колонки" : "Получаем доступ колонки";
-    case NEARIC_JOIN_CODE: return join.failed ? "Не удалось получить код привязки" : "Запрашиваем код привязки";
+    case NEARIC_JOIN_CODE: return join.failed ? "Не удалось связаться с Nearic" : "Подключаемся к Nearic";
+    case NEARIC_JOIN_UPDATE: return "Обновляем прошивку";
     case NEARIC_JOIN_PENDING: return "Nearic пока не выдал код";
     case NEARIC_JOIN_DENIED: return "Доступ колонки отозван";
     default: return "Подключаемся к Nearic";

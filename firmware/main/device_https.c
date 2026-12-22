@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "ext_ram.h"
 #include "sdkconfig.h"
 
 #if !CONFIG_MBEDTLS_HAVE_TIME_DATE || !CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS
@@ -88,6 +89,7 @@ esp_err_t nearic_https_request(const nearic_update_endpoint_t *endpoint, const c
         .method = method,
         .disable_auto_redirect = true,
         .timeout_ms = endpoint->timeout_ms,
+        .buffer_size = 4096,
     };
     *client = esp_http_client_init(&config);
     if (*client == NULL) {
@@ -170,6 +172,11 @@ static void reset_keepalive(void)
         esp_http_client_cleanup(keepalive.handle);
     }
     explicit_bzero(&keepalive, sizeof(keepalive));
+}
+
+void nearic_https_close_keepalive(void)
+{
+    reset_keepalive();
 }
 
 static esp_err_t acquire_keepalive(const nearic_update_endpoint_t *endpoint, const char *path,
@@ -333,7 +340,7 @@ esp_err_t nearic_https_stream_binary(const nearic_update_endpoint_t *endpoint, c
     }
     *http_status = 0;
     const int timeout_ms = (endpoint != NULL && endpoint->timeout_ms > 5000) ? endpoint->timeout_ms : 5000;
-    static uint8_t stream_buf[4096];
+    static EXT_RAM_BSS_ATTR uint8_t stream_buf[4096];
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         *http_status = 0;

@@ -139,7 +139,22 @@ void app_main(void)
         ESP_LOGW(TAG, "Voice duplex core unavailable: %s", esp_err_to_name(sub_error));
     }
 
+    const nearic_pilot_profile_t *profile = nearic_service_pilot_profile();
+    esp_err_t service_error = ESP_OK;
+    if (profile != NULL) {
+        service_error = nearic_service_runtime_start(profile);
+        if (service_error != ESP_OK) {
+            ESP_LOGW(TAG, "Service worker unavailable: %s", esp_err_to_name(service_error));
+        }
+    }
+
     if (pending) {
+        if (profile != NULL && service_error != ESP_OK) {
+            if (nearic_startup_claim(&startup_check)) {
+                restart_unconfirmed_image(NEARIC_STARTUP_VALIDATION_FAILED);
+            }
+            return;
+        }
         /* Let Core 1 I2S DMA + ESP-AFE + TFLM run initial blocks before confirming OTA
          * so any driver/DSP panic triggers automatic bootloader rollback. */
         vTaskDelay(pdMS_TO_TICKS(120));
@@ -165,14 +180,6 @@ void app_main(void)
     error = nearic_update_read_rollback(NULL, NULL);
     if (error != ESP_OK && error != ESP_ERR_NOT_FOUND) {
         ESP_LOGW(TAG, "OTA journal unavailable: %s", esp_err_to_name(error));
-    }
-
-    const nearic_pilot_profile_t *profile = nearic_service_pilot_profile();
-    if (profile != NULL) {
-        error = nearic_service_runtime_start(profile);
-        if (error != ESP_OK) {
-            ESP_LOGW(TAG, "Service worker unavailable: %s", esp_err_to_name(error));
-        }
     }
 
     atomic_store(&wifi_setup_requested, !configured);

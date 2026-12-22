@@ -109,7 +109,8 @@ static const char *const step_names[] = {
     [NEARIC_JOIN_CLOCK_ACCURACY] = "clock_accuracy", [NEARIC_JOIN_CLOCK_INSTALL] = "clock_install",
     [NEARIC_JOIN_IDENTITY] = "device_identity", [NEARIC_JOIN_CHALLENGE] = "https_challenge",
     [NEARIC_JOIN_PROOF] = "sign_challenge", [NEARIC_JOIN_ACCESS] = "https_access",
-    [NEARIC_JOIN_CODE] = "https_sync", [NEARIC_JOIN_PENDING] = "code_pending",
+    [NEARIC_JOIN_CODE] = "https_sync", [NEARIC_JOIN_UPDATE] = "ota_download",
+    [NEARIC_JOIN_PENDING] = "code_pending",
     [NEARIC_JOIN_READY] = "ready", [NEARIC_JOIN_DENIED] = "access_revoked",
 };
 
@@ -143,6 +144,7 @@ static bool can_update(void *context)
         return false;
     }
     update_context_t *update = context;
+    bool update_step_changed = false;
     portENTER_CRITICAL(&service_lock);
     const bool allowed = service_link.online && service_link.generation == update->generation;
     const bool downloading = allowed && !update->ota->staged;
@@ -150,7 +152,15 @@ static bool can_update(void *context)
         service_link.activating = true;
         update->reserved_activation = true;
     }
+    if (downloading && service_link.join.step != NEARIC_JOIN_READY &&
+        service_link.join.step != NEARIC_JOIN_PENDING) {
+        update_step_changed = service_link.join.step != NEARIC_JOIN_UPDATE || service_link.join.failed;
+        service_link.join = (nearic_join_status_t){.step = NEARIC_JOIN_UPDATE, .failed = false};
+    }
     portEXIT_CRITICAL(&service_lock);
+    if (update_step_changed) {
+        ESP_LOGI("nearic_join", "stage=%s err=0x%x http=%d", step_names[NEARIC_JOIN_UPDATE], 0U, 0);
+    }
     if (downloading) {
         // Close the voice TLS session before the image download opens its own,
         // so two TLS sessions never compete for internal RAM and no turn starts mid-update.

@@ -326,12 +326,20 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         // An active voice turn blocks the download and keeps its connection.
         mock_ota_locked = true;
         unsigned before_download = disconnect_calls;
-        assert(!input->can_update(input->context));
-        assert(disconnect_calls == before_download);
-        mock_ota_locked = false;
-        // An approved download closes the voice connection first.
-        assert(input->can_update(input->context));
-        assert(disconnect_calls == before_download + 1);
+        {
+            nearic_join_status_t dl_join;
+            nearic_registration_t dl_reg;
+            assert(!input->can_update(input->context));
+            assert(disconnect_calls == before_download);
+            nearic_service_runtime_get_registration(&dl_reg, &dl_join);
+            assert(dl_join.step == NEARIC_JOIN_CODE && !dl_join.failed);
+            mock_ota_locked = false;
+            // An approved download before READY reports NEARIC_JOIN_UPDATE and closes the voice link.
+            assert(input->can_update(input->context));
+            assert(disconnect_calls == before_download + 1);
+            nearic_service_runtime_get_registration(&dl_reg, &dl_join);
+            assert(dl_join.step == NEARIC_JOIN_UPDATE && !dl_join.failed);
+        }
         first_uptime_ms = now / 1000;
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"a\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"a\"}}");
@@ -352,6 +360,16 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         break;
     case 6:
         expect_result(input->operation_result, "op-1", "a", first_uptime_ms);
+        {
+            // Once READY is reached, approving a download preserves NEARIC_JOIN_READY.
+            unsigned before_ready_download = disconnect_calls;
+            nearic_join_status_t ready_join;
+            nearic_registration_t ready_reg;
+            assert(input->can_update(input->context));
+            assert(disconnect_calls == before_ready_download + 1);
+            nearic_service_runtime_get_registration(&ready_reg, &ready_join);
+            assert(ready_join.step == NEARIC_JOIN_READY && !ready_join.failed);
+        }
         output->snapshot = cJSON_Parse("{\"registrationStatus\":\"registered\",\"bindingId\":\"b\","
             "\"acknowledgedOperationId\":\"op-1\","
             "\"command\":{\"type\":\"get_status\",\"operationId\":\"op-1\",\"bindingId\":\"b\"}}");
@@ -384,6 +402,12 @@ esp_err_t nearic_service_sync(nearic_service_ota_t *ota, const nearic_update_end
         unsigned before_activation = disconnect_calls;
         assert(input->can_update(input->context));
         assert(disconnect_calls == before_activation);
+        {
+            nearic_join_status_t act_join;
+            nearic_registration_t act_reg;
+            nearic_service_runtime_get_registration(&act_reg, &act_join);
+            assert(act_join.step == NEARIC_JOIN_READY && !act_join.failed);
+        }
         assert(!nearic_service_runtime_begin_setup());
         ota->staged = false;
         second_uptime_ms = now / 1000;

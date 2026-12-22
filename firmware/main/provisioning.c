@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "esp_timer.h"
+#include "ext_ram.h"
 #include "freertos/FreeRTOS.h"
 
 #define SETUP_DURATION_US INT64_C(600000000)
@@ -26,12 +27,12 @@ static int64_t last_page_request;
 static bool cancelled;
 static nearic_setup_phase_t after_close;
 static wifi_sta_config_t pending;
-static setup_network_t networks[MAX_SETUP_NETWORKS];
+static EXT_RAM_BSS_ATTR setup_network_t networks[MAX_SETUP_NETWORKS];
 static uint16_t network_count;
 static uint32_t last_network_id;
 // ESP-IDF's complete scan records are larger than the data shown in setup.
 // Only the owner task uses this buffer.
-static wifi_ap_record_t scan_records[MAX_SETUP_NETWORKS];
+static EXT_RAM_BSS_ATTR wifi_ap_record_t scan_records[MAX_SETUP_NETWORKS];
 
 static bool active(nearic_setup_phase_t phase)
 {
