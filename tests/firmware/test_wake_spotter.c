@@ -167,9 +167,27 @@ static uint32_t frame_rms(const int16_t pcm[320])
     return (uint32_t)sqrt((double)sq / 320.0);
 }
 
-/* 80 ms coarse stride skips 3 frames; all of them stay in the 64 + 3 frame history for lookback. */
-_Static_assert(NEARIC_SPOTTER_LOOKBACK_FRAMES == 3U, "3-frame retroactive lookback");
-_Static_assert(NEARIC_SPOTTER_HISTORY_FRAMES == 67U, "64-frame window + 3 lookback frames");
+/* 80 ms coarse stride skips 3 frames, and one 32 ms ESP-AFE burst can deliver 2 more before Core 0
+ * wakes; all of them stay in the 64 + 5 frame history for lookback. */
+_Static_assert(NEARIC_SPOTTER_LOOKBACK_FRAMES == 5U, "5-frame retroactive lookback");
+_Static_assert(NEARIC_SPOTTER_HISTORY_FRAMES == 69U, "64-frame window + 5 lookback frames");
+_Static_assert(NEARIC_SPOTTER_MAX_EVAL_SCORES == 6U, "current window + 5 lookback scores");
+_Static_assert(NEARIC_SPOTTER_TAIL_FRAMES >= 8U, "tail contrast covers every lookback slot");
+
+/* Push n voiced frames before Core 0 wakes, then prepare one evaluation job. */
+static void push_voiced_burst(nearic_wake_spotter_t *spotter, unsigned n, uint32_t first_seq, uint16_t ref_rms,
+                              float *phase, nearic_spotter_eval_job_t *job, uint32_t *overrun)
+{
+    int16_t pcm[320];
+    for (unsigned i = 0; i < n; ++i) {
+        nearic_spotter_push_result_t pr;
+        fill_sine_pcm(pcm, 660.0f, 2500.0f, phase);
+        nearic_wake_spotter_push_frame(spotter, pcm, true, true, ref_rms, first_seq + i, false, &pr);
+        assert(pr.eval_due);
+    }
+    assert(nearic_wake_spotter_prepare_eval(spotter, job, overrun));
+    assert(job->client_seq == first_seq + n - 1U && !job->is_latched);
+}
 
 int main(int argc, char **argv)
 {
@@ -648,7 +666,7 @@ int main(int argc, char **argv)
      * latched end-of-utterance windows across trailing silence or residual speaker echo. */
     g_stub_input_frames = 64U;
     assert(nearic_wake_spotter_reload(&spotter) == ESP_OK);
-    for (int i = 0; i < 67; ++i) {
+    for (int i = 0; i < 69; ++i) {
         fill_noise_pcm(tone, 35, &echo_lcg);
         nearic_spotter_push_result_t pr;
         nearic_wake_spotter_push_frame(&spotter, tone, false, false, 0U, (uint32_t)(100 + i), false, &pr);
@@ -673,8 +691,8 @@ int main(int argc, char **argv)
     assert(!nearic_wake_spotter_commit_eval(&spotter, &job, &score, &att, &has_att, &more_due));
     assert(score == 5U && !more_due);
 
-    /* 8b. 10 voiced frames pushed while Core 0 is busy -> overrun_drops == 6 (9 skipped - 3 lookback),
-     * rel_q2_history stays full (frames_filled == 67, NO reset wipe!), and wake word confirms at once. */
+    /* 8b. 10 voiced frames pushed while Core 0 is busy -> overrun_drops == 4 (9 skipped - 5 lookback),
+     * rel_q2_history stays full (frames_filled == 69, NO reset wipe!), and wake word confirms at once. */
     for (uint32_t seq = 601U; seq <= 610U; ++seq) {
         nearic_spotter_push_result_t pr;
         fill_sine_pcm(tone, 740.0f, 2600.0f, &phase);
@@ -682,7 +700,8 @@ int main(int argc, char **argv)
     }
     assert(spotter.frames_filled == NEARIC_SPOTTER_HISTORY_FRAMES);
     assert(nearic_wake_spotter_prepare_eval(&spotter, &job, &overrun));
-    assert(overrun == 6U && job.client_seq == 610U && job.lookback_count == 3U);
+    assert(overrun == 4U && job.client_seq == 610U && job.lookback_count == 5U);
+    for (size_t back = 1; back <= 5U; ++back) assert(job.sustained_q2[back] >= 16U);
     static const uint8_t coalesced_hit[3] = {24, 92, 86};
     g_score_script = coalesced_hit, g_score_script_len = 3, g_score_script_pos = 0;
     assert(nearic_wake_spotter_run_eval(&spotter, &job, NULL));
@@ -691,6 +710,75 @@ int main(int argc, char **argv)
     assert(score == 86U && has_att && att.triggered && spotter.cooldown_remaining == NEARIC_SPOTTER_COOLDOWN_FRAMES);
     assert(spotter.frames_filled == NEARIC_SPOTTER_HISTORY_FRAMES);
     spotter.cooldown_remaining = 0U;
+
+    /* 8b'. A 32 ms AFE double-frame burst on top of the 80 ms stride (4 or 5 skipped frames) keeps every
+     * skipped frame eligible: zero overrun drops. Only a sixth skipped frame is an honest drop. */
+    {
+        static const unsigned bursts[3] = {5U, 6U, 7U};
+        for (unsigned b = 0; b < 3U; ++b) {
+            push_voiced_burst(&spotter, bursts[b], 1000U + 10U * b, tts_ref_rms, &phase, &job, &overrun);
+            const unsigned skipped = bursts[b] - 1U;
+            assert(overrun == (skipped > 5U ? skipped - 5U : 0U));
+            assert(job.lookback_count == (skipped > 5U ? 5U : skipped));
+            g_stub_next_prob = 5; /* below the lookback arm score: no retroactive graph calls */
+            nearic_spotter_timing_t t = {0};
+            assert(nearic_wake_spotter_run_eval(&spotter, &job, &t));
+            assert(t.infer_calls == 1U && job.eval_count == 1U);
+            assert(!nearic_wake_spotter_commit_eval(&spotter, &job, &score, &att, &has_att, &more_due));
+            assert(!spotter.hit_streak && !spotter.zoom_remaining && !more_due);
+        }
+    }
+
+    /* 8b''. Neighbour-first confirmation: the current window already reaches the threshold, so the
+     * -20 ms neighbour is evaluated first and confirms with ONE extra graph call even though five
+     * older slots are eligible (the chronological replay would need six calls). */
+    {
+        push_voiced_burst(&spotter, 6U, 1100U, tts_ref_rms, &phase, &job, &overrun);
+        assert(overrun == 0U && job.lookback_count == 5U && job.was_unarmed);
+        const uint8_t thr = job.threshold_scaled;
+        assert(thr >= 40U && thr <= 88U);
+        static const uint8_t neighbour_hit[2] = {90, 88}; /* now, then -20 ms */
+        g_score_script = neighbour_hit, g_score_script_len = 2, g_score_script_pos = 0;
+        nearic_spotter_timing_t t = {0};
+        assert(nearic_wake_spotter_run_eval(&spotter, &job, &t));
+        g_score_script = NULL;
+        assert(t.infer_calls == 2U && g_score_script_pos == 2U);
+        assert(job.triggered && job.ok && job.eval_count == 2U && job.out_score == 90U);
+        assert(job.scores[0] == 88U && job.scores[1] == 90U);
+        assert(nearic_wake_spotter_commit_eval(&spotter, &job, &score, &att, &has_att, &more_due));
+        assert(score == 90U && has_att && att.triggered);
+        spotter.cooldown_remaining = 0U;
+
+        /* Narrow 2-frame peak between 80 ms steps (-60/-40 ms) while -20 ms and the current window
+         * dipped below the threshold: the chronological replay still confirms at -40 ms. */
+        push_voiced_burst(&spotter, 4U, 1200U, tts_ref_rms, &phase, &job, &overrun);
+        assert(overrun == 0U && job.lookback_count == 3U);
+        static const uint8_t narrow_peak[3] = {24, 90, 88}; /* now, -60 ms, -40 ms */
+        g_score_script = narrow_peak, g_score_script_len = 3, g_score_script_pos = 0;
+        memset(&t, 0, sizeof(t));
+        assert(nearic_wake_spotter_run_eval(&spotter, &job, &t));
+        g_score_script = NULL;
+        assert(t.infer_calls == 3U && job.triggered && job.eval_count == 3U && job.out_score == 88U);
+        assert(job.scores[0] == 90U && job.scores[1] == 88U && job.scores[2] == 24U);
+        assert(nearic_wake_spotter_commit_eval(&spotter, &job, &score, &att, &has_att, &more_due));
+        assert(score == 88U && has_att && att.triggered && att.peak_score == 90U);
+        spotter.cooldown_remaining = 0U;
+
+        /* The current window is at threshold but -20 ms dipped: the neighbour does not confirm, the older
+         * slots are replayed in order and the cached -20 ms score is reused, never evaluated twice. */
+        push_voiced_burst(&spotter, 4U, 1300U, tts_ref_rms, &phase, &job, &overrun);
+        const uint8_t cached_back1[4] = {90, 25, 5, thr}; /* now, -20 ms, -60 ms, -40 ms */
+        g_score_script = cached_back1, g_score_script_len = 4, g_score_script_pos = 0;
+        memset(&t, 0, sizeof(t));
+        assert(nearic_wake_spotter_run_eval(&spotter, &job, &t));
+        g_score_script = NULL;
+        assert(t.infer_calls == 4U && g_score_script_pos == 4U && !job.triggered && job.eval_count == 4U);
+        assert(job.scores[0] == 5U && job.scores[1] == thr && job.scores[2] == 25U && job.scores[3] == 90U);
+        /* -40 ms arms, -20 ms is bridged as a closure dip, and the current window confirms. */
+        assert(nearic_wake_spotter_commit_eval(&spotter, &job, &score, &att, &has_att, &more_due));
+        assert(score == 90U && has_att && att.triggered);
+        spotter.cooldown_remaining = 0U;
+    }
 
     /* 8c. Latched end-of-utterance window: arm hit_streak = 1 on frame 701, push confirming frame 702,
      * then push 20 silent frames (703..722) BEFORE Core 0 runs prepare_eval -> still triggers at 702! */

@@ -269,7 +269,13 @@ static void extract_40bin_rel_q2(nearic_wake_spotter_t *spotter,
     }
 }
 
-#define TAIL_FRAMES 32U
+#define TAIL_FRAMES NEARIC_SPOTTER_TAIL_FRAMES
+_Static_assert(TAIL_FRAMES >= 8U && TAIL_FRAMES + 3U <= NEARIC_SPOTTER_HISTORY_FRAMES,
+               "Tail contrast must cover every lookback slot and stay inside rel_q2_history");
+_Static_assert(sizeof(((nearic_spotter_tail_t *)0)->peak_q2) == NEARIC_SPOTTER_MAX_EVAL_SCORES &&
+                   sizeof(((nearic_spotter_tail_t *)0)->sustained_q2) == NEARIC_SPOTTER_MAX_EVAL_SCORES &&
+                   sizeof(((nearic_spotter_eval_job_t *)0)->scores) == NEARIC_SPOTTER_MAX_EVAL_SCORES,
+               "Every lookback-indexed array holds the current window plus all lookback slots");
 
 static uint8_t peak_from_histogram(const uint16_t histogram[201], unsigned rank)
 {
@@ -646,11 +652,12 @@ uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotte
 #define SPOTTER_ZOOM_ARM_SCORE 18U
 #define SPOTTER_LOOKBACK_ARM_SCORE 20U
 #define SPOTTER_ZOOM_HOLD_FRAMES 6U
-/* Coarse scan every 80 ms (stride = 4, 12.5 graph calls/s). The 3 skipped frames stay in
- * rel_q2_history for retroactive lookback (NEARIC_SPOTTER_LOOKBACK_FRAMES). */
+/* Coarse scan every 80 ms (stride = 4, 12.5 graph calls/s). The 3 skipped frames plus a 32 ms
+ * ESP-AFE double-frame burst stay in rel_q2_history for retroactive lookback
+ * (NEARIC_SPOTTER_LOOKBACK_FRAMES). */
 #define SPOTTER_COARSE_STRIDE 4U
-_Static_assert(SPOTTER_COARSE_STRIDE - 1U <= NEARIC_SPOTTER_LOOKBACK_FRAMES,
-               "Every frame skipped between coarse steps must stay eligible for lookback");
+_Static_assert(SPOTTER_COARSE_STRIDE - 1U + 2U <= NEARIC_SPOTTER_LOOKBACK_FRAMES,
+               "Every frame skipped between coarse steps, plus one AFE burst, must stay eligible for lookback");
 
 typedef struct {
     uint8_t hit_streak;
@@ -968,8 +975,8 @@ void nearic_wake_spotter_push_frame(nearic_wake_spotter_t *spotter,
     }
 
     /* Adaptive stride: coarse scan every 80 ms (stride=4) both in background and during speaker
-     * playback, immediately zooming to 20 ms (stride=1) + retroactively checking up to 3
-     * skipped Mel frames in rel_q2_history (-60, -40, -20 ms) whenever a wake candidate rises. */
+     * playback, immediately zooming to 20 ms (stride=1) + retroactively checking up to
+     * NEARIC_SPOTTER_LOOKBACK_FRAMES skipped Mel frames in rel_q2_history whenever a wake candidate rises. */
     if (spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
         if (spotter->eval_phase > 0U) {
             --spotter->eval_phase;
@@ -1064,6 +1071,12 @@ bool nearic_wake_spotter_prepare_eval(nearic_wake_spotter_t *spotter,
     return true;
 }
 
+static bool lookback_eligible(const nearic_spotter_eval_job_t *job, size_t back)
+{
+    return back >= 1U && back <= job->lookback_count && back <= NEARIC_SPOTTER_LOOKBACK_FRAMES &&
+           job->frames_filled >= 16U + back && job->sustained_q2[back] >= 16U;
+}
+
 bool nearic_wake_spotter_run_eval(const nearic_wake_spotter_t *spotter,
                                   nearic_spotter_eval_job_t *job,
                                   nearic_spotter_timing_t *timing)
@@ -1071,16 +1084,21 @@ bool nearic_wake_spotter_run_eval(const nearic_wake_spotter_t *spotter,
     if (spotter == NULL || job == NULL || !spotter->initialized || !spotter->tflm_graph_ready) {
         return false;
     }
+    if (job->lookback_count > NEARIC_SPOTTER_LOOKBACK_FRAMES) {
+        job->lookback_count = (uint8_t)NEARIC_SPOTTER_LOOKBACK_FRAMES;
+    }
+    job->eval_count = 0U;
     uint8_t score_now = 0;
     if (!evaluate_snapshot_window(job, 0U, job->packed_mel, &score_now, timing)) {
         job->ok = false;
         return false;
     }
 
+    const bool now_at_threshold = score_now >= job->threshold_scaled;
     if (job->lookback_count > 0U &&
         job->was_unarmed &&
-        score_now >= SPOTTER_LOOKBACK_ARM_SCORE) {
-        spotter_fsm_state_t sim = {
+        (score_now >= SPOTTER_LOOKBACK_ARM_SCORE || now_at_threshold)) {
+        const spotter_fsm_state_t base = {
             .hit_streak = job->hit_streak,
             .hit_grace = job->hit_grace,
             .last_arm_score = job->last_arm_score,
@@ -1088,20 +1106,54 @@ bool nearic_wake_spotter_run_eval(const nearic_wake_spotter_t *spotter,
             .eval_phase = job->eval_phase,
             .threshold_scaled = job->threshold_scaled,
         };
-        for (size_t back = job->lookback_count; back >= 1U; --back) {
-            if (job->frames_filled >= 16U + back &&
-                job->sustained_q2[back] >= 16U) {
-                uint8_t score_back = 0;
-                if (evaluate_snapshot_window(job, back, job->packed_mel, &score_back, timing)) {
-                    job->scores[job->eval_count++] = score_back;
-                    if (spotter_fsm_step(&sim, score_back, SPOTTER_COARSE_STRIDE)) {
-                        job->scores[job->eval_count++] = score_now;
-                        job->out_score = score_now >= score_back ? score_now : score_back;
-                        job->triggered = true;
-                        job->ok = true;
-                        return true;
-                    }
+        /* Neighbour-first confirmation: a window already at threshold needs only its -20 ms
+         * predecessor to confirm the series, one graph call instead of replaying every slot. */
+        bool back1_done = false;
+        bool back1_ok = false;
+        uint8_t score_back1 = 0;
+        if (now_at_threshold && lookback_eligible(job, 1U)) {
+            back1_done = true;
+            back1_ok = evaluate_snapshot_window(job, 1U, job->packed_mel, &score_back1, timing);
+            if (back1_ok) {
+                spotter_fsm_state_t sim = base;
+                if (spotter_fsm_step(&sim, score_back1, SPOTTER_COARSE_STRIDE) ||
+                    spotter_fsm_step(&sim, score_now, SPOTTER_COARSE_STRIDE)) {
+                    job->scores[0] = score_back1;
+                    job->scores[1] = score_now;
+                    job->eval_count = 2U;
+                    job->out_score = score_now >= score_back1 ? score_now : score_back1;
+                    job->triggered = true;
+                    job->ok = true;
+                    return true;
                 }
+            }
+        }
+
+        /* Narrow peaks between 80 ms steps: replay the older slots chronologically (-N .. -20 ms),
+         * reusing the cached -20 ms score so no window is evaluated twice. */
+        spotter_fsm_state_t sim = base;
+        for (size_t back = job->lookback_count; back >= 1U; --back) {
+            if (!lookback_eligible(job, back)) {
+                continue;
+            }
+            uint8_t score_back = 0;
+            bool ok;
+            if (back == 1U && back1_done) {
+                ok = back1_ok;
+                score_back = score_back1;
+            } else {
+                ok = evaluate_snapshot_window(job, back, job->packed_mel, &score_back, timing);
+            }
+            if (!ok) {
+                continue;
+            }
+            job->scores[job->eval_count++] = score_back;
+            if (spotter_fsm_step(&sim, score_back, SPOTTER_COARSE_STRIDE)) {
+                job->scores[job->eval_count++] = score_now;
+                job->out_score = score_now >= score_back ? score_now : score_back;
+                job->triggered = true;
+                job->ok = true;
+                return true;
             }
         }
     }

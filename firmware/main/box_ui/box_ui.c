@@ -104,6 +104,13 @@ static void interactive(lv_obj_t *obj)
     lv_obj_set_style_opa(obj, LV_OPA_80, LV_STATE_PRESSED);
 }
 
+void box_pressed_fill(lv_obj_t *obj, uint32_t color)
+{
+    lv_obj_set_style_opa(obj, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(color), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_STATE_PRESSED);
+}
+
 static uint32_t foreground(box_variant_t variant)
 {
     switch (variant) {
@@ -670,6 +677,8 @@ lv_obj_t *box_chat_bubble(lv_obj_t *parent, const char *text, box_bubble_dir_t d
     lv_obj_set_flex_align(bubble, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
     lv_obj_set_style_pad_gap(bubble, 4, 0);
     fill(bubble, dir == BOX_BUBBLE_OUTGOING ? BOX_COLORS_MESSAGE_SENT : BOX_COLORS_SURFACE, 0);
+    /* A bubble in a scrolling chat answers a press with an opaque fill, never by blending the whole card. */
+    if (clickable) box_pressed_fill(bubble, dir == BOX_BUBBLE_OUTGOING ? BOX_COLORS_MESSAGE_SENT : BOX_COLORS_CONTROL);
 
     lv_obj_t *msg = box_text(bubble, text, body_font, BOX_COLORS_TEXT);
     lv_obj_set_style_max_width(msg, 228, 0);

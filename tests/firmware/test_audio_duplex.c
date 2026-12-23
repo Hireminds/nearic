@@ -19,11 +19,16 @@ static bool fail_psram, notified;
 static jmp_buf done;
 static afe_config_t config;
 static unsigned afe_attempts, fail_first_profiles, destroy_count;
+/* Free internal SRAM left by the balanced placement; the PSRAM-heavy one always leaves enough. */
+static size_t balance_free_internal = 64U * 1024U;
+static afe_memory_alloc_mode_t created_memory;
+static bool fail_feed_task;
+static const char *expect_format;
 
+/* Linear SR AEC only, never the full-duplex residual suppressor: RMNN balanced, RMNN PSRAM, MR PSRAM. */
 afe_config_t *afe_config_init(const char *format, void *models, afe_type_t type, afe_mode_t mode)
 {
-    assert(afe_attempts < 3 && !models && mode == AFE_MODE_LOW_COST);
-    assert(type == (afe_attempts == 0 ? AFE_TYPE_FD : AFE_TYPE_SR));
+    assert(afe_attempts < 3 && !models && mode == AFE_MODE_LOW_COST && type == AFE_TYPE_SR);
     assert(!strcmp(format, afe_attempts == 2 ? "MR" : "RMNN"));
     ++afe_attempts;
     config = (afe_config_t){.afe_type = type, .afe_mode = mode};
@@ -33,7 +38,16 @@ afe_config_t *afe_config_init(const char *format, void *models, afe_type_t type,
 static esp_afe_sr_data_t *create(afe_config_t *cfg)
 {
     assert(!cfg->se_init && cfg->aec_init && cfg->ns_init && cfg->vad_init);
+    assert(cfg->memory_alloc_mode == (afe_attempts == 1 ? AFE_MEMORY_ALLOC_INTERNAL_PSRAM_BALANCE
+                                                        : AFE_MEMORY_ALLOC_MORE_PSRAM));
+    created_memory = cfg->memory_alloc_mode;
     return afe_attempts > fail_first_profiles ? cfg : NULL;
+}
+
+size_t heap_caps_get_free_size(unsigned caps)
+{
+    assert(caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return created_memory == AFE_MEMORY_ALLOC_INTERNAL_PSRAM_BALANCE ? balance_free_internal : 64U * 1024U;
 }
 static void destroy(esp_afe_sr_data_t *data)
 {
@@ -112,11 +126,11 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
     if (!strcmp(name, "nearic_afe_in")) {
         assert(bytes == 6144 && ctx && priority == 6 && task && !feed_task);
         /* Probe each fallback without leaving a running duplex between tests. */
-        if (fail_first_profiles) {
+        if (fail_feed_task) {
             const nearic_audio_duplex_metadata_t meta = nearic_audio_duplex_get_metadata();
             assert(!strcmp(meta.afe_type, "SR") && !strcmp(meta.afe_mode, "LOW_COST"));
-            assert(!strcmp(meta.afe_format, fail_first_profiles == 1 ? "RMNN" : "MR"));
-            assert(meta.afe_channels == (fail_first_profiles == 1 ? 4U : 2U));
+            assert(!strcmp(meta.afe_format, expect_format));
+            assert(meta.afe_channels == (!strcmp(expect_format, "RMNN") ? 4U : 2U));
             return pdFAIL;
         }
         feed_task = fn;
@@ -153,18 +167,41 @@ void vTaskDelete(TaskHandle_t task) { (void)task; assert(false); }
 int main(int argc, char **argv)
 {
     fail_psram = argc == 2 && !strcmp(argv[1], "--fail-psram");
-    for (fail_first_profiles = 1; fail_first_profiles <= 3; ++fail_first_profiles) {
-        afe_attempts = 0;
-        assert(nearic_audio_duplex_start(NULL, NULL) == ESP_ERR_NO_MEM);
+    static const struct {
+        unsigned fail_first;
+        size_t balance_free;
+        unsigned attempts, destroys;
+        afe_memory_alloc_mode_t memory;
+        const char *format;
+        esp_err_t result;
+    } probes[] = {
+        /* Balanced placement keeps the 20 KiB Wi-Fi/TLS reserve: the first profile is used. */
+        {0, 20U * 1024U, 1, 1, AFE_MEMORY_ALLOC_INTERNAL_PSRAM_BALANCE, "RMNN", ESP_ERR_NO_MEM},
+        /* Balanced placement eats the reserve: destroyed at once, then PSRAM-heavy RMNN. */
+        {0, 20U * 1024U - 1U, 2, 2, AFE_MEMORY_ALLOC_MORE_PSRAM, "RMNN", ESP_ERR_NO_MEM},
+        {1, 64U * 1024U, 2, 1, AFE_MEMORY_ALLOC_MORE_PSRAM, "RMNN", ESP_ERR_NO_MEM},
+        {2, 64U * 1024U, 3, 1, AFE_MEMORY_ALLOC_MORE_PSRAM, "MR", ESP_ERR_NO_MEM},
+        {3, 64U * 1024U, 3, 0, AFE_MEMORY_ALLOC_MORE_PSRAM, NULL, ESP_ERR_NO_MEM},
+    };
+    fail_feed_task = true;
+    for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); ++p) {
+        afe_attempts = destroy_count = 0;
+        fail_first_profiles = probes[p].fail_first;
+        balance_free_internal = probes[p].balance_free;
+        expect_format = probes[p].format;
+        assert(nearic_audio_duplex_start(NULL, NULL) == probes[p].result);
         assert(!nearic_audio_duplex_is_running() && !notified);
-        assert(afe_attempts == (fail_first_profiles < 3 ? fail_first_profiles + 1 : 3));
-        assert(destroy_count == (fail_first_profiles < 3 ? fail_first_profiles : 2));
+        assert(afe_attempts == probes[p].attempts && destroy_count == probes[p].destroys);
+        assert(created_memory == probes[p].memory);
     }
-    fail_first_profiles = afe_attempts = 0;
+    fail_feed_task = false;
+    fail_first_profiles = afe_attempts = destroy_count = 0;
+    balance_free_internal = 64U * 1024U;
     assert(nearic_audio_duplex_start(NULL, NULL) == ESP_OK);
-    assert(psram_attempts == 1 && internal_attempts == (unsigned)fail_psram);
+    assert(psram_attempts == 1 && internal_attempts == (unsigned)fail_psram && !destroy_count);
     const nearic_audio_duplex_metadata_t meta = nearic_audio_duplex_get_metadata();
-    assert(afe_attempts == 1 && !strcmp(meta.afe_type, "FD") && !strcmp(meta.afe_mode, "LOW_COST"));
+    assert(afe_attempts == 1 && !strcmp(meta.afe_type, "SR") && !strcmp(meta.afe_mode, "LOW_COST"));
+    assert(created_memory == AFE_MEMORY_ALLOC_INTERNAL_PSRAM_BALANCE);
     assert(!strcmp(meta.afe_format, "RMNN") && meta.afe_channels == 4);
     nearic_audio_duplex_profile_until(1000);
     if (setjmp(done) == 0) feed_task(feed_buffer);

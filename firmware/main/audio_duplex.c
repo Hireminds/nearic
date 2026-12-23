@@ -20,6 +20,8 @@
 #define REF_RING_SAMPLES 8192        /* 512 ms fallback playback reference ring (allocated in PSRAM) */
 #define FEED_STACK_BYTES 6144
 #define FETCH_STACK_BYTES 16384 /* PSRAM first, internal SRAM fallback */
+/* Free internal 8-bit SRAM that must remain after ESP-AFE init for Wi-Fi/LwIP and TLS. */
+#define AFE_INTERNAL_RESERVE_BYTES (20U * 1024U)
 
 static const char tag[] = "nearic_duplex";
 
@@ -339,7 +341,7 @@ static void duplex_fetch_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static bool try_create_afe(const char *format, afe_type_t type)
+static bool try_create_afe(const char *format, afe_type_t type, afe_memory_alloc_mode_t memory_mode)
 {
     afe_config_t *cfg = afe_config_init(format, NULL, type, AFE_MODE_LOW_COST);
     if (cfg == NULL) {
@@ -355,7 +357,7 @@ static bool try_create_afe(const char *format, afe_type_t type)
     cfg->vad_min_noise_ms = 400;
     cfg->wakenet_init = false;
     cfg->agc_init = false;
-    cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+    cfg->memory_alloc_mode = memory_mode;
     cfg->afe_perferred_core = 1;
     cfg->afe_perferred_priority = tskIDLE_PRIORITY + 5;
     afe_config_t *checked = afe_config_check(cfg);
@@ -365,6 +367,17 @@ static bool try_create_afe(const char *format, afe_type_t type)
     }
     afe_iface = esp_afe_handle_from_config(checked);
     afe_data = (afe_iface != NULL) ? afe_iface->create_from_config(checked) : NULL;
+    if (afe_data != NULL && memory_mode == AFE_MEMORY_ALLOC_INTERNAL_PSRAM_BALANCE) {
+        /* Hot AFE buffers in internal SRAM keep AEC + NS inside the 32 ms block budget, but never at the
+         * cost of starving Wi-Fi/TLS: give the memory back and retry with PSRAM-heavy placement. */
+        const size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (free_int < AFE_INTERNAL_RESERVE_BYTES) {
+            ESP_LOGW(tag, "ESP-AFE %s balanced placement left free_int=%u < %u, falling back to PSRAM",
+                     format, (unsigned)free_int, (unsigned)AFE_INTERNAL_RESERVE_BYTES);
+            afe_iface->destroy(afe_data);
+            afe_data = NULL;
+        }
+    }
     if (afe_data != NULL) {
         /* ESP-SR may resolve conflicting settings during configuration checks. */
         afe_mode_name = checked->afe_mode == AFE_MODE_HIGH_PERF ? "HIGH_PERF" : "LOW_COST";
@@ -407,11 +420,13 @@ esp_err_t nearic_audio_duplex_start(nearic_audio_duplex_frame_cb_t on_frame, voi
      * The last fallback repacks the same microphone and reference into "MR".
      */
     afe_input_channels = 4;
-    /* Full-duplex AEC adds residual (nonlinear) echo suppression after the linear filter, so the BOX's own
-     * speech is removed from the microphone while it talks. Speech-recognition AEC remains the fallback. */
-    if (!try_create_afe("RMNN", AFE_TYPE_FD) && !try_create_afe("RMNN", AFE_TYPE_SR)) {
+    /* Linear speech-recognition AEC + WebRTC NS + VAD. The full-duplex (FD) residual echo suppressor with
+     * PSRAM placement took ~30.6 ms per 32 ms block during playback and starved fetch, so it is not used.
+     * Prefer hot buffers in internal SRAM when the 20 KiB reserve survives, then PSRAM-heavy placement. */
+    if (!try_create_afe("RMNN", AFE_TYPE_SR, AFE_MEMORY_ALLOC_INTERNAL_PSRAM_BALANCE) &&
+        !try_create_afe("RMNN", AFE_TYPE_SR, AFE_MEMORY_ALLOC_MORE_PSRAM)) {
         afe_input_channels = 2;
-        if (!try_create_afe("MR", AFE_TYPE_SR)) {
+        if (!try_create_afe("MR", AFE_TYPE_SR, AFE_MEMORY_ALLOC_MORE_PSRAM)) {
             ESP_LOGW(tag, "ESP-AFE initialization failed (free_int=%u)",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             return ESP_ERR_NO_MEM;

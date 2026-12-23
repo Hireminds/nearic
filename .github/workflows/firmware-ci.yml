@@ -81,6 +81,8 @@ jobs:
             firmware/main/audio_duplex.c -lm -o "$RUNNER_TEMP/nearic-audio-duplex-test"
           "$RUNNER_TEMP/nearic-audio-duplex-test"
           "$RUNNER_TEMP/nearic-audio-duplex-test" --fail-psram
+          cc "${flags[@]}" tests/firmware/test_hero_palette.c -o "$RUNNER_TEMP/nearic-hero-palette-test"
+          "$RUNNER_TEMP/nearic-hero-palette-test"
           cc "${flags[@]}" -I tests/firmware/stubs tests/firmware/test_voice_earcons.c \
             firmware/main/audio_player.c firmware/main/voice_earcon.c \
             -lm -o "$RUNNER_TEMP/nearic-voice-earcons-test"

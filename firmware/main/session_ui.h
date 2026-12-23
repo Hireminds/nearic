@@ -35,3 +35,8 @@ void nearic_session_audio_create(nearic_session_audio_t *audio, lv_obj_t *parent
                                  lv_event_cb_t back, lv_event_cb_t activate);
 void nearic_session_audio_show(nearic_session_audio_t *audio, nearic_session_title_t title,
                                bool active, bool available, const char *notice);
+/* Stop the animated wave in the chat header, e.g. when the chat overlay is hidden. */
+void nearic_session_chat_stop_wave(nearic_session_chat_t *chat);
+bool nearic_session_wave_animating(const lv_obj_t *wave);
+/* Pause or resume decorative animations below root during a touch gesture. */
+void nearic_session_pause_decor(lv_obj_t *root, bool paused);

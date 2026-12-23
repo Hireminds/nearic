@@ -16,3 +16,7 @@ const nearic_conversation_summary_t *nearic_conversation_ui_summary(void);
 void nearic_conversation_ui_close(void);
 bool nearic_conversation_ui_open_active(void);
 bool nearic_conversation_ui_visible(void);
+/* While a touch, drag or scroll is active, new pages update only the summary; the lists and the chat
+ * are rebuilt on the first tick after the gesture ends. */
+void nearic_conversation_ui_set_gesture(bool active);
+bool nearic_conversation_ui_rebuild_pending(void);
