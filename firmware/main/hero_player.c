@@ -8,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "hero_pack.h"
+#include "hero_palette.h"
 #include "hero_store.h"
 #include "miniz.h"
 #include "service_runtime.h"
@@ -32,12 +33,16 @@ static uint8_t active_frame_count;
 static uint8_t active_fps;
 static uint8_t active_flags;
 static uint8_t active_next_clip;
-static EXT_RAM_BSS_ATTR uint16_t active_palette[256];
+/* Hot 512-byte lookup table read for every pixel of every frame: keep it in internal SRAM, never PSRAM. */
+static uint16_t active_palette[256];
 static uint8_t current_frame;
 static int64_t next_frame_us;
 
 static nearic_demo_mode_t desired_mode = NEARIC_DEMO_MODE_IDLE;
 static bool desired_audio_playing;
+/* While Home is covered, state changes are recorded and the clip is decoded once it is shown again. */
+static bool hero_visible = true;
+static bool clip_sync_pending;
 
 static void render_current_frame(void)
 {
@@ -45,10 +50,7 @@ static void render_current_frame(void)
         return;
     }
     const uint8_t *src = indices_buf + (size_t)current_frame * active_pixels;
-    uint16_t *dst = frame_rgb565;
-    for (size_t i = 0; i < active_pixels; ++i) {
-        dst[i] = active_palette[src[i]];
-    }
+    nearic_hero_expand_indices(frame_rgb565, src, active_palette, active_pixels);
     lv_obj_invalidate(target_img);
 }
 
@@ -209,14 +211,10 @@ bool nearic_hero_player_init(lv_obj_t *img)
     return ok;
 }
 
-void nearic_hero_player_set_state(nearic_demo_mode_t mode, bool audio_playing)
+/* Load the clip for the desired state if the pack or the target clip changed. */
+static void sync_desired_clip(void)
 {
-    desired_mode = mode;
-    desired_audio_playing = audio_playing;
-    if (!initialized) {
-        return;
-    }
-
+    clip_sync_pending = false;
     uint32_t gen = 0U;
     bool switched = false;
     const bool allow_commit = !nearic_voice_presence_ota_locked();
@@ -225,7 +223,8 @@ void nearic_hero_player_set_state(nearic_demo_mode_t mode, bool audio_playing)
         return;
     }
     const bool pack_changed = (gen != active_generation) || (active_clip_idx == UINT8_MAX);
-    const uint8_t target = select_clip_index(pack, mode, audio_playing, active_clip_idx, pack_changed);
+    const uint8_t target = select_clip_index(pack, desired_mode, desired_audio_playing, active_clip_idx,
+                                             pack_changed);
     if (pack_changed || target != active_clip_idx) {
         (void)load_clip_from_pack(pack, gen, target);
     }
@@ -234,6 +233,37 @@ void nearic_hero_player_set_state(nearic_demo_mode_t mode, bool audio_playing)
     if (switched) {
         notify_hero_switched();
     }
+}
+
+void nearic_hero_player_set_state(nearic_demo_mode_t mode, bool audio_playing)
+{
+    desired_mode = mode;
+    desired_audio_playing = audio_playing;
+    if (!initialized) {
+        return;
+    }
+    if (!hero_visible) {
+        /* Decompressing a clip into PSRAM nobody can see only competes with touch and audio. */
+        clip_sync_pending = true;
+        return;
+    }
+    sync_desired_clip();
+}
+
+void nearic_hero_player_set_visible(bool visible)
+{
+    if (visible == hero_visible) {
+        return;
+    }
+    hero_visible = visible;
+    if (visible && initialized && clip_sync_pending) {
+        sync_desired_clip();
+    }
+}
+
+bool nearic_hero_player_is_visible(void)
+{
+    return hero_visible;
 }
 
 void nearic_hero_player_commit_pending(void)
@@ -254,7 +284,11 @@ void nearic_hero_player_commit_pending(void)
 
 void nearic_hero_player_tick(void)
 {
-    if (!initialized) {
+    if (!initialized || !hero_visible) {
+        return;
+    }
+    if (clip_sync_pending) {
+        sync_desired_clip();
         return;
     }
 

@@ -14,10 +14,15 @@ extern "C" {
 #define NEARIC_SPOTTER_MEL_BINS 40U
 #define NEARIC_SPOTTER_WINDOW_FRAMES 49U      /* Default 980 ms window for 1.x models */
 #define NEARIC_SPOTTER_MAX_WINDOW_FRAMES 64U  /* Up to 1280 ms window @ 20 ms stride for 2.x models */
-/* Buffered Mel frames for retroactive lookback: all 3 frames (-60/-40/-20 ms) skipped between
- * 80 ms (stride = 4) coarse evaluations keep their exact Mel rows and tail contrast. */
-#define NEARIC_SPOTTER_LOOKBACK_FRAMES 3U
+/* Buffered Mel frames for retroactive lookback: the 3 frames (-60/-40/-20 ms) skipped between
+ * 80 ms (stride = 4) coarse evaluations plus up to 2 more frames delivered in one 32 ms ESP-AFE
+ * double-frame burst keep their exact Mel rows and tail contrast instead of becoming overrun drops. */
+#define NEARIC_SPOTTER_LOOKBACK_FRAMES 5U
 #define NEARIC_SPOTTER_HISTORY_FRAMES (NEARIC_SPOTTER_MAX_WINDOW_FRAMES + NEARIC_SPOTTER_LOOKBACK_FRAMES)
+/* Current window plus every lookback slot: the most graph scores one evaluation job can record. */
+#define NEARIC_SPOTTER_MAX_EVAL_SCORES (1U + NEARIC_SPOTTER_LOOKBACK_FRAMES)
+/* Recent Mel rows summarized by the tail contrast histograms (must cover every lookback slot). */
+#define NEARIC_SPOTTER_TAIL_FRAMES 32U
 #define NEARIC_SPOTTER_COOLDOWN_FRAMES 45U    /* 900 ms refractory period after trigger */
 #define NEARIC_SPOTTER_ARENA_BYTES (96U * 1024U)
 #define NEARIC_SPOTTER_FFT_N 512U
@@ -46,8 +51,8 @@ typedef struct {
 /* Last 32 x 40 values and their 30 x 40 three-frame means, binned in 0.25 dB steps. */
 typedef struct {
     uint16_t raw[201], sustained[201];
-    uint8_t peak_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
-    uint8_t sustained_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
+    uint8_t peak_q2[NEARIC_SPOTTER_MAX_EVAL_SCORES];
+    uint8_t sustained_q2[NEARIC_SPOTTER_MAX_EVAL_SCORES];
 } nearic_spotter_tail_t;
 
 typedef struct {
@@ -68,8 +73,8 @@ typedef struct {
 typedef struct {
     uint8_t rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     int8_t packed_mel[NEARIC_SPOTTER_MAX_WINDOW_FRAMES * NEARIC_SPOTTER_MEL_BINS];
-    uint8_t peak_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
-    uint8_t sustained_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
+    uint8_t peak_q2[NEARIC_SPOTTER_MAX_EVAL_SCORES];
+    uint8_t sustained_q2[NEARIC_SPOTTER_MAX_EVAL_SCORES];
     uint32_t frontend_gen;
     uint32_t eval_frame_seq;
     uint32_t client_seq;
@@ -89,7 +94,7 @@ typedef struct {
     bool triggered;
     uint8_t out_score;
     uint8_t eval_count;
-    uint8_t scores[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
+    uint8_t scores[NEARIC_SPOTTER_MAX_EVAL_SCORES];
 } nearic_spotter_eval_job_t;
 
 /* Hot per-frame 512-pt FFT workspace (~6.0 KiB), placed in Internal 8-bit SRAM when available. */
@@ -109,8 +114,8 @@ typedef struct {
     int8_t mel_history[NEARIC_SPOTTER_MAX_WINDOW_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     uint8_t rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES][NEARIC_SPOTTER_MEL_BINS];
     uint8_t latched_rel_q2[NEARIC_SPOTTER_HISTORY_FRAMES][NEARIC_SPOTTER_MEL_BINS];
-    uint8_t latched_peak_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
-    uint8_t latched_sustained_q2[1U + NEARIC_SPOTTER_LOOKBACK_FRAMES];
+    uint8_t latched_peak_q2[NEARIC_SPOTTER_MAX_EVAL_SCORES];
+    uint8_t latched_sustained_q2[NEARIC_SPOTTER_MAX_EVAL_SCORES];
     nearic_spotter_tail_t tail;
     float noise_floor_db[NEARIC_SPOTTER_MEL_BINS];
     float min_curr_db[NEARIC_SPOTTER_MEL_BINS];
@@ -188,10 +193,13 @@ void nearic_wake_spotter_push_frame(nearic_wake_spotter_t *spotter,
 
 /*
  * Stage 2 (lock-free latest-window TFLite Micro evaluation on Core 0):
- * - prepare_eval copies the 2.68 KiB live Mel snapshot under the short frontend lock (< 50 us) and
+ * - prepare_eval copies the 2.76 KiB live Mel snapshot under the short frontend lock (< 50 us) and
  *   reports any frames skipped beyond NEARIC_SPOTTER_LOOKBACK_FRAMES in *out_overrun_drops without
  *   wiping rel_q2_history.
  * - run_eval packs int8 input windows on demand and invokes TFLite Micro under spotter_lock only.
+ *   When the current window already reaches the trigger threshold, the -20 ms neighbour is checked
+ *   first and confirms the series with one extra graph call; otherwise older lookback slots are
+ *   replayed in chronological order.
  * - commit_eval updates the confirmation FSM under the short frontend lock.
  */
 bool nearic_wake_spotter_prepare_eval(nearic_wake_spotter_t *spotter,

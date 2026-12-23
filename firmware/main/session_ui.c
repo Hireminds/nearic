@@ -22,9 +22,13 @@ static const uint8_t WAVE_KF_PCT[6][6] = {
     {100, 40,  90, 46, 26, 100},
 };
 
-static void live_wave_apply_phase(lv_obj_t *wrap, uint32_t phase_ms)
+/* Bar heights for one phase of the 960 ms cycle, or the resting heights when not animated. */
+static void live_wave_heights(uint32_t phase_ms, bool animated, int32_t out[6])
 {
-    if (wrap == NULL) return;
+    if (!animated) {
+        for (int i = 0; i < 6; ++i) out[i] = WAVE_BASE_H[i];
+        return;
+    }
     const uint32_t t = phase_ms % 960U;
     int seg = 0;
     while (seg < 4 && t >= WAVE_KF_T[seg + 1]) {
@@ -35,41 +39,68 @@ static void live_wave_apply_phase(lv_obj_t *wrap, uint32_t phase_ms)
     // Smoothstep ease-in-out approximation in [0..256]: 3x^2 - 2x^3
     const uint32_t s = (num * num * (768U - 2U * num)) >> 16;
 
-    const uint32_t count = lv_obj_get_child_count(wrap);
-    for (uint32_t i = 0; i < count && i < 6; ++i) {
-        lv_obj_t *bar = lv_obj_get_child(wrap, (int32_t)i);
-        if (bar == NULL) continue;
+    for (int i = 0; i < 6; ++i) {
         const int32_t p0 = WAVE_KF_PCT[seg][i];
         const int32_t p1 = WAVE_KF_PCT[seg + 1][i];
         const int32_t pct = p0 + (((p1 - p0) * (int32_t)s) >> 8);
         int32_t h = (18 * pct + 50) / 100;
         if (h > WAVE_BASE_H[i]) h = WAVE_BASE_H[i];
         if (h < 2) h = 2;
-        lv_obj_set_height(bar, h);
+        out[i] = h;
+    }
+}
+
+/* The phase lives in user data; RESTING marks a static wave. */
+#define WAVE_RESTING UINTPTR_MAX
+
+/* Draw the six bars of one fixed 18x18 object: animating them never touches the layout of the
+ * header or list around it, only this small area is redrawn. */
+static void live_wave_draw_cb(lv_event_t *e)
+{
+    lv_obj_t *wrap = lv_event_get_current_target_obj(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    if (wrap == NULL || layer == NULL) return;
+    const uintptr_t phase = (uintptr_t)lv_obj_get_user_data(wrap);
+    int32_t heights[6];
+    live_wave_heights((uint32_t)phase, phase != WAVE_RESTING, heights);
+
+    lv_area_t coords;
+    lv_obj_get_coords(wrap, &coords);
+    lv_draw_rect_dsc_t bar;
+    lv_draw_rect_dsc_init(&bar);
+    bar.bg_color = lv_obj_get_style_bg_color(wrap, LV_PART_MAIN);
+    bar.bg_opa = LV_OPA_COVER;
+    bar.radius = LV_RADIUS_CIRCLE;
+    const int32_t box = lv_area_get_height(&coords);
+    for (int i = 0; i < 6; ++i) {
+        /* 2 px bars with 1 px gaps, as the former centred flex row. */
+        const lv_area_t area = {
+            .x1 = coords.x1 + i * 3,
+            .x2 = coords.x1 + i * 3 + 1,
+            .y1 = coords.y1 + (box - heights[i]) / 2,
+            .y2 = coords.y1 + (box - heights[i]) / 2 + heights[i] - 1,
+        };
+        lv_draw_rect(layer, &bar, &area);
     }
 }
 
 static void live_wave_anim_cb(void *var, int32_t value)
 {
-    live_wave_apply_phase((lv_obj_t *)var, (uint32_t)value);
+    lv_obj_t *wrap = var;
+    lv_obj_set_user_data(wrap, (void *)(uintptr_t)(uint32_t)value);
+    lv_obj_invalidate(wrap);
 }
 
 static lv_obj_t *make_live_wave(lv_obj_t *parent, uint32_t color, bool animate)
 {
     lv_obj_t *wrap = plain_box(parent, 18, 18);
     lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_flex_flow(wrap, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(wrap, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(wrap, 1, 0);
-    for (int i = 0; i < 6; ++i) {
-        lv_obj_t *bar = plain_box(wrap, 2, WAVE_BASE_H[i]);
-        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(color), 0);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-    }
+    /* Carries the bar colour for the draw callback; the box background itself stays transparent. */
+    lv_obj_set_style_bg_color(wrap, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(wrap, LV_OPA_TRANSP, 0);
+    lv_obj_set_user_data(wrap, (void *)(animate ? (uintptr_t)0 : WAVE_RESTING));
+    lv_obj_add_event_cb(wrap, live_wave_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
     if (animate) {
-        live_wave_apply_phase(wrap, 0);
         lv_anim_t a;
         lv_anim_init(&a);
         lv_anim_set_var(&a, wrap);
@@ -80,6 +111,41 @@ static lv_obj_t *make_live_wave(lv_obj_t *parent, uint32_t color, bool animate)
         lv_anim_start(&a);
     }
     return wrap;
+}
+
+bool nearic_session_wave_animating(const lv_obj_t *wave)
+{
+    return wave != NULL && lv_anim_get((void *)wave, live_wave_anim_cb) != NULL;
+}
+
+/* Pause or resume every animation below root (decorative pulses, waves and activity dots). The root
+ * itself is skipped so its own scroll animation keeps running. */
+void nearic_session_pause_decor(lv_obj_t *root, bool paused)
+{
+    if (root == NULL) return;
+    const uint32_t count = lv_obj_get_child_count(root);
+    for (uint32_t i = 0; i < count; ++i) {
+        lv_obj_t *child = lv_obj_get_child(root, (int32_t)i);
+        lv_anim_t *a = lv_anim_get(child, NULL);
+        if (a != NULL) {
+            if (paused) lv_anim_pause(a);
+            else if (lv_anim_is_paused(a)) lv_anim_resume(a);
+        }
+        nearic_session_pause_decor(child, paused);
+    }
+}
+
+void nearic_session_chat_stop_wave(nearic_session_chat_t *chat)
+{
+    if (chat == NULL || chat->wave == NULL) return;
+    const uint32_t count = lv_obj_get_child_count(chat->wave);
+    for (uint32_t i = 0; i < count; ++i) {
+        lv_obj_t *wave = lv_obj_get_child(chat->wave, (int32_t)i);
+        if (lv_anim_delete(wave, live_wave_anim_cb)) {
+            lv_obj_set_user_data(wave, (void *)WAVE_RESTING);
+            lv_obj_invalidate(wave);
+        }
+    }
 }
 
 static void set_title(lv_obj_t *label, nearic_session_title_t title)
@@ -205,6 +271,8 @@ void nearic_session_chat_header(nearic_session_chat_t *chat, nearic_session_titl
                                 bool active, bool online)
 {
     set_title(chat->title, title);
+    /* Stop the old wave explicitly before its objects go away, then start the new one. */
+    nearic_session_chat_stop_wave(chat);
     lv_obj_clean(chat->wave);
     lv_obj_t *wave = make_live_wave(chat->wave, active && online ? BOX_COLORS_ACCENT : BOX_COLORS_MUTED,
                                     active && online);

@@ -122,7 +122,7 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t bytes,
     } else if (strcmp(name, "nearic_voice_ctl") == 0) {
         control = fn;
     } else if (strcmp(name, "nearic_spotter") == 0) {
-        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 3);
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 5);
         assert(fail_psram && spotter_external == 1);
         ++spotter_internal;
         spotter_worker = fn;
@@ -142,7 +142,7 @@ int xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name, uint32_
 {
     (void)ctx; (void)priority;
     if (!strcmp(name, "nearic_spotter")) {
-        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 3);
+        assert(bytes == 16384 && core == 0 && priority == tskIDLE_PRIORITY + 5);
         assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         ++spotter_external;
         if (fail_psram) return pdFAIL;
@@ -257,7 +257,7 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t client, const c
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "minFreeInt")) == 17000);
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "resetReason")) == 4);
         assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "afeMode")), "LOW_COST"));
-        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "afeType")), "FD"));
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(message, "afeType")), "SR"));
         ++boot_count;
         assert(cJSON_GetNumberValue(cJSON_GetObjectItem(message, "wsConnects")) == boot_count);
         assert(cJSON_IsTrue(cJSON_GetObjectItem(message, "hwMuted")) == hw_muted);
@@ -510,7 +510,10 @@ bool nearic_wake_spotter_prepare_eval(nearic_wake_spotter_t *spotter,
     (void)spotter;
     assert(in_spotter_worker && job != NULL);
     if (out_overrun_drops != NULL) {
-        *out_overrun_drops = (stub_pending_voiced_evals > 4U) ? (stub_pending_voiced_evals - 4U) : 0U;
+        /* The newest pending frame is evaluated; up to NEARIC_SPOTTER_LOOKBACK_FRAMES older ones stay
+         * eligible for lookback, matching wake_spotter.c. */
+        const uint32_t kept = 1U + NEARIC_SPOTTER_LOOKBACK_FRAMES;
+        *out_overrun_drops = (stub_pending_voiced_evals > kept) ? (stub_pending_voiced_evals - kept) : 0U;
     }
     if (!stub_eval_pending) {
         return false;
@@ -572,7 +575,7 @@ uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotte
 nearic_audio_duplex_metadata_t nearic_audio_duplex_get_metadata(void)
 {
     return (nearic_audio_duplex_metadata_t){.afe_format = "RMNN", .afe_channels = 4,
-                                             .afe_type = "FD", .afe_mode = "LOW_COST"};
+                                             .afe_type = "SR", .afe_mode = "LOW_COST"};
 }
 void nearic_audio_duplex_profile_until(uint64_t until_ms) { (void)until_ms; }
 nearic_duplex_timing_t nearic_audio_duplex_take_timing(void)
@@ -1486,9 +1489,10 @@ int main(int argc, char **argv)
     assert(last_turn_start_preroll_ms == 500 && preroll_sent == pre_before_burst + 25);
     assert(bin_sent_count == sent_before_burst + 54 && last_tx_sample == 1040);
     assert(frontend_resets == resets_before_burst);
-    /* Only the earlier 5-voiced-frame (100 ms > 80 ms) stall in FOLLOW_UP recorded 1 honest lookback
-     * overrun per FR-006; both 40-frame SPEAK bursts added 0 spotterDrops and 0 frontend resets. */
-    assert(barge_in_diag_count == barge_diags_before + 1 && last_diag_spotter_drops == 1U);
+    /* The earlier 5-voiced-frame (100 ms > 80 ms) stall in FOLLOW_UP stays within the 5-frame lookback
+     * (an 80 ms stride plus one 32 ms AFE burst), so it is no longer an overrun per FR-006; both 40-frame
+     * SPEAK bursts added 0 spotterDrops and 0 frontend resets. */
+    assert(barge_in_diag_count == barge_diags_before + 1 && last_diag_spotter_drops == 0U);
     expect_cue(NEARIC_EARCON_LISTEN);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 

@@ -35,6 +35,11 @@ static EXT_RAM_BSS_ATTR struct {
     nearic_conversation_summary_t home;
     nearic_answer_target_t target;
     cJSON *page;
+    /* The page the visible rows and bubbles were built from: their event data points into it, so it
+     * stays alive until the next rebuild even when a newer page has already replaced view.page. */
+    cJSON *shown;
+    /* A touch, drag or scroll is in progress: keep the widget under the finger, rebuild afterwards. */
+    bool hold;
     uint32_t epoch, choices;
     uint64_t next_poll, get_deadline, action_deadline;
     screen_t screen;
@@ -92,6 +97,13 @@ static bool closed(const cJSON *q)
            !strcmp(state, "cancelled") || !strcmp(state, "expired");
 }
 
+/* Replace the current page without freeing the one the visible widgets still point into. */
+static void replace_page(cJSON *next)
+{
+    if (view.page != NULL && view.page != view.shown) cJSON_Delete(view.page);
+    view.page = next;
+}
+
 static void refresh(void)
 {
     view.get_id[0] = 0;
@@ -128,6 +140,7 @@ void nearic_conversation_ui_close(void)
     view.target = (nearic_answer_target_t){0};
     view.from_chat = false;
     navigate(LISTS);
+    nearic_session_chat_stop_wave(&view.chat);
     if (view.chat.overlay) set_visible(view.chat.overlay, false);
     if (view.audio.overlay) set_visible(view.audio.overlay, false);
 }
@@ -308,6 +321,8 @@ static lv_obj_t *button(lv_obj_t *parent, const char *label, box_variant_t style
 {
     lv_obj_t *control = box_button(parent, label, &box_font_control, style);
     lv_obj_set_width(control, lv_pct(100));
+    /* Quiet buttons page through scrolling lists and the chat history. */
+    if (style == BOX_QUIET) box_pressed_fill(control, BOX_COLORS_SURFACE);
     lv_obj_add_event_cb(control, cb, LV_EVENT_CLICKED, data);
     return control;
 }
@@ -525,7 +540,7 @@ static void add_option(const cJSON *opt, unsigned i)
     lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_width(row, 1, 0);
     lv_obj_set_style_border_color(row, lv_color_hex(selected ? BOX_COLORS_ACCENT : BOX_COLORS_LINE), 0);
-    lv_obj_set_style_opa(row, LV_OPA_70, LV_STATE_PRESSED);
+    box_pressed_fill(row, BOX_COLORS_SURFACE);
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(row, choose, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
     lv_obj_t *marker = plain_box(row, 21, lv_font_get_line_height(&box_font_body));
@@ -703,6 +718,7 @@ static void render_overlay(void)
     lv_obj_clean(view.chat.list);
     set_visible(view.audio.overlay, false);
     if (view.screen != CHAT) {
+        nearic_session_chat_stop_wave(&view.chat);
         lv_obj_add_flag(view.chat.overlay, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(view.chat.title, "");
         if (view.screen == QUESTION) render_question(nearic_conversation_find(view.page, &view.target));
@@ -765,6 +781,19 @@ const nearic_conversation_summary_t *nearic_conversation_ui_summary(void)
     return &view.home;
 }
 
+void nearic_conversation_ui_set_gesture(bool active)
+{
+    if (view.hold == active) return;
+    view.hold = active;
+    nearic_session_pause_decor(view.chat.wave, active);
+    nearic_session_pause_decor(view.chat.list, active);
+}
+
+bool nearic_conversation_ui_rebuild_pending(void)
+{
+    return view.dirty;
+}
+
 void nearic_conversation_ui_create(lv_obj_t *parent, lv_obj_t *sessions, lv_obj_t *questions,
                                    nearic_request_ui_t *request)
 {
@@ -780,7 +809,8 @@ void nearic_conversation_ui_create(lv_obj_t *parent, lv_obj_t *sessions, lv_obj_
 /* Never move the read boundary while the owner is on the list, another page, or in settings. */
 static void mark_visible(void)
 {
-    if (view.screen != CHAT || view.audio_open || !view.loaded || *view.before || *view.action_id ||
+    /* A page that is not rendered yet (held during a gesture) has not been seen. */
+    if (view.dirty || view.screen != CHAT || view.audio_open || !view.loaded || *view.before || *view.action_id ||
         (field(view.page, "currentSession") && !nearic_conversation_find(view.page, &view.target)) ||
         lv_obj_get_scroll_bottom(view.chat.list) > 2) return;
     const char *through = text(view.page, "lastFinalId");
@@ -822,8 +852,7 @@ static void handle_page(cJSON *page)
             view.notice = NULL;
         }
     }
-    cJSON_Delete(view.page);
-    view.page = page;
+    replace_page(page);
     view.loaded = view.dirty = true;
     view.oversized = false;
     view.next_poll = now() + (is_settling() ? REFRESH_MS : RECONCILE_MS);
@@ -856,8 +885,7 @@ static void handle_result(cJSON *result)
         view.next_poll = now() + REFRESH_MS;
     } else if (!strcmp(error, "access_denied") || (*view.get_id && !strcmp(id, view.get_id) && *error)) {
         nearic_conversation_ui_close();
-        cJSON_Delete(view.page);
-        view.page = NULL;
+        replace_page(NULL);
         view.session_offset = view.question_offset = 0;
         view.reset_sessions = true;
         view.notice = "Разговор недоступен";
@@ -873,8 +901,7 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
     if (update.epoch != view.epoch || update.supported != view.supported || enabled != view.enabled) {
         bool uncertain = view.pending_answer || view.transcribing;
         nearic_conversation_ui_close();
-        cJSON_Delete(view.page);
-        view.page = NULL;
+        replace_page(NULL);
         view.action_id[0] = 0;
         view.pending_answer = false;
         view.epoch = update.epoch;
@@ -938,13 +965,20 @@ bool nearic_conversation_ui_tick(bool enabled, bool foreground)
             view.next_poll = t + REFRESH_MS;
         }
     }
-    bool changed = view.dirty;
-    if (changed) {
+    bool changed = false;
+    if (view.dirty) {
         summarize();
-        rebuild_list(view.sessions, true);
-        rebuild_list(view.questions, false);
-        render_overlay();
-        view.dirty = view.reset_scroll = view.reset_sessions = false;
+        /* During a gesture only the summary follows the new page; lv_obj_clean of the lists and chat
+         * would destroy the widget under the finger and restart a scroll, so it waits for release. */
+        if (!view.hold) {
+            rebuild_list(view.sessions, true);
+            rebuild_list(view.questions, false);
+            render_overlay();
+            view.dirty = view.reset_scroll = view.reset_sessions = false;
+            if (view.shown != view.page) cJSON_Delete(view.shown);
+            view.shown = view.page;
+            changed = true;
+        }
     }
     sync_voice_bar_levels();
     if (foreground) mark_visible();

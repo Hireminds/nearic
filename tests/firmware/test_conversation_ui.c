@@ -244,7 +244,7 @@ static void session_navigation(lv_obj_t *sessions)
     lv_indev_t *pointer = lv_indev_create();
     lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(pointer, read_touch);
-    lv_indev_set_scroll_limit(pointer, 16); /* Same movement threshold as the BOX pager. */
+    lv_indev_set_scroll_limit(pointer, 7); /* Same 7 px movement threshold as the BOX pager. */
     lv_indev_set_scroll_throw(pointer, 100); /* Stop at the last sample. */
     request_refresh();
     snapshot(false);
@@ -616,6 +616,40 @@ static void home_summary_updates(void)
     assert(!s->working && !s->waiting && !*s->status && !strcmp(s->title, "Renamed"));
 }
 
+/* A push that arrives during a touch, drag or scroll momentum updates the Home summary in place but
+ * keeps every list row alive until the gesture ends; then the lists are rebuilt at once. */
+static void deferred_rebuild(lv_obj_t *sessions)
+{
+    request_refresh();
+    snapshot(false);
+    tick();
+    assert(!nearic_conversation_ui_rebuild_pending() && label(sessions, "Other"));
+    lv_obj_t *first = lv_obj_get_child(sessions, 0);
+
+    nearic_conversation_ui_set_gesture(true);
+    request_refresh();
+    snapshot(false);
+    cJSON *active = cJSON_GetArrayItem(cJSON_GetObjectItem(incoming.snapshot, "sessions"), 0);
+    cJSON_AddStringToObject(active, "state", "working");
+    cJSON_AddStringToObject(active, "status", "Читаю файлы");
+    assert(!nearic_conversation_ui_tick(true, true));
+    lv_obj_update_layout(lv_screen_active());
+    assert(nearic_conversation_ui_rebuild_pending());
+    assert(lv_obj_get_child(sessions, 0) == first && !label(sessions, "Читаю файлы"));
+    const nearic_conversation_summary_t *s = nearic_conversation_ui_summary();
+    assert(s->working && !strcmp(s->status, "Читаю файлы"));
+    /* The held row still opens its session: the page it was built from outlives the replacement. */
+    click(sessions, "Codex · Work");
+    assert(nearic_conversation_ui_visible());
+    assert(!nearic_conversation_ui_tick(true, true));
+    nearic_conversation_ui_close();
+
+    nearic_conversation_ui_set_gesture(false);
+    assert(nearic_conversation_ui_tick(true, true));
+    lv_obj_update_layout(lv_screen_active());
+    assert(!nearic_conversation_ui_rebuild_pending() && label(sessions, "Читаю файлы"));
+}
+
 int main(void)
 {
     lv_init();
@@ -788,6 +822,7 @@ int main(void)
     assert(requests == settled_requests + 2U);
 
     home_summary_updates();
+    deferred_rebuild(sessions);
 
     incoming.epoch++;
     incoming.supported = false;

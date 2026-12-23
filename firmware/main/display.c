@@ -10,6 +10,7 @@
 #include "bsp/esp-bsp.h"
 #include "demo_ui.h"
 #include "esp_attr.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "lvgl.h"
@@ -596,6 +597,60 @@ static void display_flush_wait_cb(lv_display_t *disp)
     }
 }
 
+/* ~60 FPS frame budget for display refresh, animations and touch polling (CONFIG_LV_DEF_REFR_PERIOD). */
+#define NEARIC_LVGL_FRAME_MS 16U
+/* A touch poll this soon after the previous controller read returns nothing new. */
+#define NEARIC_TOUCH_COALESCE_US 12000
+
+/* esp_lvgl_port advances LVGL time in timer_period_ms steps from an esp_timer callback. A tick
+ * callback reads the same monotonic clock with 1 ms resolution, and LVGL then ignores the port's
+ * lv_tick_inc() increments, so the two sources never fight. */
+static uint32_t lvgl_tick_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static lv_indev_read_cb_t s_touch_read;
+static int64_t s_touch_read_us;
+
+static void coalesced_touch_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    s_touch_read(indev, data);
+    s_touch_read_us = esp_timer_get_time();
+}
+
+/* The GT911 interrupt wakes the port task for every report, including the release, and those reads
+ * always reach the controller. While a finger is down LVGL additionally polls on the indev timer;
+ * skip a poll that would repeat an I2C read made less than 12 ms ago on the shared bus. */
+static void touch_poll_timer_cb(lv_timer_t *timer)
+{
+    if (esp_timer_get_time() - s_touch_read_us < NEARIC_TOUCH_COALESCE_US) {
+        return;
+    }
+    lv_indev_read((lv_indev_t *)lv_timer_get_user_data(timer));
+}
+
+static void tune_lvgl_timing(lv_display_t *disp)
+{
+    lv_tick_set_cb(lvgl_tick_ms);
+    lv_timer_set_period(lv_display_get_refr_timer(disp), NEARIC_LVGL_FRAME_MS);
+    lv_timer_set_period(lv_anim_get_timer(), NEARIC_LVGL_FRAME_MS);
+
+    lv_indev_t *touch = bsp_display_get_input_dev();
+    if (touch == NULL || s_touch_read != NULL) {
+        return;
+    }
+    lv_timer_t *poll = lv_indev_get_read_timer(touch);
+    lv_indev_read_cb_t read = lv_indev_get_read_cb(touch);
+    if (poll == NULL || read == NULL || lv_indev_get_mode(touch) != LV_INDEV_MODE_EVENT) {
+        return;
+    }
+    s_touch_read = read;
+    lv_indev_set_read_cb(touch, coalesced_touch_read);
+    lv_timer_set_period(poll, NEARIC_LVGL_FRAME_MS);
+    lv_timer_set_cb(poll, touch_poll_timer_cb);
+}
+
 esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t action,
                               void (*renew_code)(void))
 {
@@ -626,6 +681,7 @@ esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t ac
     atomic_store(&s_disp_flushing, false);
     lv_display_add_event_cb(disp, on_display_flush_start, LV_EVENT_FLUSH_START, NULL);
     lv_display_set_flush_wait_cb(disp, display_flush_wait_cb);
+    tune_lvgl_timing(disp);
 
     lv_obj_t *screen = lv_screen_active();
     lv_obj_set_style_bg_color(screen, lv_color_hex(COLOR_CANVAS), 0);

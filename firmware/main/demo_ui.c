@@ -33,13 +33,14 @@ enum {
     SESSION_COUNT = 3,
     SETTINGS_ANIM_MS = 330,
     SETTINGS_ANIM_MIN_MS = 110,
-    SETTINGS_TOP_EDGE_PX = 40,
-    SETTINGS_HOME_OPEN_ZONE_Y = 185,
+    /* A closed Settings sheet is pulled down only from the top header, so lists below scroll freely. */
+    SETTINGS_HEADER_ZONE_PX = 36,
     SETTINGS_DRAG_LOCK_PX = 7,
     SETTINGS_HOR_CANCEL_PX = 12,
     SETTINGS_TAP_SLOP_PX = 16,
     SETTINGS_COMMIT_PX = 40,
-    SETTINGS_INDEV_SCROLL_LIMIT = 16,
+    /* Scrolling starts after 7 px, the same distance that locks a Settings sheet drag. */
+    SETTINGS_INDEV_SCROLL_LIMIT = 7,
 };
 
 typedef enum {
@@ -131,6 +132,7 @@ static EXT_RAM_BSS_ATTR struct {
     lv_obj_t *slot_wrap;
     box_voice_bar_t home_voice_bar;
     bool home_voice_created;
+    lv_obj_t *home_work_label; /* Step text of the live work indicator, updated in place during gestures. */
 
     // Sessions & Questions pages
     lv_obj_t *sessions_clock_label;
@@ -209,6 +211,7 @@ static EXT_RAM_BSS_ATTR struct {
     bool last_voice_wss;
     int last_minute;
     int last_volume_shown;
+    bool gesture_active;
 } ui;
 
 static void rebuild_home_dynamic(void);
@@ -418,6 +421,7 @@ static void rebuild_page_dots(void)
 
 static void show_overlay(active_overlay_t next)
 {
+    if (next != OVERLAY_CHAT) nearic_session_chat_stop_wave(&ui.chat);
     ui.overlay = next;
     set_visible(ui.chat.overlay, next == OVERLAY_CHAT);
     set_visible(ui.audio.overlay, next == OVERLAY_AUDIO);
@@ -792,21 +796,12 @@ static lv_indev_t *find_pointer_indev(void)
     return NULL;
 }
 
-static int32_t settings_open_zone_y(void)
-{
-    if (nearic_conversation_ui_visible()) return BOX_SIZE_TOUCH;
-    if (ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
-        return SETTINGS_HOME_OPEN_ZONE_Y;
-    }
-    return (ui.overlay != OVERLAY_NONE) ? BOX_SIZE_TOUCH : SETTINGS_TOP_EDGE_PX;
-}
-
 static void arm_settings_drag_at(const lv_point_t *pt)
 {
     ui.drag_start_x = pt->x;
     ui.drag_start_y = pt->y;
     ui.press_max_move = 0;
-    if (!ui.settings_open && pt->y <= settings_open_zone_y()) {
+    if (!ui.settings_open && pt->y <= SETTINGS_HEADER_ZONE_PX) {
         ui.sheet_drag = SHEET_DRAG_ARMED_OPEN;
     } else if (ui.settings_open) {
         ui.sheet_drag = SHEET_DRAG_ARMED_CLOSE;
@@ -1077,6 +1072,7 @@ static void rebuild_home_dynamic(void)
     // Rebuild bottom status slot (bottom: 5px -> y=189, h=46) matching AgentHomeFlow + HeroAnimationsFlow
     lv_obj_clean(ui.slot_wrap);
     ui.home_voice_created = false;
+    ui.home_work_label = NULL;
 
     if (!online) {
         lv_obj_t *hit = plain_box(ui.slot_wrap, 296, 46);
@@ -1130,6 +1126,7 @@ static void rebuild_home_dynamic(void)
             lv_obj_set_height(status, lv_font_get_line_height(&box_font_body));
             lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
             lv_obj_center(act);
+            ui.home_work_label = status;
         } else {
             const char *caption = summary->status && *summary->status ? summary->status : summary->title;
             lv_obj_t *lbl = box_text(hit, caption, &box_font_body,
@@ -1492,20 +1489,75 @@ static void apply_screen_command(nearic_demo_screen_t screen)
     }
 }
 
+static bool scrolling(const lv_obj_t *obj)
+{
+    return obj != NULL && lv_obj_is_scrolling(obj);
+}
+
+/* A finger is down, a drag or Settings sheet slide is in progress, or a list or the pager is still
+ * scrolling by momentum or snapping. */
+static bool user_gesture_active(void)
+{
+    lv_indev_t *indev = ui.bound_indev;
+    if (indev != NULL && (lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED ||
+                          lv_indev_get_scroll_obj(indev) != NULL)) {
+        return true;
+    }
+    if (ui.sheet_drag == SHEET_DRAG_ACTIVE ||
+        (ui.settings_sheet != NULL && lv_anim_get(ui.settings_sheet, settings_sheet_anim_cb) != NULL)) {
+        return true;
+    }
+    return scrolling(ui.pager) || scrolling(ui.sessions_list) || scrolling(ui.questions_list) ||
+           scrolling(ui.chat.list) || scrolling(ui.inbox_list);
+}
+
+/* Decorative pulses (orbs, waves, activity dots) stop while the finger moves and resume after it. */
+static void set_gesture_active(bool active)
+{
+    if (ui.gesture_active == active) return;
+    ui.gesture_active = active;
+    nearic_session_pause_decor(ui.orb_wrap, active);
+    nearic_session_pause_decor(ui.slot_wrap, active);
+    nearic_session_pause_decor(ui.sessions_list, active);
+    nearic_session_pause_decor(ui.chat_corner_wrap, active);
+    nearic_session_pause_decor(ui.chat.wave, active);
+    nearic_session_pause_decor(ui.chat.list, active);
+    nearic_conversation_ui_set_gesture(active);
+}
+
+/* While a live page waits for the gesture to end, keep the Home step text current without
+ * rebuilding the indicator. */
+static void refresh_home_work_label(void)
+{
+    if (ui.home_work_label == NULL || !live_conversations()) return;
+    const nearic_conversation_summary_t *summary = nearic_conversation_ui_summary();
+    if (!summary->working) return;
+    const char *caption = summary->status && *summary->status ? summary->status : "В работе";
+    if (strcmp(lv_label_get_text(ui.home_work_label), caption) != 0) {
+        lv_label_set_text(ui.home_work_label, caption);
+    }
+}
+
 static void ui_tick(lv_timer_t *timer)
 {
     (void)timer;
     if (ui.root == NULL || lv_obj_has_flag(ui.root, LV_OBJ_FLAG_HIDDEN)) {
+        nearic_hero_player_set_visible(false);
         return;
     }
 
+    const bool gesture = user_gesture_active();
+    set_gesture_active(gesture);
+
     const bool settings_fully_covering = ui.settings_open && ui.sheet_drag != SHEET_DRAG_ACTIVE &&
                                          ui.settings_sheet != NULL && lv_obj_get_y(ui.settings_sheet) == 0;
-    if (!settings_fully_covering && !nearic_conversation_ui_visible() &&
-        ui.overlay == OVERLAY_NONE && ui.active_page == 0) {
-        nearic_hero_player_tick();
-    } else {
+    const bool home_visible = !settings_fully_covering && !nearic_conversation_ui_visible() &&
+                              ui.overlay == OVERLAY_NONE && ui.active_page == 0;
+    nearic_hero_player_set_visible(home_visible);
+    if (!home_visible) {
         nearic_hero_player_commit_pending();
+    } else if (!gesture) {
+        nearic_hero_player_tick();
     }
     update_clock();
 
@@ -1563,6 +1615,8 @@ static void ui_tick(lv_timer_t *timer)
     if (conversations_changed) {
         if (ui.overlay != OVERLAY_NONE) show_overlay(OVERLAY_NONE);
         rebuild_page_dots();
+    } else if (gesture && nearic_conversation_ui_rebuild_pending()) {
+        refresh_home_work_label();
     }
     const bool playing = nearic_audio_player_is_playing();
     if (playing != ui.last_audio_playing || ui.pending_voice_stop_ui || voice_changed || conversations_changed) {
@@ -1580,7 +1634,8 @@ static void ui_tick(lv_timer_t *timer)
     if (playing) {
         uint8_t levels[BOX_VOICE_BARS];
         nearic_audio_player_get_levels(levels);
-        if (ui.home_voice_created) {
+        /* A covered Home bar would only dirty the layout of hidden objects. */
+        if (ui.home_voice_created && home_visible) {
             box_voice_bar_set_levels(&ui.home_voice_bar, levels);
         }
         if (ui.chat_voice_created && ui.overlay == OVERLAY_CHAT) {
@@ -1588,7 +1643,7 @@ static void ui_tick(lv_timer_t *timer)
         }
     } else if (has_voice &&
                (live_vst == NEARIC_PRESENCE_LISTEN || live_vst == NEARIC_PRESENCE_FOLLOW_UP) &&
-               ui.home_voice_created) {
+               ui.home_voice_created && home_visible) {
         box_voice_bar_set_levels(&ui.home_voice_bar, live_mic_levels);
     }
 
