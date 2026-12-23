@@ -305,10 +305,13 @@ static void update_tail(nearic_wake_spotter_t *spotter)
     t->sustained_q2[0] = peak_from_histogram(t->sustained, 12U);
 }
 
-static void pack_window(nearic_wake_spotter_t *spotter, size_t win_frames, size_t lookback)
+static void pack_window_snapshot(const uint8_t rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES][NEARIC_SPOTTER_MEL_BINS],
+                                 int peak_q2,
+                                 size_t win_frames,
+                                 size_t lookback,
+                                 int8_t *out_mel)
 {
     const size_t start = NEARIC_SPOTTER_HISTORY_FRAMES - lookback - win_frames;
-    const int peak_q2 = spotter->tail.peak_q2[lookback];
     int span_q2 = (peak_q2 * 118 + 50) / 100;
     if (span_q2 < 48) span_q2 = 48;   /* 12.0 dB minimum dynamic span */
     if (span_q2 > 192) span_q2 = 192; /* 48.0 dB maximum dynamic span */
@@ -327,19 +330,24 @@ static void pack_window(nearic_wake_spotter_t *spotter, size_t win_frames, size_
     }
 
     for (size_t f = 0; f < win_frames; ++f) {
+        int8_t *dst_row = out_mel + f * NEARIC_SPOTTER_MEL_BINS;
+        const uint8_t *src_row = rel_q2_history[start + f];
         for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
-            spotter->mel_history[f][m] = lut[spotter->rel_q2_history[start + f][m]];
+            dst_row[m] = lut[src_row[m]];
         }
     }
 }
 
-static bool evaluate_window(nearic_wake_spotter_t *spotter, size_t frames, size_t lookback,
-                            uint8_t *score, nearic_spotter_timing_t *timing)
+static bool evaluate_snapshot_window(const nearic_spotter_eval_job_t *job,
+                                     size_t lookback,
+                                     int8_t *mel_buf,
+                                     uint8_t *score,
+                                     nearic_spotter_timing_t *timing)
 {
     const int64_t start = timing ? esp_timer_get_time() : 0;
-    pack_window(spotter, frames, lookback);
+    pack_window_snapshot(job->rel_q2_history, job->peak_q2[lookback], job->win_frames, lookback, mel_buf);
     const int64_t packed = timing ? esp_timer_get_time() : 0;
-    const bool ok = nearic_tflm_eval_window(&spotter->mel_history[0][0], frames * NEARIC_SPOTTER_MEL_BINS, score);
+    const bool ok = nearic_tflm_eval_window(mel_buf, (size_t)job->win_frames * NEARIC_SPOTTER_MEL_BINS, score);
     if (timing) {
         timing->infer_us += (uint32_t)(esp_timer_get_time() - packed);
         ++timing->infer_calls;
@@ -350,22 +358,24 @@ static bool evaluate_window(nearic_wake_spotter_t *spotter, size_t frames, size_
 
 static uint8_t *spotter_alloc_aligned16(size_t bytes)
 {
-    const size_t aligned_bytes = (bytes + 15U) & ~(size_t)15U;
-    uint8_t *p = heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p != NULL) {
-        return p;
+    const size_t aligned_size = (bytes + 15U) & ~((size_t)15U);
+    void *ptr = heap_caps_aligned_calloc(16U, 1U, aligned_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ptr == NULL) {
+        ptr = heap_caps_aligned_calloc(16U, 1U, aligned_size, MALLOC_CAP_8BIT);
     }
-    return heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_8BIT);
+    return (uint8_t *)ptr;
 }
 
+/* Prefer internal 8-bit SRAM for hot FFT tables and per-frame scratch so bit-reversed butterfly
+ * accesses never thrash the 32 KiB DCACHE against PSRAM weights and TFLM tensor_arena. */
 static uint8_t *spotter_alloc_fast_aligned16(size_t bytes)
 {
-    const size_t aligned_bytes = (bytes + 15U) & ~(size_t)15U;
-    uint8_t *p = heap_caps_aligned_calloc(16U, 1U, aligned_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (p != NULL) {
-        return p;
+    const size_t aligned_size = (bytes + 15U) & ~((size_t)15U);
+    void *ptr = heap_caps_aligned_calloc(16U, 1U, aligned_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (ptr == NULL) {
+        return spotter_alloc_aligned16(bytes);
     }
-    return spotter_alloc_aligned16(bytes);
+    return (uint8_t *)ptr;
 }
 
 static void spotter_reset_attempt(nearic_wake_spotter_t *spotter)
@@ -435,13 +445,31 @@ static uint64_t pcm_frame_sum_sq(const int16_t pcm_frame[320], uint32_t *out_pea
 /* Everything derived from recent audio, but not the room noise floor or the cooldown. */
 static void spotter_clear_context(nearic_wake_spotter_t *spotter)
 {
+    ++spotter->frontend_gen;
     memset(spotter->mel_history, -128, sizeof(spotter->mel_history));
     memset(spotter->rel_q2_history, 0, sizeof(spotter->rel_q2_history));
+    memset(spotter->latched_rel_q2, 0, sizeof(spotter->latched_rel_q2));
+    memset(spotter->latched_peak_q2, 0, sizeof(spotter->latched_peak_q2));
+    memset(spotter->latched_sustained_q2, 0, sizeof(spotter->latched_sustained_q2));
     memset(&spotter->tail, 0, sizeof(spotter->tail));
     spotter->tail.raw[0] = TAIL_FRAMES * NEARIC_SPOTTER_MEL_BINS;
     spotter->tail.sustained[0] = (TAIL_FRAMES - 2U) * NEARIC_SPOTTER_MEL_BINS;
     memset(spotter->prev_pcm, 0, sizeof(spotter->prev_pcm));
     spotter->prev_pcm_valid = false;
+    spotter->eval_due = false;
+    spotter->latched_eval_due = false;
+    spotter->latched_end_of_speech = false;
+    spotter->frame_seq = 0;
+    spotter->last_client_seq = 0;
+    spotter->latched_frame_seq = 0;
+    spotter->latched_client_seq = 0;
+    spotter->latched_skipped_frames = 0;
+    spotter->latched_frames_filled = 0;
+    spotter->latched_hit_streak = 0;
+    spotter->latched_hit_grace = 0;
+    spotter->latched_last_arm_score = 0;
+    spotter->latched_zoom_remaining = 0;
+    spotter->latched_eval_phase = 0;
     spotter->frames_filled = 0;
     spotter->hit_streak = 0;
     spotter->hit_grace = 0;
@@ -482,6 +510,25 @@ void nearic_wake_spotter_reset_frontend(nearic_wake_spotter_t *spotter)
         return;
     }
     spotter_clear_context(spotter);
+}
+
+void nearic_wake_spotter_clear_pending(nearic_wake_spotter_t *spotter)
+{
+    if (spotter == NULL || !spotter->initialized) {
+        return;
+    }
+    ++spotter->frontend_gen;
+    spotter->hit_streak = 0U;
+    spotter->hit_grace = 0U;
+    spotter->last_arm_score = 0U;
+    spotter->eval_phase = 0U;
+    spotter->skipped_frames = 0U;
+    spotter->zoom_remaining = 0U;
+    spotter->speaker_voice_hangover = 0U;
+    spotter->eval_due = false;
+    spotter->latched_eval_due = false;
+    spotter->latched_end_of_speech = false;
+    spotter_reset_attempt(spotter);
 }
 
 esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_word_store_t *store)
@@ -605,16 +652,46 @@ uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotte
 _Static_assert(SPOTTER_COARSE_STRIDE - 1U <= NEARIC_SPOTTER_LOOKBACK_FRAMES,
                "Every frame skipped between coarse steps must stay eligible for lookback");
 
-/* Residual speaker echo gate while the speaker plays (speaker_active == true). Post-AEC residual
- * echo measures RMS ~15..170 and stays below +7 dB over the frozen per-band room floor, while
- * near-end speech measures RMS ~300..1500. Until near-end voice energy appears, the graph is not
- * called at all. Once it appears, a 240 ms window keeps evaluating through trailing unvoiced
- * consonants (e.g. the final "-t"). Quiet-room sensitivity (+4 dB, speaker idle) is unchanged. */
-#define SPOTTER_SPEAKER_MIN_RMS 180U
-#define SPOTTER_SPEAKER_MIN_SUST_Q2 28U /* +7.0 dB in 0.25 dB steps */
-#define SPOTTER_SPEAKER_VOICE_HANGOVER_FRAMES 12U
-#define SPOTTER_SPEAKER_MIN_SUM_SQ \
-    ((uint64_t)SPOTTER_SPEAKER_MIN_RMS * (uint64_t)SPOTTER_SPEAKER_MIN_RMS * 320ULL)
+typedef struct {
+    uint8_t hit_streak;
+    uint8_t hit_grace;
+    uint8_t last_arm_score;
+    uint8_t zoom_remaining;
+    uint8_t eval_phase;
+    uint8_t threshold_scaled;
+} spotter_fsm_state_t;
+
+static bool spotter_fsm_step(spotter_fsm_state_t *fsm, uint8_t score, uint8_t coarse_stride)
+{
+    if (score >= SPOTTER_ZOOM_ARM_SCORE) {
+        fsm->zoom_remaining = SPOTTER_ZOOM_HOLD_FRAMES;
+    }
+    const uint8_t thr = fsm->threshold_scaled;
+    const uint8_t confirm_thr = thr > 8U ? (uint8_t)(thr - 8U) : thr;
+    if (fsm->hit_streak == 0U) {
+        if (score >= thr) {
+            fsm->hit_streak = 1U;
+            fsm->hit_grace = 1U;
+            fsm->last_arm_score = score;
+        }
+        return false;
+    }
+
+    const uint16_t avg2 = (uint16_t)(((uint16_t)fsm->last_arm_score + (uint16_t)score + 1U) / 2U);
+    const uint8_t soft_confirm = confirm_thr > 8U ? (uint8_t)(confirm_thr - 8U) : confirm_thr;
+    if (score >= confirm_thr || (score >= soft_confirm && avg2 >= thr)) {
+        return true;
+    }
+    if (fsm->hit_grace > 0U) {
+        /* Bridge one 20 ms stop-consonant closure dip (e.g. before final "-t") without losing hit_streak. */
+        --fsm->hit_grace;
+    } else {
+        fsm->hit_streak = 0U;
+        fsm->hit_grace = 0U;
+        fsm->eval_phase = (uint8_t)(coarse_stride - 1U);
+    }
+    return false;
+}
 
 static void spotter_record_score(nearic_wake_spotter_t *spotter, uint8_t score)
 {
@@ -629,34 +706,21 @@ static void spotter_record_score(nearic_wake_spotter_t *spotter, uint8_t score)
 
 static bool spotter_step_fsm(nearic_wake_spotter_t *spotter, uint8_t score, uint8_t coarse_stride)
 {
-    if (score >= SPOTTER_ZOOM_ARM_SCORE) {
-        spotter->zoom_remaining = SPOTTER_ZOOM_HOLD_FRAMES;
-    }
-    const uint8_t thr = spotter->active_threshold_scaled;
-    const uint8_t confirm_thr = thr > 8U ? (uint8_t)(thr - 8U) : thr;
-    if (spotter->hit_streak == 0U) {
-        if (score >= thr) {
-            spotter->hit_streak = 1U;
-            spotter->hit_grace = 1U;
-            spotter->last_arm_score = score;
-        }
-        return false;
-    }
-
-    const uint16_t avg2 = (uint16_t)(((uint16_t)spotter->last_arm_score + (uint16_t)score + 1U) / 2U);
-    const uint8_t soft_confirm = confirm_thr > 8U ? (uint8_t)(confirm_thr - 8U) : confirm_thr;
-    if (score >= confirm_thr || (score >= soft_confirm && avg2 >= thr)) {
-        return true;
-    }
-    if (spotter->hit_grace > 0U) {
-        /* Bridge one 20 ms stop-consonant closure dip (e.g. before final "-t") without losing hit_streak. */
-        --spotter->hit_grace;
-    } else {
-        spotter->hit_streak = 0U;
-        spotter->hit_grace = 0U;
-        spotter->eval_phase = (uint8_t)(coarse_stride - 1U);
-    }
-    return false;
+    spotter_fsm_state_t fsm = {
+        .hit_streak = spotter->hit_streak,
+        .hit_grace = spotter->hit_grace,
+        .last_arm_score = spotter->last_arm_score,
+        .zoom_remaining = spotter->zoom_remaining,
+        .eval_phase = spotter->eval_phase,
+        .threshold_scaled = spotter->active_threshold_scaled,
+    };
+    const bool hit = spotter_fsm_step(&fsm, score, coarse_stride);
+    spotter->hit_streak = fsm.hit_streak;
+    spotter->hit_grace = fsm.hit_grace;
+    spotter->last_arm_score = fsm.last_arm_score;
+    spotter->zoom_remaining = fsm.zoom_remaining;
+    spotter->eval_phase = fsm.eval_phase;
+    return hit;
 }
 
 static void spotter_complete_trigger(nearic_wake_spotter_t *spotter)
@@ -666,57 +730,87 @@ static void spotter_complete_trigger(nearic_wake_spotter_t *spotter)
     spotter->eval_phase = 0U;
     spotter->skipped_frames = 0U;
     spotter->zoom_remaining = 0U;
+    spotter->eval_due = false;
+    spotter->latched_eval_due = false;
+    spotter->latched_end_of_speech = false;
     spotter->speaker_voice_hangover = 0U;
     spotter->cooldown_remaining = NEARIC_SPOTTER_COOLDOWN_FRAMES;
     spotter_finalize_attempt(spotter, true);
 }
 
-bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
-                                          const int16_t pcm_frame[320],
-                                          bool vad_speech,
-                                          bool speaker_active,
-                                          uint8_t *out_score_scaled)
+static void harvest_push_attempt(nearic_wake_spotter_t *spotter, nearic_spotter_push_result_t *out)
 {
-    return nearic_wake_spotter_process_frame_profiled(spotter, pcm_frame, vad_speech, speaker_active, out_score_scaled, NULL);
+    if (out != NULL && spotter->pending_attempt.ready) {
+        out->has_attempt = nearic_wake_spotter_take_attempt(spotter, &out->attempt);
+    }
 }
 
-bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
-                                               const int16_t pcm_frame[320],
-                                               bool vad_speech,
-                                               bool speaker_active,
-                                               uint8_t *out_score_scaled,
-                                               nearic_spotter_timing_t *timing)
+static void save_pre_shift_eval_state(nearic_wake_spotter_t *spotter)
 {
-    if (timing) *timing = (nearic_spotter_timing_t){0};
-    if (out_score_scaled != NULL) {
-        *out_score_scaled = 0;
+    memcpy(spotter->latched_rel_q2, spotter->rel_q2_history, sizeof(spotter->rel_q2_history));
+    memcpy(spotter->latched_peak_q2, spotter->tail.peak_q2, sizeof(spotter->tail.peak_q2));
+    memcpy(spotter->latched_sustained_q2, spotter->tail.sustained_q2, sizeof(spotter->tail.sustained_q2));
+    spotter->latched_frame_seq = spotter->frame_seq;
+    spotter->latched_client_seq = spotter->last_client_seq;
+    spotter->latched_skipped_frames = spotter->skipped_frames;
+    spotter->latched_frames_filled = spotter->frames_filled;
+    spotter->latched_hit_streak = spotter->hit_streak;
+    spotter->latched_hit_grace = spotter->hit_grace;
+    spotter->latched_last_arm_score = spotter->last_arm_score;
+    spotter->latched_zoom_remaining = spotter->zoom_remaining;
+    spotter->latched_eval_phase = spotter->eval_phase;
+}
+
+void nearic_wake_spotter_push_frame(nearic_wake_spotter_t *spotter,
+                                    const int16_t pcm_frame[320],
+                                    bool vad_speech,
+                                    bool speaker_active,
+                                    uint16_t ref_rms,
+                                    uint32_t client_seq,
+                                    bool profile,
+                                    nearic_spotter_push_result_t *out)
+{
+    if (out != NULL) {
+        *out = (nearic_spotter_push_result_t){0};
     }
     if (spotter == NULL || !spotter->initialized || !spotter->tflm_graph_ready ||
         spotter->fft_scratch == NULL || pcm_frame == NULL) {
-        return false;
+        return;
     }
 
-    const int64_t start = timing ? esp_timer_get_time() : 0;
+    /* If Core 0 has not consumed the last armed voiced window yet, preserve its exact unshifted
+     * spectrogram in case this incoming frame ends the utterance (trailing silence / echo gate close). */
+    const bool had_unlatched_due = spotter->eval_due && !spotter->latched_eval_due;
+    if (had_unlatched_due) {
+        save_pre_shift_eval_state(spotter);
+    }
+
+    const int64_t start = profile ? esp_timer_get_time() : 0;
     memmove(&spotter->rel_q2_history[0],
             &spotter->rel_q2_history[1],
             (NEARIC_SPOTTER_HISTORY_FRAMES - 1U) * NEARIC_SPOTTER_MEL_BINS);
     extract_40bin_rel_q2(
         spotter, pcm_frame, vad_speech, speaker_active, spotter->rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES - 1U]);
-    const int64_t extracted = timing ? esp_timer_get_time() : 0;
+    const int64_t extracted = profile ? esp_timer_get_time() : 0;
     update_tail(spotter);
-    if (timing) {
-        timing->feature_us = (uint32_t)(extracted - start);
-        timing->norm_us = (uint32_t)(esp_timer_get_time() - extracted);
+    if (profile && out != NULL) {
+        out->feature_us = (uint32_t)(extracted - start);
+        out->norm_us = (uint32_t)(esp_timer_get_time() - extracted);
     }
     if (spotter->frames_filled < NEARIC_SPOTTER_HISTORY_FRAMES) {
         ++spotter->frames_filled;
+    }
+    ++spotter->frame_seq;
+    spotter->last_client_seq = client_seq;
+    if (out != NULL) {
+        out->voice_q2 = nearic_wake_spotter_current_voice_q2(spotter);
     }
 
     if (vad_speech) {
         spotter->vad_hangover = 6U; /* 120 ms hangover preserves trailing unvoiced stops (-k/-t/-d/-ks) */
     }
 
-    if (spotter->cooldown_remaining > 0) {
+    if (spotter->cooldown_remaining > 0U) {
         --spotter->cooldown_remaining;
         spotter->hit_streak = 0;
         spotter->hit_grace = 0;
@@ -725,11 +819,19 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
         spotter->zoom_remaining = 0;
         spotter->vad_hangover = 0;
         spotter->speaker_voice_hangover = 0;
+        spotter->eval_due = false;
+        spotter->latched_eval_due = false;
+        spotter->latched_end_of_speech = false;
         spotter_reset_attempt(spotter);
-        return false;
+        return;
     }
     if ((!vad_speech && spotter->vad_hangover == 0U) || spotter->frames_filled < 16U) {
-        if (spotter->attempt_frames > 0U) {
+        if (had_unlatched_due) {
+            spotter->latched_eval_due = true;
+            spotter->latched_end_of_speech = true;
+        } else if (spotter->latched_eval_due) {
+            spotter->latched_end_of_speech = true;
+        } else if (spotter->attempt_frames > 0U) {
             spotter_finalize_attempt(spotter, false);
         }
         spotter->hit_streak = 0;
@@ -738,7 +840,12 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
         spotter->skipped_frames = 0;
         spotter->zoom_remaining = 0;
         spotter->speaker_voice_hangover = 0;
-        return false;
+        spotter->eval_due = spotter->latched_eval_due;
+        if (out != NULL) {
+            out->eval_due = spotter->eval_due;
+        }
+        harvest_push_attempt(spotter, out);
+        return;
     }
     if (!vad_speech && spotter->vad_hangover > 0U) {
         --spotter->vad_hangover;
@@ -748,25 +855,54 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
     const uint64_t frame_sum_sq = pcm_frame_sum_sq(pcm_frame, &frame_peak);
     spotter_accum_attempt_pcm(spotter, frame_sum_sq, frame_peak, speaker_active);
 
-    const size_t win_frames =
-        (spotter->model_window_frames >= 32U && spotter->model_window_frames <= NEARIC_SPOTTER_MAX_WINDOW_FRAMES)
-            ? (size_t)spotter->model_window_frames
-            : NEARIC_SPOTTER_WINDOW_FRAMES;
-
     spotter->last_sust_peak_q2 = spotter->tail.sustained_q2[0];
     if (spotter->last_sust_peak_q2 > spotter->attempt_sust_peak_q2) {
         spotter->attempt_sust_peak_q2 = spotter->last_sust_peak_q2;
     }
+
+    /* Speaker-referenced residual AEC echo gate: never compare residual echo against the quiet
+     * room floor (-75 dBFS), which would open on RMS ~20. Require real near-end energy over ref_rms. */
+    const uint32_t min_ref_rms = ((uint32_t)ref_rms * NEARIC_SPOTTER_SPEAKER_MIN_REF_RATIO_PCT + 99U) / 100U;
+    const uint32_t eff_min_rms = min_ref_rms > NEARIC_SPOTTER_SPEAKER_MIN_RMS
+        ? min_ref_rms
+        : NEARIC_SPOTTER_SPEAKER_MIN_RMS;
+    const uint64_t min_speaker_sum_sq = (uint64_t)eff_min_rms * (uint64_t)eff_min_rms * 320ULL;
+    const bool speaker_near_voice = vad_speech && frame_sum_sq >= min_speaker_sum_sq;
     if (!speaker_active) {
         spotter->speaker_voice_hangover = 0U;
-    } else if (frame_sum_sq >= SPOTTER_SPEAKER_MIN_SUM_SQ ||
-               spotter->last_sust_peak_q2 >= SPOTTER_SPEAKER_MIN_SUST_Q2) {
-        spotter->speaker_voice_hangover = SPOTTER_SPEAKER_VOICE_HANGOVER_FRAMES;
+    } else if (speaker_near_voice) {
+        spotter->speaker_voice_hangover = NEARIC_SPOTTER_SPEAKER_HANGOVER_FRAMES;
     } else if (spotter->speaker_voice_hangover > 0U) {
         --spotter->speaker_voice_hangover;
     }
+
+    uint8_t frame_max_q2 = 0U;
+    const uint8_t *cur_row = spotter->rel_q2_history[NEARIC_SPOTTER_HISTORY_FRAMES - 1U];
+    for (size_t m = 0; m < NEARIC_SPOTTER_MEL_BINS; ++m) {
+        if (cur_row[m] > frame_max_q2) {
+            frame_max_q2 = cur_row[m];
+        }
+    }
+    const bool unvoiced_consonant = !vad_speech && frame_sum_sq >= (320ULL * 40ULL * 40ULL) && frame_max_q2 >= 16U;
+    const bool frame_has_near_voice = speaker_active ? speaker_near_voice : (vad_speech || unvoiced_consonant);
+    if ((had_unlatched_due || spotter->latched_eval_due) && !frame_has_near_voice) {
+        /* Do not overwrite an unconsumed real voice window with trailing silence or residual speaker echo. */
+        spotter->latched_eval_due = true;
+        if (!vad_speech) {
+            spotter->latched_end_of_speech = true;
+        }
+        spotter->eval_due = true;
+        if (out != NULL) {
+            out->eval_due = true;
+        }
+        return;
+    }
+
     if (spotter->last_sust_peak_q2 < 16U) { /* +4 dB energy gate even on a skipped frame. */
-        if (spotter->attempt_frames >= 150U) {
+        if (had_unlatched_due) {
+            spotter->latched_eval_due = true;
+        }
+        if (!spotter->latched_eval_due && spotter->attempt_frames >= 150U) {
             spotter_finalize_attempt(spotter, false);
         }
         spotter->hit_streak = 0;
@@ -774,84 +910,365 @@ bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
         spotter->eval_phase = 0;
         spotter->skipped_frames = 0;
         spotter->zoom_remaining = 0;
-        return false;
+        spotter->eval_due = spotter->latched_eval_due;
+        if (out != NULL) {
+            out->eval_due = spotter->eval_due;
+        }
+        harvest_push_attempt(spotter, out);
+        return;
     }
     if (speaker_active && spotter->speaker_voice_hangover == 0U &&
         spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
-        /* Quiet residual AEC echo: keep the Mel history, call no graph. The first voiced frame
-         * evaluates at once (eval_phase == 0); later skipped frames remain eligible for lookback. */
-        if (spotter->attempt_frames >= 150U) {
+        /* Quiet residual AEC echo: keep the Mel history warm, call no graph. */
+        if (had_unlatched_due) {
+            spotter->latched_eval_due = true;
+        }
+        if (!spotter->latched_eval_due && spotter->attempt_frames >= 150U) {
             spotter_finalize_attempt(spotter, false);
         }
         spotter->eval_phase = 0;
         spotter->skipped_frames = 0;
-        return false;
+        spotter->eval_due = spotter->latched_eval_due;
+        if (out != NULL) {
+            out->eval_due = spotter->eval_due;
+        }
+        harvest_push_attempt(spotter, out);
+        return;
     }
+
+    /* Live speech continues: supersede any earlier latched end-of-utterance window,
+     * preserving lookback distance across any brief intermediate quiet frames. */
+    if (spotter->latched_eval_due) {
+        spotter->skipped_frames = spotter->latched_skipped_frames +
+                                  (spotter->frame_seq - spotter->latched_frame_seq);
+        spotter->latched_eval_due = false;
+        spotter->latched_end_of_speech = false;
+        if (spotter->eval_phase > 0U && spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
+            --spotter->eval_phase;
+        }
+        spotter->eval_due = true;
+        if (out != NULL) {
+            out->eval_due = true;
+        }
+        return;
+    }
+
+    if (had_unlatched_due) {
+        /* Core 0 has not picked up the pending evaluation yet: coalesce onto the newest window
+         * so the previous window becomes an intermediate lookback slot (or an honest overrun drop). */
+        ++spotter->skipped_frames;
+        if (spotter->eval_phase > 0U && spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
+            --spotter->eval_phase;
+        }
+        spotter->eval_due = true;
+        if (out != NULL) {
+            out->eval_due = true;
+        }
+        return;
+    }
+
     /* Adaptive stride: coarse scan every 80 ms (stride=4) both in background and during speaker
-     * playback, immediately zooming to 20 ms (stride=1) + retroactively checking the up to 3
+     * playback, immediately zooming to 20 ms (stride=1) + retroactively checking up to 3
      * skipped Mel frames in rel_q2_history (-60, -40, -20 ms) whenever a wake candidate rises. */
-    const uint8_t coarse_stride = SPOTTER_COARSE_STRIDE;
     if (spotter->hit_streak == 0U && spotter->zoom_remaining == 0U) {
         if (spotter->eval_phase > 0U) {
             --spotter->eval_phase;
-            if (spotter->skipped_frames < NEARIC_SPOTTER_LOOKBACK_FRAMES) {
-                ++spotter->skipped_frames;
-            }
+            ++spotter->skipped_frames;
             if (spotter->attempt_frames >= 150U) {
                 spotter_finalize_attempt(spotter, false);
+                harvest_push_attempt(spotter, out);
             }
-            return false;
+            return;
         }
-        spotter->eval_phase = (uint8_t)(coarse_stride - 1U);
+        spotter->eval_phase = (uint8_t)(SPOTTER_COARSE_STRIDE - 1U);
     } else if (spotter->zoom_remaining > 0U) {
         --spotter->zoom_remaining;
     }
 
+    spotter->eval_due = true;
+    if (out != NULL) {
+        out->eval_due = true;
+    }
+}
+
+bool nearic_wake_spotter_prepare_eval(nearic_wake_spotter_t *spotter,
+                                      nearic_spotter_eval_job_t *job,
+                                      uint32_t *out_overrun_drops)
+{
+    if (out_overrun_drops != NULL) {
+        *out_overrun_drops = 0U;
+    }
+    if (spotter == NULL || job == NULL || !spotter->initialized ||
+        !spotter->tflm_graph_ready || (!spotter->eval_due && !spotter->latched_eval_due)) {
+        return false;
+    }
+    const uint16_t win_frames =
+        (spotter->model_window_frames >= 32U && spotter->model_window_frames <= NEARIC_SPOTTER_MAX_WINDOW_FRAMES)
+            ? spotter->model_window_frames
+            : (uint16_t)NEARIC_SPOTTER_WINDOW_FRAMES;
+
+    const bool use_latched = spotter->latched_eval_due;
+    uint32_t skipped = use_latched ? spotter->latched_skipped_frames : spotter->skipped_frames;
+    if (skipped > NEARIC_SPOTTER_LOOKBACK_FRAMES) {
+        if (out_overrun_drops != NULL) {
+            *out_overrun_drops = skipped - NEARIC_SPOTTER_LOOKBACK_FRAMES;
+        }
+        skipped = NEARIC_SPOTTER_LOOKBACK_FRAMES;
+    }
+
+    if (use_latched) {
+        memcpy(job->rel_q2_history, spotter->latched_rel_q2, sizeof(spotter->latched_rel_q2));
+        memcpy(job->peak_q2, spotter->latched_peak_q2, sizeof(job->peak_q2));
+        memcpy(job->sustained_q2, spotter->latched_sustained_q2, sizeof(job->sustained_q2));
+        job->eval_frame_seq = spotter->latched_frame_seq;
+        job->client_seq = spotter->latched_client_seq;
+        job->frames_filled = spotter->latched_frames_filled;
+        job->hit_streak = spotter->latched_hit_streak;
+        job->hit_grace = spotter->latched_hit_grace;
+        job->last_arm_score = spotter->latched_last_arm_score;
+        job->zoom_remaining = spotter->latched_zoom_remaining;
+        job->eval_phase = spotter->latched_eval_phase;
+        job->was_unarmed = (spotter->latched_hit_streak == 0U);
+        job->is_latched = true;
+        job->from_latched_end = spotter->latched_end_of_speech;
+    } else {
+        memcpy(job->rel_q2_history, spotter->rel_q2_history, sizeof(spotter->rel_q2_history));
+        memcpy(job->peak_q2, spotter->tail.peak_q2, sizeof(job->peak_q2));
+        memcpy(job->sustained_q2, spotter->tail.sustained_q2, sizeof(job->sustained_q2));
+        job->eval_frame_seq = spotter->frame_seq;
+        job->client_seq = spotter->last_client_seq;
+        job->frames_filled = spotter->frames_filled;
+        job->hit_streak = spotter->hit_streak;
+        job->hit_grace = spotter->hit_grace;
+        job->last_arm_score = spotter->last_arm_score;
+        job->zoom_remaining = spotter->zoom_remaining;
+        job->eval_phase = spotter->eval_phase;
+        job->was_unarmed = (spotter->hit_streak == 0U);
+        job->is_latched = false;
+        job->from_latched_end = false;
+        spotter->skipped_frames = 0U;
+    }
+
+    job->frontend_gen = spotter->frontend_gen;
+    job->win_frames = win_frames;
+    job->lookback_count = (uint8_t)skipped;
+    job->threshold_scaled = spotter->active_threshold_scaled;
+    job->ok = false;
+    job->triggered = false;
+    job->out_score = 0U;
+    job->eval_count = 0U;
+
+    spotter->eval_due = false;
+    spotter->latched_eval_due = false;
+    spotter->latched_end_of_speech = false;
+    return true;
+}
+
+bool nearic_wake_spotter_run_eval(const nearic_wake_spotter_t *spotter,
+                                  nearic_spotter_eval_job_t *job,
+                                  nearic_spotter_timing_t *timing)
+{
+    if (spotter == NULL || job == NULL || !spotter->initialized || !spotter->tflm_graph_ready) {
+        return false;
+    }
     uint8_t score_now = 0;
-    if (!evaluate_window(spotter, win_frames, 0U, &score_now, timing)) {
-        spotter->hit_streak = 0;
-        spotter->hit_grace = 0;
-        spotter->skipped_frames = 0;
-        spotter->zoom_remaining = 0;
+    if (!evaluate_snapshot_window(job, 0U, job->packed_mel, &score_now, timing)) {
+        job->ok = false;
         return false;
     }
 
-    if (spotter->skipped_frames > 0U &&
-        spotter->hit_streak == 0U &&
+    if (job->lookback_count > 0U &&
+        job->was_unarmed &&
         score_now >= SPOTTER_LOOKBACK_ARM_SCORE) {
-        for (size_t back = spotter->skipped_frames; back >= 1U; --back) {
-            if (spotter->frames_filled >= 16U + back &&
-                spotter->tail.sustained_q2[back] >= 16U) {
+        spotter_fsm_state_t sim = {
+            .hit_streak = job->hit_streak,
+            .hit_grace = job->hit_grace,
+            .last_arm_score = job->last_arm_score,
+            .zoom_remaining = job->zoom_remaining,
+            .eval_phase = job->eval_phase,
+            .threshold_scaled = job->threshold_scaled,
+        };
+        for (size_t back = job->lookback_count; back >= 1U; --back) {
+            if (job->frames_filled >= 16U + back &&
+                job->sustained_q2[back] >= 16U) {
                 uint8_t score_back = 0;
-                if (evaluate_window(spotter, win_frames, back, &score_back, timing)) {
-                    spotter_record_score(spotter, score_back);
-                    if (spotter_step_fsm(spotter, score_back, coarse_stride)) {
-                        spotter_record_score(spotter, score_now);
-                        if (out_score_scaled != NULL) {
-                            *out_score_scaled = score_now >= score_back ? score_now : score_back;
-                        }
-                        spotter_complete_trigger(spotter);
+                if (evaluate_snapshot_window(job, back, job->packed_mel, &score_back, timing)) {
+                    job->scores[job->eval_count++] = score_back;
+                    if (spotter_fsm_step(&sim, score_back, SPOTTER_COARSE_STRIDE)) {
+                        job->scores[job->eval_count++] = score_now;
+                        job->out_score = score_now >= score_back ? score_now : score_back;
+                        job->triggered = true;
+                        job->ok = true;
                         return true;
                     }
                 }
             }
         }
     }
-    spotter->skipped_frames = 0U;
 
-    spotter_record_score(spotter, score_now);
+    job->scores[job->eval_count++] = score_now;
+    job->out_score = score_now;
+    job->ok = true;
+    return true;
+}
+
+bool nearic_wake_spotter_commit_eval(nearic_wake_spotter_t *spotter,
+                                     const nearic_spotter_eval_job_t *job,
+                                     uint8_t *out_score_scaled,
+                                     nearic_spotter_attempt_t *out_attempt,
+                                     bool *out_has_attempt,
+                                     bool *out_more_due)
+{
     if (out_score_scaled != NULL) {
-        *out_score_scaled = score_now;
+        *out_score_scaled = 0U;
     }
-    if (spotter_step_fsm(spotter, score_now, coarse_stride)) {
-        spotter_complete_trigger(spotter);
-        return true;
+    if (out_has_attempt != NULL) {
+        *out_has_attempt = false;
+    }
+    if (out_more_due != NULL) {
+        *out_more_due = false;
+    }
+    if (spotter == NULL || job == NULL || !spotter->initialized ||
+        job->frontend_gen != spotter->frontend_gen) {
+        return false;
+    }
+    /* Preserve legacy mel_history snapshot visibility for diagnostics/tests. */
+    memcpy(spotter->mel_history,
+           job->packed_mel,
+           (size_t)job->win_frames * NEARIC_SPOTTER_MEL_BINS);
+
+    if (!job->ok || job->eval_count == 0U) {
+        spotter->hit_streak = 0;
+        spotter->hit_grace = 0;
+        spotter->skipped_frames = 0;
+        spotter->zoom_remaining = 0;
+        spotter->eval_due = false;
+        spotter->latched_eval_due = false;
+        return false;
     }
 
-    if (spotter->attempt_frames >= 150U) {
-        spotter_finalize_attempt(spotter, false);
+    if (job->is_latched) {
+        /* Reconstruct the FSM state of the latched pre-silence/pre-gate window before replaying its scores. */
+        spotter->hit_streak = job->hit_streak;
+        spotter->hit_grace = job->hit_grace;
+        spotter->last_arm_score = job->last_arm_score;
+        spotter->zoom_remaining = job->zoom_remaining;
+        spotter->eval_phase = job->eval_phase;
+    }
+
+    for (uint8_t i = 0; i < job->eval_count; ++i) {
+        const uint8_t s = job->scores[i];
+        spotter_record_score(spotter, s);
+        if (spotter_step_fsm(spotter, s, SPOTTER_COARSE_STRIDE)) {
+            if ((uint8_t)(i + 1U) < job->eval_count) {
+                spotter_record_score(spotter, job->scores[i + 1U]);
+            }
+            if (out_score_scaled != NULL) {
+                *out_score_scaled = job->out_score;
+            }
+            spotter_complete_trigger(spotter);
+            if (out_attempt != NULL && out_has_attempt != NULL && spotter->pending_attempt.ready) {
+                *out_has_attempt = nearic_wake_spotter_take_attempt(spotter, out_attempt);
+            }
+            return true;
+        }
+    }
+
+    if (out_score_scaled != NULL) {
+        *out_score_scaled = job->out_score;
+    }
+    if (job->is_latched) {
+        /* A post-window quiet/echo frame already followed the latched window and it did not trigger. */
+        spotter->hit_streak = 0;
+        spotter->hit_grace = 0;
+        spotter->eval_phase = 0;
+        spotter->zoom_remaining = 0;
+        if (job->from_latched_end && spotter->attempt_frames > 0U && !spotter->eval_due) {
+            spotter_finalize_attempt(spotter, false);
+        } else if (spotter->attempt_frames >= 150U) {
+            spotter_finalize_attempt(spotter, false);
+        }
+    } else {
+        if (!spotter->eval_due && !spotter->latched_eval_due &&
+            (spotter->hit_streak > 0U || spotter->zoom_remaining > 0U) &&
+            spotter->skipped_frames > 0U) {
+            /* A new frame arrived in rel_q2_history while TFLM was running and candidate zoom is now armed. */
+            if (spotter->hit_streak == 0U && spotter->zoom_remaining > 0U) {
+                --spotter->zoom_remaining;
+            }
+            --spotter->skipped_frames;
+            spotter->eval_due = true;
+        }
+        if (spotter->attempt_frames >= 150U) {
+            spotter_finalize_attempt(spotter, false);
+        }
+    }
+    if (out_attempt != NULL && out_has_attempt != NULL && spotter->pending_attempt.ready) {
+        *out_has_attempt = nearic_wake_spotter_take_attempt(spotter, out_attempt);
+    }
+    if (out_more_due != NULL) {
+        *out_more_due = spotter->eval_due || spotter->latched_eval_due;
     }
     return false;
+}
+
+bool nearic_wake_spotter_process_frame_ref_profiled(nearic_wake_spotter_t *spotter,
+                                                    const int16_t pcm_frame[320],
+                                                    bool vad_speech,
+                                                    bool speaker_active,
+                                                    uint16_t ref_rms,
+                                                    uint8_t *out_score_scaled,
+                                                    nearic_spotter_timing_t *timing)
+{
+    if (timing != NULL) {
+        *timing = (nearic_spotter_timing_t){0};
+    }
+    if (out_score_scaled != NULL) {
+        *out_score_scaled = 0U;
+    }
+    if (spotter == NULL) {
+        return false;
+    }
+    nearic_spotter_push_result_t pushed = {0};
+    nearic_wake_spotter_push_frame(spotter, pcm_frame, vad_speech, speaker_active, ref_rms, 0U, timing != NULL, &pushed);
+    if (pushed.has_attempt) {
+        /* Keep pending_attempt available for callers of the single-thread API via take_attempt(). */
+        spotter->pending_attempt = pushed.attempt;
+    }
+    if (timing != NULL) {
+        timing->feature_us = pushed.feature_us;
+        timing->norm_us = pushed.norm_us;
+    }
+    if (!pushed.eval_due) {
+        return false;
+    }
+    nearic_spotter_eval_job_t job;
+    if (!nearic_wake_spotter_prepare_eval(spotter, &job, NULL)) {
+        return false;
+    }
+    (void)nearic_wake_spotter_run_eval(spotter, &job, timing);
+    return nearic_wake_spotter_commit_eval(spotter, &job, out_score_scaled, NULL, NULL, NULL);
+}
+
+bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter,
+                                               const int16_t pcm_frame[320],
+                                               bool vad_speech,
+                                               bool speaker_active,
+                                               uint8_t *out_score_scaled,
+                                               nearic_spotter_timing_t *timing)
+{
+    return nearic_wake_spotter_process_frame_ref_profiled(
+        spotter, pcm_frame, vad_speech, speaker_active, 0U, out_score_scaled, timing);
+}
+
+bool nearic_wake_spotter_process_frame_ex(nearic_wake_spotter_t *spotter,
+                                          const int16_t pcm_frame[320],
+                                          bool vad_speech,
+                                          bool speaker_active,
+                                          uint8_t *out_score_scaled)
+{
+    return nearic_wake_spotter_process_frame_ref_profiled(
+        spotter, pcm_frame, vad_speech, speaker_active, 0U, out_score_scaled, NULL);
 }
 
 bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
@@ -859,5 +1276,6 @@ bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter,
                                        bool vad_speech,
                                        uint8_t *out_score_scaled)
 {
-    return nearic_wake_spotter_process_frame_ex(spotter, pcm_frame, vad_speech, false, out_score_scaled);
+    return nearic_wake_spotter_process_frame_ref_profiled(
+        spotter, pcm_frame, vad_speech, false, 0U, out_score_scaled, NULL);
 }

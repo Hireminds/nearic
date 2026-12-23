@@ -1,0 +1,4 @@
+[mapping:nearic_unused_sr_bss]
+archive: libnsnet3.a
+entries:
+    * (extram_bss)
