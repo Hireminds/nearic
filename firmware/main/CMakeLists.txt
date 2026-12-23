@@ -15,10 +15,16 @@ idf_component_register(
     PRIV_REQUIRES app_update bootloader_support esp_app_format esp_driver_gpio esp_driver_usb_serial_jtag
                   esp_event esp_hw_support
                   esp_http_client esp_http_server esp_netif esp_partition esp_timer esp_wifi esphome__libsodium
-                  espressif__esp-sr espressif__esp-tflite-micro espressif__esp_websocket_client
+                  espressif__esp-nn espressif__esp-sr espressif__esp-tflite-micro espressif__esp_websocket_client
                   json lwip mbedtls nvs_flash spi_flash
     EMBED_FILES "setup/index.html" "setup/setup.css" "setup/setup.js" "models/wake_nearic_default.tflite"
+    LDFRAGMENTS "linker.lf"
 )
+
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=lv_display_flush_ready")
+if(CONFIG_IDF_TARGET_ESP32S3)
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_nn_conv_s8_esp32s3")
+endif()
 
 if(CONFIG_LV_USE_CUSTOM_MALLOC)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--undefined=lv_mem_init")

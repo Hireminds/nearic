@@ -440,56 +440,130 @@ esp_err_t nearic_wake_spotter_init(nearic_wake_spotter_t *spotter, nearic_wake_w
     return ESP_OK;
 }
 esp_err_t nearic_wake_spotter_reload(nearic_wake_spotter_t *spotter) { (void)spotter; return ESP_OK; }
-static unsigned profiled, frontend_resets, resets_seen;
-static int16_t first_after_reset;
+static uint8_t stub_voice_q2 = 64;
+static unsigned profiled, frontend_resets, push_calls;
+static uint16_t last_spotter_ref_rms;
+static bool stub_eval_pending, stub_pending_vad, stub_pending_speaker_active;
+static uint32_t stub_pending_seq, stub_pending_voiced_evals;
+static int16_t stub_pending_sample;
+
 void nearic_wake_spotter_reset_frontend(nearic_wake_spotter_t *spotter)
 {
     (void)spotter;
-    assert(in_spotter_worker);
+    assert(!in_spotter_worker);
+    stub_eval_pending = false;
+    stub_pending_vad = false;
+    stub_pending_voiced_evals = 0;
     ++frontend_resets;
 }
-bool nearic_wake_spotter_process_frame_profiled(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
-                                                bool vad, bool speaker_active, uint8_t *score,
-                                                nearic_spotter_timing_t *timing)
+
+void nearic_wake_spotter_clear_pending(nearic_wake_spotter_t *spotter)
 {
-    if (timing) {
+    (void)spotter;
+    assert(!in_spotter_worker);
+    stub_eval_pending = false;
+    stub_pending_vad = false;
+    stub_pending_voiced_evals = 0;
+}
+
+void nearic_wake_spotter_push_frame(nearic_wake_spotter_t *spotter,
+                                    const int16_t pcm[320],
+                                    bool vad,
+                                    bool speaker_active,
+                                    uint16_t ref_rms,
+                                    uint32_t client_seq,
+                                    bool profile,
+                                    nearic_spotter_push_result_t *out)
+{
+    (void)spotter;
+    assert(!in_spotter_worker && out != NULL);
+    *out = (nearic_spotter_push_result_t){
+        .voice_q2 = stub_voice_q2,
+        .eval_due = true,
+        .feature_us = profile ? 75U : 0U,
+        .norm_us = profile ? 65U : 0U,
+    };
+    if (stub_attempt.ready) {
+        out->has_attempt = true;
+        out->attempt = stub_attempt;
+        memset(&stub_attempt, 0, sizeof(stub_attempt));
+    }
+    ++push_calls;
+    last_spotter_ref_rms = ref_rms;
+    /* Latch an unevaluated voiced candidate across trailing silent frames, matching wake_spotter.c. */
+    if (!stub_eval_pending || vad || !stub_pending_vad) {
+        stub_pending_vad = vad;
+        stub_pending_speaker_active = speaker_active;
+        stub_pending_seq = client_seq;
+        stub_pending_sample = pcm[0];
+    }
+    if (vad) {
+        ++stub_pending_voiced_evals;
+    }
+    stub_eval_pending = true;
+}
+
+bool nearic_wake_spotter_prepare_eval(nearic_wake_spotter_t *spotter,
+                                      nearic_spotter_eval_job_t *job,
+                                      uint32_t *out_overrun_drops)
+{
+    (void)spotter;
+    assert(in_spotter_worker && job != NULL);
+    if (out_overrun_drops != NULL) {
+        *out_overrun_drops = (stub_pending_voiced_evals > 4U) ? (stub_pending_voiced_evals - 4U) : 0U;
+    }
+    if (!stub_eval_pending) {
+        return false;
+    }
+    memset(job, 0, sizeof(*job));
+    job->client_seq = stub_pending_seq;
+    job->packed_mel[0] = (int8_t)(stub_pending_vad ? 1 : 0);
+    job->packed_mel[1] = (int8_t)(stub_pending_speaker_active ? 1 : 0);
+    memcpy(&job->packed_mel[2], &stub_pending_sample, sizeof(stub_pending_sample));
+    stub_eval_pending = false;
+    stub_pending_vad = false;
+    stub_pending_voiced_evals = 0;
+    return true;
+}
+
+bool nearic_wake_spotter_run_eval(const nearic_wake_spotter_t *spotter,
+                                  nearic_spotter_eval_job_t *job,
+                                  nearic_spotter_timing_t *timing)
+{
+    (void)spotter;
+    assert(in_spotter_worker && job != NULL);
+    if (timing != NULL) {
         ++profiled;
-        *timing = (nearic_spotter_timing_t){.feature_us = 75, .norm_us = 65, .infer_us = 440, .infer_calls = 2};
+        *timing = (nearic_spotter_timing_t){.norm_us = 0, .infer_us = 440, .infer_calls = 2};
     }
-    (void)spotter; (void)pcm; (void)score;
-    assert(in_spotter_worker);
     ++spotter_calls;
-    detected_sample = pcm[0];
-    if (resets_seen != frontend_resets) {
-        resets_seen = frontend_resets;
-        first_after_reset = pcm[0];
-    }
-    last_spotter_speaker_active = speaker_active;
+    memcpy(&detected_sample, &job->packed_mel[2], sizeof(detected_sample));
+    last_spotter_speaker_active = (job->packed_mel[1] != 0);
     if (spotter_hook != NULL) {
         void (*fn)(void) = spotter_hook;
         spotter_hook = NULL;
         fn();
     }
-    return spotter_matches && vad;
-}
-
-bool nearic_wake_spotter_process_frame(nearic_wake_spotter_t *spotter, const int16_t pcm[320],
-                                       bool vad, uint8_t *score)
-{
-    return nearic_wake_spotter_process_frame_profiled(spotter, pcm, vad, false, score, NULL);
-}
-static uint8_t stub_voice_q2 = 64;
-
-bool nearic_wake_spotter_take_attempt(nearic_wake_spotter_t *spotter, nearic_spotter_attempt_t *out)
-{
-    (void)spotter;
-    if (!stub_attempt.ready || out == NULL) {
-        return false;
-    }
-    *out = stub_attempt;
-    memset(&stub_attempt, 0, sizeof(stub_attempt));
+    job->ok = true;
+    job->triggered = spotter_matches && (job->packed_mel[0] != 0);
     return true;
 }
+
+bool nearic_wake_spotter_commit_eval(nearic_wake_spotter_t *spotter,
+                                     const nearic_spotter_eval_job_t *job,
+                                     uint8_t *out_score_scaled,
+                                     nearic_spotter_attempt_t *out_attempt,
+                                     bool *out_has_attempt,
+                                     bool *out_more_due)
+{
+    (void)spotter; (void)out_attempt;
+    assert(in_spotter_worker && job != NULL);
+    if (out_score_scaled != NULL) *out_score_scaled = job->triggered ? 90U : 0U;
+    if (out_has_attempt != NULL) *out_has_attempt = false;
+    if (out_more_due != NULL) *out_more_due = false;
+    return job->ok && job->triggered;
+}
+
 uint8_t nearic_wake_spotter_current_voice_q2(const nearic_wake_spotter_t *spotter)
 {
     (void)spotter;
@@ -609,8 +683,11 @@ static void frame(uint16_t stream, uint8_t value, bool eof)
 
 static void capture_during_spotter(void)
 {
+    const bool prev = in_spotter_worker;
+    in_spotter_worker = false;
     capture_frame((int16_t[320]){64}, false, 0, NULL);
     capture_frame((int16_t[320]){65}, false, 0, NULL);
+    in_spotter_worker = prev;
 }
 
 static void inject_concurrent_downlink_during_spotter(void)
@@ -719,19 +796,20 @@ static void test_listen_end(void)
     expect_cue(NEARIC_EARCON_LISTEN_END);
 }
 
-/* Exercise the 64-frame detector ring independently of the uplink policy. */
+/* Exercise the 64-frame metadata ring independently of the uplink policy: Stage 1 updates the
+ * live Mel ring synchronously on every frame with ZERO discontinuity resets, while Core 0 drains
+ * metadata in microseconds and coalesces onto a single latest-window evaluation. */
 static void stall_spotter(bool expect_uplink)
 {
-    const unsigned sent = bin_sent_count, calls = spotter_calls, resets = frontend_resets;
+    const unsigned sent = bin_sent_count, pushed = push_calls, calls = spotter_calls, resets = frontend_resets;
     for (int f = 1; f <= 68; ++f) capture_frame((int16_t[320]){f}, false, 0, NULL);
     tick();
     assert(bin_sent_count == sent + (expect_uplink ? 68U : 0U));
     if (expect_uplink) assert(last_tx_sample == 68);
-    assert(spotter_calls == calls);
+    assert(push_calls == pushed + 68U && spotter_calls == calls);
     drain_spotter();
-    assert(spotter_calls == calls + 64 && detected_sample == 68);
-    /* Four copies were evicted: the detector restarts its window once, at the oldest survivor. */
-    assert(frontend_resets == resets + 1 && first_after_reset == 5);
+    assert(spotter_calls == calls + 1U && detected_sample == 68);
+    assert(frontend_resets == resets);
 }
 
 #ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
@@ -846,7 +924,7 @@ static void test_wake_only(const int16_t pcm[320])
     last_spotter_speaker_active = false;
     on_frame(pcm, true, 2900, NULL);
     spotter_matches = false;
-    assert(last_spotter_speaker_active);
+    assert(last_spotter_speaker_active && last_spotter_ref_rms == 3600U);
     assert(state() == NEARIC_PRESENCE_LISTEN && !nearic_audio_player_voice_stream_busy(15));
     tick();
     assert(turn_start_count == starts + 1 && last_turn_start_has_interrupted);
@@ -1371,10 +1449,14 @@ int main(int argc, char **argv)
     drain();
     tick();
     assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+    const unsigned resets_before_mute = frontend_resets;
     hw_muted = true;
     on_frame((int16_t[320]){0}, false, 0, NULL);
-    assert(state() == NEARIC_PRESENCE_SLEEP);
+    assert(state() == NEARIC_PRESENCE_SLEEP && frontend_resets == resets_before_mute);
     hw_muted = false;
+    spotter_matches = false;
+    on_frame((int16_t[320]){0}, false, 0, NULL);
+    assert(frontend_resets == resets_before_mute + 1U);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 
     /* A 40-frame burst during SPEAK (> old 16 cap, <= 64 cap) drains with zero drops,
@@ -1385,10 +1467,11 @@ int main(int argc, char **argv)
     frame(35, 5, false);
     assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(35));
     spotter_matches = false;
-    const unsigned calls_before_burst = spotter_calls, resets_before_burst = frontend_resets;
+    const unsigned pushed_before_burst = push_calls, calls_before_burst = spotter_calls, resets_before_burst = frontend_resets;
     for (int i = 1; i <= 40; ++i) capture_frame((int16_t[320]){i}, false, 0, NULL);
     drain_spotter();
-    assert(spotter_calls == calls_before_burst + 40 && frontend_resets == resets_before_burst);
+    assert(push_calls == pushed_before_burst + 40U && spotter_calls == calls_before_burst + 1U);
+    assert(frontend_resets == resets_before_burst);
     const unsigned starts_before_burst = turn_start_count, barge_diags_before = barge_in_diag_count;
     const unsigned sent_before_burst = bin_sent_count, pre_before_burst = preroll_sent;
     for (int i = 1; i <= 10; ++i) capture_frame((int16_t[320]){1000 + i}, false, 0, NULL);
@@ -1403,7 +1486,9 @@ int main(int argc, char **argv)
     assert(last_turn_start_preroll_ms == 500 && preroll_sent == pre_before_burst + 25);
     assert(bin_sent_count == sent_before_burst + 54 && last_tx_sample == 1040);
     assert(frontend_resets == resets_before_burst);
-    assert(barge_in_diag_count == barge_diags_before + 1 && last_diag_spotter_drops == 0);
+    /* Only the earlier 5-voiced-frame (100 ms > 80 ms) stall in FOLLOW_UP recorded 1 honest lookback
+     * overrun per FR-006; both 40-frame SPEAK bursts added 0 spotterDrops and 0 frontend resets. */
+    assert(barge_in_diag_count == barge_diags_before + 1 && last_diag_spotter_drops == 1U);
     expect_cue(NEARIC_EARCON_LISTEN);
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
 

@@ -58,13 +58,15 @@ typedef struct {
 static const char tag[] = "nearic_voice";
 
 /* Lock hierarchy (never invert!):
- * 1. ws_lifecycle_lock (guards ws_client creation/destruction & esp_websocket_client_send_*)
- * 2. spotter_lock      (guards g_spotter FFT/TFLM evaluation & weight reloads; never held inside voice_lock!)
- * 3. voice_lock        (fast state-machine lock; NEVER calls esp_websocket_client_send_*, audio_player_stream_write, or spotter!)
- * 4. tx_queue_lock     (leaf mutex guarding PSRAM outgoing TX ring)
+ * 1. ws_lifecycle_lock      (guards ws_client creation/destruction & esp_websocket_client_send_*)
+ * 2. spotter_lock           (guards g_spotter TFLM interpreter & weight reloads; never held inside voice_lock!)
+ * 3. spotter_frontend_lock  (leaf lock guarding g_spotter live Mel ring & FSM; never nests with voice_lock!)
+ * 4. voice_lock             (fast state-machine lock; NEVER calls esp_websocket_client_send_*, audio_player_stream_write, or spotter!)
+ * 5. tx_queue_lock          (leaf mutex guarding PSRAM outgoing TX ring)
  */
 static SemaphoreHandle_t ws_lifecycle_lock;
 static SemaphoreHandle_t spotter_lock;
+static SemaphoreHandle_t spotter_frontend_lock;
 static SemaphoreHandle_t voice_lock;
 static SemaphoreHandle_t tx_queue_lock;
 static TaskHandle_t control_task;
@@ -90,6 +92,8 @@ static nearic_voice_init_status_t g_init_status = {
 
 static nearic_wake_word_store_t g_store;
 static nearic_wake_spotter_t *g_spotter;
+static nearic_spotter_eval_job_t *g_spotter_eval_job;
+static bool spotter_reset_pending;
 static nearic_voice_preroll_t g_preroll;
 static uint8_t *g_preroll_storage;
 static uint8_t *g_preroll_drain_buf;
@@ -150,10 +154,11 @@ static bool downlink_eof_seen;
 static bool document_work_pending = false;
 static uint64_t last_progress_sent_ms;
 
-/* The producer and consumer only copy under voice_lock. No queue-space wait, no inference
- * under the lock. Capture timestamps and the matching speaker reference travel with PCM. */
-#define SPOTTER_QUEUE_CAP 64U
-#define SPOTTER_YIELD_FRAMES 8U /* Longest uninterrupted drain, 160 ms of audio. */
+/* Lightweight metadata tokens (no raw PCM queue, no discontinuity resets of rel_q2_history!).
+ * Stage 1 updates the live Mel ring synchronously on each 20 ms frame; Stage 2 on Core 0 drains
+ * metadata tokens in microseconds and evaluates the latest Mel window snapshot lock-free. */
+#define SPOTTER_META_CAP 64U
+#define SPOTTER_YIELD_FRAMES 8U
 #define SPOTTER_STACK_BYTES 16384U
 /* Core 0 strictly below esp_websocket_client RX (+6), nearic_voice_tx (+5), nearic_voice_ctl (+4)
  * and LVGL (+4), so Core 1 stays dedicated to nearic_audio (+7), nearic_afe_in (+6) and
@@ -162,26 +167,33 @@ static uint64_t last_progress_sent_ms;
 #define SPOTTER_TASK_CORE 0
 #define SPOTTER_TASK_PRIORITY (tskIDLE_PRIORITY + 3)
 
-_Static_assert(NEARIC_VOICE_PREROLL_MIN_FRAMES + SPOTTER_QUEUE_CAP <= NEARIC_VOICE_PREROLL_CAPACITY_FRAMES,
-               "Preroll ring must retain 500 ms across a full spotter queue");
+_Static_assert(NEARIC_VOICE_PREROLL_MIN_FRAMES + SPOTTER_META_CAP <= NEARIC_VOICE_PREROLL_CAPACITY_FRAMES,
+               "Preroll ring must retain 500 ms across a full metadata ring");
 _Static_assert(NEARIC_VOICE_PREROLL_CAPACITY_FRAMES + 4U <= VOICE_TX_QUEUE_CAP,
                "TX queue must hold turn_start, diagnostics and a full preroll drain");
 typedef struct {
-    int16_t pcm[NEARIC_VOICE_FRAME_SAMPLES];
     uint64_t captured_ms, queued_us;
     uint32_t epoch;
     uint32_t sequence;
+    uint32_t feature_us;
+    uint32_t norm_us;
     uint16_t ref_rms;
+    uint16_t clean_rms;
+    uint8_t voice_q2;
     bool vad_speech;
     bool speaker_active;
     bool in_window;
-    bool discontinuity;
-} spotter_frame_t;
+    bool meta_gap;
+    bool eval_due;
+    bool has_attempt;
+    nearic_spotter_attempt_t attempt;
+} spotter_meta_t;
 
 static TaskHandle_t spotter_task;
-static spotter_frame_t *spotter_queue;
+static spotter_meta_t *spotter_meta_ring;
 static size_t spotter_head, spotter_count;
-static uint32_t captured_frames, processed_frames, spotter_drops;
+static uint32_t captured_frames, processed_frames, spotter_drops, spotter_pushed_epoch;
+static bool spotter_clear_pending;
 
 typedef struct {
     bool active;
@@ -703,9 +715,9 @@ static void cancel_dictation_locked(void)
 
 /* Called with voice_lock on retirement or eviction. Frames already being examined
  * also count, so the control tick cannot close the window ahead of the last syllable. */
-static void retire_detection_locked(const spotter_frame_t *frame)
+static void retire_detection_locked(const spotter_meta_t *meta)
 {
-    if (frame->epoch == g_presence.detection_epoch && frame->in_window) {
+    if (meta->epoch == g_presence.detection_epoch && meta->in_window) {
         --g_presence.followup_pending;
     }
 }
@@ -715,8 +727,10 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
     (void)peak;
     (void)ctx;
     const uint64_t now = now_monotonic_ms();
+    const uint16_t clean_rms = nearic_pcm320_rms(pcm);
+
     xSemaphoreTake(voice_lock, portMAX_DELAY);
-    ++captured_frames;
+    const uint32_t seq = ++captured_frames;
     const bool muted = nearic_audio_volume_is_hw_muted();
     if (muted && dictation.question[0]) cancel_dictation_locked();
     const nearic_presence_state_t st = g_presence.state;
@@ -734,6 +748,7 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
     if (muted) {
         ++g_presence.detection_epoch;
         spotter_count = 0;
+        spotter_reset_pending = true;
         g_soft_barge.streak = 0;
         g_soft_barge.grace_used = false;
         nearic_voice_preroll_reset(&g_preroll);
@@ -747,6 +762,7 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
 
     /* A question owns this input exclusively. Do not save it as the next command's preroll. */
     if (dictation.question[0]) {
+        spotter_clear_pending = true;
         xSemaphoreGive(voice_lock);
         return;
     }
@@ -757,30 +773,77 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
     if (!g_presence.wss_connected || st == NEARIC_PRESENCE_LISTEN ||
         (st != NEARIC_PRESENCE_SPEAK && st != NEARIC_PRESENCE_FOLLOW_UP &&
          g_presence.activation_mode != NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP)) {
+        spotter_clear_pending = true;
         xSemaphoreGive(voice_lock);
         return;
     }
 
-    if (spotter_count == SPOTTER_QUEUE_CAP) {
-        retire_detection_locked(&spotter_queue[spotter_head]);
-        spotter_head = (spotter_head + 1U) % SPOTTER_QUEUE_CAP;
+    const uint32_t epoch = g_presence.detection_epoch;
+    const bool need_clear = spotter_clear_pending || (epoch != spotter_pushed_epoch);
+    spotter_clear_pending = false;
+    spotter_pushed_epoch = epoch;
+    const uint16_t ref_rms = st == NEARIC_PRESENCE_SPEAK ? nearic_audio_duplex_get_ref_rms() : 0U;
+    const bool speaker_active = st == NEARIC_PRESENCE_SPEAK || g_presence.wait_cue_playing ||
+                                nearic_audio_player_is_playing();
+    const bool in_window = st == NEARIC_PRESENCE_FOLLOW_UP && now < g_presence.follow_up_deadline_ms;
+    const uint64_t queued_us = spotter_diag_until_ms > now ? (uint64_t)esp_timer_get_time() : 0U;
+    const bool need_reset = spotter_reset_pending;
+    spotter_reset_pending = false;
+    xSemaphoreGive(voice_lock);
+
+    /* Stage 1: update the live Mel ring synchronously (~1.8 ms in internal SRAM) outside voice_lock.
+     * No raw PCM queue stands between ESP-AFE and the Mel history, so rel_q2_history never drops
+     * frames or resets its 1.28 s context during playback. */
+    nearic_spotter_push_result_t pushed = {0};
+    const bool spotter_ready = spotter_frontend_lock != NULL && atomic_load(&spotter_available) && g_spotter != NULL;
+    if (spotter_ready) {
+        xSemaphoreTake(spotter_frontend_lock, portMAX_DELAY);
+        if (g_spotter != NULL) {
+            if (need_reset) {
+                nearic_wake_spotter_reset_frontend(g_spotter);
+            } else if (need_clear) {
+                nearic_wake_spotter_clear_pending(g_spotter);
+            }
+            nearic_wake_spotter_push_frame(
+                g_spotter, pcm, vad_speech, speaker_active, ref_rms, seq, queued_us != 0U, &pushed);
+        }
+        xSemaphoreGive(spotter_frontend_lock);
+    }
+
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    if (epoch != g_presence.detection_epoch || nearic_audio_volume_is_hw_muted()) {
+        xSemaphoreGive(voice_lock);
+        return;
+    }
+    if (spotter_count == SPOTTER_META_CAP) {
+        const bool carry_eval = spotter_meta_ring[spotter_head].eval_due;
+        retire_detection_locked(&spotter_meta_ring[spotter_head]);
+        spotter_head = (spotter_head + 1U) % SPOTTER_META_CAP;
         --spotter_count;
-        spotter_queue[spotter_head].discontinuity = true;
+        spotter_meta_ring[spotter_head].meta_gap = true;
+        if (carry_eval) {
+            spotter_meta_ring[spotter_head].eval_due = true;
+        }
         ++spotter_drops;
     }
-    spotter_frame_t *frame = &spotter_queue[(spotter_head + spotter_count++) % SPOTTER_QUEUE_CAP];
-    memcpy(frame->pcm, pcm, sizeof(frame->pcm));
-    frame->discontinuity = false;
-    frame->vad_speech = vad_speech;
-    frame->captured_ms = now;
-    frame->epoch = g_presence.detection_epoch;
-    frame->sequence = captured_frames;
-    frame->ref_rms = st == NEARIC_PRESENCE_SPEAK ? nearic_audio_duplex_get_ref_rms() : 0;
-    frame->speaker_active = st == NEARIC_PRESENCE_SPEAK || g_presence.wait_cue_playing ||
-                            nearic_audio_player_is_playing();
-    frame->in_window = st == NEARIC_PRESENCE_FOLLOW_UP && now < g_presence.follow_up_deadline_ms;
-    if (frame->in_window) ++g_presence.followup_pending;
-    frame->queued_us = spotter_diag_until_ms > now ? (uint64_t)esp_timer_get_time() : 0;
+    spotter_meta_t *meta = &spotter_meta_ring[(spotter_head + spotter_count++) % SPOTTER_META_CAP];
+    meta->captured_ms = now;
+    meta->queued_us = queued_us;
+    meta->epoch = epoch;
+    meta->sequence = seq;
+    meta->feature_us = pushed.feature_us;
+    meta->norm_us = pushed.norm_us;
+    meta->ref_rms = ref_rms;
+    meta->clean_rms = clean_rms;
+    meta->voice_q2 = pushed.voice_q2;
+    meta->vad_speech = vad_speech;
+    meta->speaker_active = speaker_active;
+    meta->in_window = in_window;
+    meta->meta_gap = false;
+    meta->eval_due = pushed.eval_due;
+    meta->has_attempt = pushed.has_attempt;
+    meta->attempt = pushed.attempt;
+    if (meta->in_window) ++g_presence.followup_pending;
     xSemaphoreGive(voice_lock);
     xTaskNotifyGive(spotter_task);
 }
@@ -812,130 +875,61 @@ static void take_profile_locked(nearic_voice_diag_t *diag)
     diag->afe_fetch_avg_us = average_us(afe.fetch_us, afe.fetch_calls);
 }
 
-static void process_spotter_frame(const spotter_frame_t *frame, uint64_t dequeued_us)
+static void emit_spotter_attempt_diag_locked(const nearic_spotter_attempt_t *finished_attempt)
 {
-    const bool vad_speech = frame->vad_speech;
-    const uint16_t ref_rms = frame->ref_rms;
-    /* Run FFT + TFLite Micro outside voice_lock so WebSocket RX audio frames and keepalive
-     * pongs never wait behind spotter inference on ESP32-S3 PSRAM. */
-    bool spotter_hit = false;
-    uint8_t current_voice_q2 = 0;
-    const bool spotter_ready = spotter_lock != NULL && atomic_load(&spotter_available) && g_spotter != NULL;
-    nearic_spotter_attempt_t finished_attempt = {0};
-    nearic_spotter_timing_t timing = {0};
-    bool has_attempt = false;
-    if (spotter_ready) {
-        xSemaphoreTake(spotter_lock, portMAX_DELAY);
-        if (g_spotter != NULL) {
-            /* An evicted copy left a hole. Never splice the Hann overlap or the Mel window
-             * across it; the room noise floor stays. */
-            if (frame->discontinuity) nearic_wake_spotter_reset_frontend(g_spotter);
-            spotter_hit = nearic_wake_spotter_process_frame_profiled(
-                g_spotter, frame->pcm, vad_speech, frame->speaker_active, NULL, dequeued_us ? &timing : NULL);
-            current_voice_q2 = nearic_wake_spotter_current_voice_q2(g_spotter);
-            has_attempt = nearic_wake_spotter_take_attempt(g_spotter, &finished_attempt);
-        }
-        xSemaphoreGive(spotter_lock);
-    }
-
-    const uint16_t clean_rms = nearic_pcm320_rms(frame->pcm);
-    const bool followup_voice_energy = clean_rms >= VOICE_FOLLOWUP_MIN_PCM_RMS &&
-        (!spotter_ready || current_voice_q2 >= VOICE_FOLLOWUP_MIN_VOICE_Q2);
-
-    uint32_t listen_turn = 0;
-    xSemaphoreTake(voice_lock, portMAX_DELAY);
-    ++processed_frames;
-    retire_detection_locked(frame);
-    const uint32_t ahead = captured_frames - frame->sequence;
-    if (frame->epoch != g_presence.detection_epoch || nearic_audio_volume_is_hw_muted()) {
-        xSemaphoreGive(voice_lock);
+    if (spotter_diag_until_ms <= now_monotonic_ms()) {
         return;
     }
+    nearic_voice_diag_t sdiag = {
+        .event = NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT,
+        .spotter_hit = finished_attempt->triggered,
+        .peak_score = finished_attempt->peak_score,
+        .second_score = finished_attempt->second_score,
+        .threshold_scaled = finished_attempt->threshold,
+        .speech_ms = finished_attempt->speech_ms,
+        .eval_frames = finished_attempt->eval_frames,
+        .sust_peak_q2 = finished_attempt->sust_peak_q2,
+        .clean_rms = finished_attempt->clean_rms,
+        .clean_peak = finished_attempt->clean_peak,
+        .speaker_active = finished_attempt->speaker_active,
+    };
+    take_profile_locked(&sdiag);
+    enqueue_diag_locked(sdiag);
+}
 
-    if (frame->discontinuity) {
-        g_presence.followup_vad_streak = 0;
-        g_presence.followup_gap_frames = 0;
-        g_soft_barge.streak = 0;
-        g_soft_barge.grace_used = false;
-    }
-    if (dequeued_us && spotter_ready && frame->queued_us >= spotter_diag_since_us &&
-        spotter_diag_until_ms > now_monotonic_ms()) {
-        const uint32_t age = (uint32_t)(dequeued_us - frame->queued_us);
-        spotter_interval.queue_us += age;
-        if (age > spotter_interval.queue_max_us) spotter_interval.queue_max_us = age;
-        ++spotter_interval.frames;
-        spotter_interval.feature_us += timing.feature_us;
-        spotter_interval.norm_us += timing.norm_us;
-        spotter_interval.infer_us += timing.infer_us;
-        spotter_interval.infer_calls += timing.infer_calls;
-    }
-    if (has_attempt && spotter_diag_until_ms > now_monotonic_ms()) {
-        nearic_voice_diag_t sdiag = {
-            .event = NEARIC_VOICE_DIAG_SPOTTER_ATTEMPT,
-            .spotter_hit = finished_attempt.triggered,
-            .peak_score = finished_attempt.peak_score,
-            .second_score = finished_attempt.second_score,
-            .threshold_scaled = finished_attempt.threshold,
-            .speech_ms = finished_attempt.speech_ms,
-            .eval_frames = finished_attempt.eval_frames,
-            .sust_peak_q2 = finished_attempt.sust_peak_q2,
-            .clean_rms = finished_attempt.clean_rms,
-            .clean_peak = finished_attempt.clean_peak,
-            .speaker_active = finished_attempt.speaker_active,
-        };
-        take_profile_locked(&sdiag);
-        enqueue_diag_locked(sdiag);
-    }
-
+static uint32_t apply_spotter_hit_locked(uint32_t eval_client_seq)
+{
+    const uint32_t ahead = (eval_client_seq > 0U && captured_frames >= eval_client_seq)
+        ? (captured_frames - eval_client_seq)
+        : 0U;
     const nearic_presence_state_t cur_st = g_presence.state;
     if (cur_st == NEARIC_PRESENCE_SLEEP) {
-        if (spotter_hit &&
-            g_presence.wss_connected &&
+        if (g_presence.wss_connected &&
             g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
             char turn_id[37];
             generate_uuid_v4(turn_id);
             if (nearic_presence_on_wake_word(&g_presence, turn_id, 500U)) {
-                listen_turn = transmit_turn_start_and_preroll_locked(true, ahead);
+                return transmit_turn_start_and_preroll_locked(true, ahead);
             }
         }
     } else if (cur_st == NEARIC_PRESENCE_WORK) {
-        if (spotter_hit &&
-            g_presence.wss_connected &&
+        if (g_presence.wss_connected &&
             g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
             char turn_id[37];
             generate_uuid_v4(turn_id);
             if (nearic_presence_on_midwork_wake(&g_presence, turn_id, 500U)) {
                 nearic_audio_player_stop();
-                listen_turn = transmit_turn_start_and_preroll_locked(true, ahead);
+                return transmit_turn_start_and_preroll_locked(true, ahead);
             }
         }
     } else if (cur_st == NEARIC_PRESENCE_FOLLOW_UP) {
-        /* Only an onset that began inside the window can finish after its deadline. */
-        if (frame->in_window || g_presence.followup_vad_streak) {
-            const uint64_t elapsed = frame->captured_ms > g_presence.state_entered_ms
-                ? frame->captured_ms - g_presence.state_entered_ms : 0;
-            g_presence.followup_vad_streak = nearic_voice_followup_speech_step(
-                g_presence.followup_vad_streak, &g_presence.followup_gap_frames,
-                vad_speech, followup_voice_energy, false, elapsed);
-        }
-        if (spotter_hit || g_presence.followup_vad_streak >= VOICE_FOLLOWUP_SPEECH_FRAMES) {
-            char turn_id[37];
-            generate_uuid_v4(turn_id);
-            const bool started = spotter_hit
-                ? nearic_presence_on_wake_word(&g_presence, turn_id, 500U)
-                : nearic_presence_on_followup_speech(&g_presence, turn_id, 500U);
-            if (started) listen_turn = transmit_turn_start_and_preroll_locked(spotter_hit, ahead);
+        char turn_id[37];
+        generate_uuid_v4(turn_id);
+        if (nearic_presence_on_wake_word(&g_presence, turn_id, 500U)) {
+            return transmit_turn_start_and_preroll_locked(true, ahead);
         }
     } else if (cur_st == NEARIC_PRESENCE_SPEAK) {
-        if (vad_speech && followup_voice_energy) {
-            const uint32_t pct = ref_rms > 0 ? ((uint32_t)clean_rms * 100U) / ref_rms : 999U;
-            const uint32_t capped = pct > 999U ? 999U : pct;
-            if (capped > sb_stat_max_pct) sb_stat_max_pct = capped;
-            ++sb_stat_voice_frames;
-        }
-        /* A wake hit always stops playback locally. Only opt-in builds stream
-         * other speech to the service for a decision during playback. */
-        if (spotter_hit && g_presence.wss_connected) {
+        if (g_presence.wss_connected) {
             uint32_t tracked_id = 0;
             const uint32_t played = nearic_audio_player_flush_barge_in(&tracked_id);
             const uint32_t exact_played_ms = nearic_voice_played_ms(
@@ -949,21 +943,93 @@ static void process_spotter_frame(const spotter_frame_t *frame, uint64_t dequeue
                     g_presence.turn.playback_stream_id = 0;
                 }
                 promote_soft_barge_to_listen_locked(now_monotonic_ms(), true);
-                listen_turn = turn_generation;
+                return turn_generation;
             } else {
                 char turn_id[37];
                 generate_uuid_v4(turn_id);
                 if (nearic_presence_on_barge_in(&g_presence, turn_id, exact_played_ms, 500U)) {
-                    listen_turn = transmit_turn_start_and_preroll_locked(true, ahead);
+                    return transmit_turn_start_and_preroll_locked(true, ahead);
                 }
             }
-        } else if (soft_barge_enabled && !g_soft_barge.active &&
-                   g_presence.wss_connected &&
-                   !active_playback_is_cue &&
-                   g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
+        }
+    }
+    return 0;
+}
+
+static uint32_t apply_meta_token_locked(const spotter_meta_t *meta,
+                                        uint64_t dequeued_us,
+                                        nearic_spotter_attempt_t *deferred_attempt,
+                                        bool *has_deferred_attempt)
+{
+    ++processed_frames;
+    retire_detection_locked(meta);
+    if (meta->epoch != g_presence.detection_epoch || nearic_audio_volume_is_hw_muted()) {
+        return 0;
+    }
+
+    if (meta->meta_gap) {
+        g_presence.followup_vad_streak = 0;
+        g_presence.followup_gap_frames = 0;
+        g_soft_barge.streak = 0;
+        g_soft_barge.grace_used = false;
+    }
+
+    const bool spotter_ready = atomic_load(&spotter_available) && g_spotter != NULL;
+    if (dequeued_us && spotter_ready && meta->queued_us >= spotter_diag_since_us &&
+        spotter_diag_until_ms > now_monotonic_ms()) {
+        const uint32_t age = (uint32_t)(dequeued_us - meta->queued_us);
+        spotter_interval.queue_us += age;
+        if (age > spotter_interval.queue_max_us) spotter_interval.queue_max_us = age;
+        ++spotter_interval.frames;
+        spotter_interval.feature_us += meta->feature_us;
+        spotter_interval.norm_us += meta->norm_us;
+    }
+    if (meta->has_attempt) {
+        if (*has_deferred_attempt) {
+            emit_spotter_attempt_diag_locked(deferred_attempt);
+        }
+        *deferred_attempt = meta->attempt;
+        *has_deferred_attempt = true;
+    }
+
+    const bool vad_speech = meta->vad_speech;
+    const uint16_t clean_rms = meta->clean_rms;
+    const uint16_t ref_rms = meta->ref_rms;
+    const bool followup_voice_energy = clean_rms >= VOICE_FOLLOWUP_MIN_PCM_RMS &&
+        (!spotter_ready || meta->voice_q2 >= VOICE_FOLLOWUP_MIN_VOICE_Q2);
+    const uint32_t ahead = captured_frames - meta->sequence;
+
+    const nearic_presence_state_t cur_st = g_presence.state;
+    if (cur_st == NEARIC_PRESENCE_FOLLOW_UP) {
+        /* Only an onset that began inside the window can finish after its deadline. */
+        if (meta->in_window || g_presence.followup_vad_streak) {
+            const uint64_t elapsed = meta->captured_ms > g_presence.state_entered_ms
+                ? meta->captured_ms - g_presence.state_entered_ms : 0;
+            g_presence.followup_vad_streak = nearic_voice_followup_speech_step(
+                g_presence.followup_vad_streak, &g_presence.followup_gap_frames,
+                vad_speech, followup_voice_energy, false, elapsed);
+        }
+        if (g_presence.followup_vad_streak >= VOICE_FOLLOWUP_SPEECH_FRAMES) {
+            char turn_id[37];
+            generate_uuid_v4(turn_id);
+            if (nearic_presence_on_followup_speech(&g_presence, turn_id, 500U)) {
+                return transmit_turn_start_and_preroll_locked(false, ahead);
+            }
+        }
+    } else if (cur_st == NEARIC_PRESENCE_SPEAK) {
+        if (vad_speech && followup_voice_energy) {
+            const uint32_t pct = ref_rms > 0 ? ((uint32_t)clean_rms * 100U) / ref_rms : 999U;
+            const uint32_t capped = pct > 999U ? 999U : pct;
+            if (capped > sb_stat_max_pct) sb_stat_max_pct = capped;
+            ++sb_stat_voice_frames;
+        }
+        if (soft_barge_enabled && !g_soft_barge.active &&
+            g_presence.wss_connected &&
+            !active_playback_is_cue &&
+            g_presence.activation_mode == NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP) {
             /* Short system cues (wait reactions) are interrupted only by the wake word or tap; agent speech,
              * including progress lead-ins, accepts a voice barge-in. */
-            const bool in_cooldown = frame->captured_ms < g_soft_barge.cooldown_until_ms;
+            const bool in_cooldown = meta->captured_ms < g_soft_barge.cooldown_until_ms;
             if (nearic_voice_soft_barge_step(
                     &g_soft_barge.streak,
                     &g_soft_barge.grace_used,
@@ -979,9 +1045,72 @@ static void process_spotter_frame(const spotter_frame_t *frame, uint64_t dequeue
             }
         }
     }
+    return 0;
+}
 
+static bool run_latest_spotter_eval(uint32_t target_epoch, uint64_t latest_queued_us, uint32_t *out_listen_turn)
+{
+    *out_listen_turn = 0;
+    const bool spotter_ready = spotter_lock != NULL && spotter_frontend_lock != NULL &&
+                               atomic_load(&spotter_available) && g_spotter != NULL && g_spotter_eval_job != NULL;
+    if (!spotter_ready) {
+        return false;
+    }
+
+    uint32_t overrun_drops = 0;
+    bool prepared = false;
+    bool spotter_hit = false;
+    bool has_attempt = false;
+    bool more_due = false;
+    nearic_spotter_attempt_t finished_attempt = {0};
+    nearic_spotter_timing_t timing = {0};
+
+    const uint64_t eval_start_us = latest_queued_us ? (uint64_t)esp_timer_get_time() : 0U;
+    const bool profile = eval_start_us != 0U && latest_queued_us >= spotter_diag_since_us &&
+                         eval_start_us < spotter_diag_until_ms * 1000ULL;
+
+    xSemaphoreTake(spotter_lock, portMAX_DELAY);
+    if (g_spotter != NULL && g_spotter_eval_job != NULL) {
+        xSemaphoreTake(spotter_frontend_lock, portMAX_DELAY);
+        prepared = nearic_wake_spotter_prepare_eval(g_spotter, g_spotter_eval_job, &overrun_drops);
+        xSemaphoreGive(spotter_frontend_lock);
+
+        if (prepared) {
+            (void)nearic_wake_spotter_run_eval(g_spotter, g_spotter_eval_job, profile ? &timing : NULL);
+
+            xSemaphoreTake(spotter_frontend_lock, portMAX_DELAY);
+            spotter_hit = nearic_wake_spotter_commit_eval(
+                g_spotter, g_spotter_eval_job, NULL, &finished_attempt, &has_attempt, &more_due);
+            xSemaphoreGive(spotter_frontend_lock);
+        }
+    }
+    const uint32_t eval_client_seq = prepared ? g_spotter_eval_job->client_seq : 0U;
+    xSemaphoreGive(spotter_lock);
+
+    if (!prepared) {
+        return false;
+    }
+
+    xSemaphoreTake(voice_lock, portMAX_DELAY);
+    spotter_drops += overrun_drops;
+    if (target_epoch == g_presence.detection_epoch && !nearic_audio_volume_is_hw_muted()) {
+        if (profile && spotter_diag_until_ms > now_monotonic_ms()) {
+            spotter_interval.norm_us += timing.norm_us;
+            spotter_interval.infer_us += timing.infer_us;
+            spotter_interval.infer_calls += timing.infer_calls;
+        }
+        if (has_attempt) {
+            emit_spotter_attempt_diag_locked(&finished_attempt);
+        }
+        if (spotter_hit) {
+            *out_listen_turn = apply_spotter_hit_locked(eval_client_seq);
+            more_due = false;
+        }
+    } else {
+        more_due = false;
+    }
     xSemaphoreGive(voice_lock);
-    cue_listen(listen_turn);
+    return more_due;
 }
 
 static void spotter_worker(void *arg)
@@ -989,31 +1118,76 @@ static void spotter_worker(void *arg)
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        size_t batch = 0;
+        size_t eval_batch = 0;
         for (;;) {
+            uint32_t listen_turn = 0;
+            uint32_t eval_epoch = 0;
+            uint64_t eval_queued_us = 0;
+            bool want_eval = false;
+            bool has_deferred_attempt = false;
+            nearic_spotter_attempt_t deferred_attempt = {0};
+
+            /* Drain all waiting lightweight metadata tokens in microseconds without replaying stale TFLM calls. */
             xSemaphoreTake(voice_lock, portMAX_DELAY);
-            if (!spotter_count) {
-                xSemaphoreGive(voice_lock);
+            while (spotter_count > 0U && listen_turn == 0U) {
+                const spotter_meta_t meta = spotter_meta_ring[spotter_head];
+                spotter_head = (spotter_head + 1U) % SPOTTER_META_CAP;
+                --spotter_count;
+                const uint64_t dequeue = meta.queued_us ? (uint64_t)esp_timer_get_time() : 0U;
+                const bool profile = dequeue != 0U && meta.queued_us >= spotter_diag_since_us &&
+                                     dequeue < spotter_diag_until_ms * 1000ULL;
+                if (meta.epoch == g_presence.detection_epoch) {
+                    listen_turn = apply_meta_token_locked(
+                        &meta, profile ? dequeue : 0U, &deferred_attempt, &has_deferred_attempt);
+                    if (meta.eval_due && listen_turn == 0U && g_presence.state != NEARIC_PRESENCE_LISTEN) {
+                        want_eval = true;
+                        eval_epoch = meta.epoch;
+                        eval_queued_us = meta.queued_us;
+                    }
+                }
+            }
+            if (listen_turn != 0U || g_presence.state == NEARIC_PRESENCE_LISTEN) {
+                want_eval = false;
+                spotter_clear_pending = true;
+            }
+            if (has_deferred_attempt && !want_eval) {
+                emit_spotter_attempt_diag_locked(&deferred_attempt);
+                has_deferred_attempt = false;
+            }
+            xSemaphoreGive(voice_lock);
+
+            if (listen_turn != 0U) {
+                cue_listen(listen_turn);
+                listen_turn = 0U;
+            }
+
+            while (want_eval) {
+                if (eval_batch == SPOTTER_YIELD_FRAMES) {
+                    /* Give IDLE0 and the Core 0 TWDT one tick (1 ms at 1 kHz) under continuous zoom. */
+                    vTaskDelay(1);
+                    eval_batch = 0;
+                }
+                ++eval_batch;
+                uint32_t hit_turn = 0;
+                const bool more_due = run_latest_spotter_eval(eval_epoch, eval_queued_us, &hit_turn);
+                if (hit_turn != 0U) {
+                    cue_listen(hit_turn);
+                    want_eval = false;
+                } else {
+                    want_eval = more_due;
+                }
+            }
+
+            xSemaphoreTake(voice_lock, portMAX_DELAY);
+            if (has_deferred_attempt) {
+                emit_spotter_attempt_diag_locked(&deferred_attempt);
+                has_deferred_attempt = false;
+            }
+            const bool more_meta = spotter_count > 0U;
+            xSemaphoreGive(voice_lock);
+            if (!more_meta) {
                 break;
             }
-            if (batch == SPOTTER_YIELD_FRAMES) {
-                /* Normally the worker blocks on the next notification. While a backlog drains,
-                 * give IDLE0 and the Core 0 TWDT one tick (1 ms at 1 kHz). */
-                xSemaphoreGive(voice_lock);
-                vTaskDelay(1);
-                batch = 0;
-                continue;
-            }
-            ++batch;
-            const spotter_frame_t frame = spotter_queue[spotter_head];
-            spotter_head = (spotter_head + 1U) % SPOTTER_QUEUE_CAP;
-            --spotter_count;
-            const bool current = frame.epoch == g_presence.detection_epoch;
-            const uint64_t dequeue = frame.queued_us ? (uint64_t)esp_timer_get_time() : 0;
-            const bool profile = dequeue && frame.queued_us >= spotter_diag_since_us &&
-                                 dequeue < spotter_diag_until_ms * 1000ULL;
-            xSemaphoreGive(voice_lock);
-            if (current) process_spotter_frame(&frame, profile ? dequeue : 0);
         }
     }
 }
@@ -1571,6 +1745,7 @@ static void on_ws_event(void *handler_args, esp_event_base_t base, int32_t event
         const bool drain_completed_speech = downlink_eof_seen && active_player_token != 0;
         reset_conversations_locked();
         nearic_presence_set_wss_connected(&g_presence, false);
+        spotter_clear_pending = true;
         clear_soft_barge_locked(true);
         reset_downlink_locked();
         if (event_id == WEBSOCKET_EVENT_DISCONNECTED) {
@@ -1691,8 +1866,10 @@ static void try_activate_staged_wake_word(void)
     xSemaphoreGive(voice_lock);
 
     esp_err_t reload_err = ESP_FAIL;
-    if (committed && g_spotter != NULL) {
+    if (committed && g_spotter != NULL && spotter_frontend_lock != NULL) {
+        xSemaphoreTake(spotter_frontend_lock, portMAX_DELAY);
         reload_err = nearic_wake_spotter_reload(g_spotter);
+        xSemaphoreGive(spotter_frontend_lock);
     }
     xSemaphoreGive(spotter_lock);
 
@@ -1850,6 +2027,7 @@ static void manage_ws_lifecycle(void)
         char *retired_ca = release_client_ca_locked();
         reset_conversations_locked();
         nearic_presence_set_wss_connected(&g_presence, false);
+        spotter_clear_pending = true;
         clear_soft_barge_locked(true);
         reset_downlink_locked();
         xSemaphoreGive(voice_lock);
@@ -2047,20 +2225,22 @@ esp_err_t nearic_voice_stream_client_init(void)
     }
     ws_lifecycle_lock = xSemaphoreCreateMutex();
     spotter_lock = xSemaphoreCreateMutex();
+    spotter_frontend_lock = xSemaphoreCreateMutex();
     voice_lock = xSemaphoreCreateMutex();
     tx_queue_lock = xSemaphoreCreateMutex();
-    if (ws_lifecycle_lock == NULL || spotter_lock == NULL || voice_lock == NULL || tx_queue_lock == NULL) {
+    if (ws_lifecycle_lock == NULL || spotter_lock == NULL || spotter_frontend_lock == NULL ||
+        voice_lock == NULL || tx_queue_lock == NULL) {
         record_init_status("failed", "locks", ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
     }
-    spotter_queue = heap_caps_calloc(SPOTTER_QUEUE_CAP, sizeof(*spotter_queue), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    spotter_meta_ring = heap_caps_calloc(SPOTTER_META_CAP, sizeof(*spotter_meta_ring), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     g_tx_queue = heap_caps_calloc(VOICE_TX_QUEUE_CAP, sizeof(voice_tx_item_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     g_preroll_storage = heap_caps_malloc(NEARIC_VOICE_PREROLL_STORAGE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     g_preroll_drain_buf = heap_caps_malloc(
         NEARIC_VOICE_PREROLL_STORAGE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     text_reassembly = heap_caps_calloc(VOICE_TEXT_REASSEMBLY_MAX, 1U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bin_reassembly = heap_caps_calloc(VOICE_BIN_REASSEMBLY_MAX, 1U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (spotter_queue == NULL || g_tx_queue == NULL || g_preroll_storage == NULL || g_preroll_drain_buf == NULL ||
+    if (spotter_meta_ring == NULL || g_tx_queue == NULL || g_preroll_storage == NULL || g_preroll_drain_buf == NULL ||
         text_reassembly == NULL || bin_reassembly == NULL) {
         record_init_status("failed", "psram_buffers", ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
@@ -2088,7 +2268,12 @@ esp_err_t nearic_voice_stream_client_init(void)
     } else {
         atomic_store(&store_available, true);
         g_spotter = heap_caps_calloc(1U, sizeof(*g_spotter), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (g_spotter == NULL) {
+        g_spotter_eval_job = heap_caps_calloc(1U, sizeof(*g_spotter_eval_job), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (g_spotter == NULL || g_spotter_eval_job == NULL) {
+            free(g_spotter);
+            free(g_spotter_eval_job);
+            g_spotter = NULL;
+            g_spotter_eval_job = NULL;
             spotter_err = ESP_ERR_NO_MEM;
             spotter_degraded_stage = "wake_spotter_alloc";
         } else {
@@ -2097,7 +2282,9 @@ esp_err_t nearic_voice_stream_client_init(void)
                 ESP_LOGW(tag, "Wake-word spotter unavailable (degrading to tap/follow-up): %s",
                          esp_err_to_name(spotter_err));
                 free(g_spotter);
+                free(g_spotter_eval_job);
                 g_spotter = NULL;
+                g_spotter_eval_job = NULL;
                 spotter_degraded_stage = "wake_spotter";
             } else {
                 atomic_store(&spotter_available, true);
@@ -2176,6 +2363,7 @@ void nearic_voice_stream_client_configure(const nearic_update_endpoint_t *endpoi
         cancel_dictation_locked();
         reset_conversations_locked();
         nearic_presence_set_wss_connected(&g_presence, false);
+        spotter_clear_pending = true;
         ws_recreate_needed = true;
         if (ca_changed) {
             char *dup_ca = strdup(endpoint->ca_pem);

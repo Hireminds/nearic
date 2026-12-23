@@ -1,6 +1,7 @@
 #include "display.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,9 @@
 #include "audio_volume.h"
 #include "bsp/esp-bsp.h"
 #include "demo_ui.h"
+#include "esp_attr.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "lvgl.h"
 
 LV_FONT_DECLARE(nearic_wifi_action)
@@ -549,13 +553,62 @@ static void hide_registration(void)
     lv_obj_align(status_label, LV_ALIGN_TOP_LEFT, 12, 43);
 }
 
+static SemaphoreHandle_t s_flush_wait_sem;
+static atomic_bool s_disp_flushing;
+
+extern void __real_lv_display_flush_ready(lv_display_t *disp);
+
+void IRAM_ATTR __wrap_lv_display_flush_ready(lv_display_t *disp)
+{
+    __real_lv_display_flush_ready(disp);
+    atomic_store(&s_disp_flushing, false);
+    SemaphoreHandle_t sem = s_flush_wait_sem;
+    if (sem != NULL) {
+        if (xPortInIsrContext()) {
+            BaseType_t hpw = pdFALSE;
+            xSemaphoreGiveFromISR(sem, &hpw);
+            if (hpw == pdTRUE) {
+                portYIELD_FROM_ISR();
+            }
+        } else {
+            xSemaphoreGive(sem);
+        }
+    }
+}
+
+static void on_display_flush_start(lv_event_t *e)
+{
+    (void)e;
+    atomic_store(&s_disp_flushing, true);
+    if (s_flush_wait_sem != NULL) {
+        (void)xSemaphoreTake(s_flush_wait_sem, 0);
+    }
+}
+
+static void display_flush_wait_cb(lv_display_t *disp)
+{
+    (void)disp;
+    if (s_flush_wait_sem == NULL) {
+        return;
+    }
+    while (atomic_load(&s_disp_flushing)) {
+        (void)xSemaphoreTake(s_flush_wait_sem, pdMS_TO_TICKS(5));
+    }
+}
+
 esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t action,
                               void (*renew_code)(void))
 {
+    if (s_flush_wait_sem == NULL) {
+        s_flush_wait_sem = xSemaphoreCreateBinary();
+        if (s_flush_wait_sem == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     bsp_display_cfg_t display_cfg = {
         .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
-        .buffer_size = BSP_LCD_H_RES * 50,
-        .double_buffer = 0,
+        .buffer_size = BSP_LCD_H_RES * 30,
+        .double_buffer = 1,
         .flags = {
             .buff_dma = true,
             .buff_spiram = false,
@@ -563,12 +616,16 @@ esp_err_t nearic_display_init(const char *version, nearic_wifi_setup_action_t ac
     };
     display_cfg.lvgl_port_cfg.task_stack = 10240;
     display_cfg.lvgl_port_cfg.task_affinity = 0;
-    if (bsp_display_start_with_config(&display_cfg) == NULL) {
+    lv_display_t *disp = bsp_display_start_with_config(&display_cfg);
+    if (disp == NULL) {
         return ESP_FAIL;
     }
     if (!bsp_display_lock(1000)) {
         return ESP_ERR_TIMEOUT;
     }
+    atomic_store(&s_disp_flushing, false);
+    lv_display_add_event_cb(disp, on_display_flush_start, LV_EVENT_FLUSH_START, NULL);
+    lv_display_set_flush_wait_cb(disp, display_flush_wait_cb);
 
     lv_obj_t *screen = lv_screen_active();
     lv_obj_set_style_bg_color(screen, lv_color_hex(COLOR_CANVAS), 0);
