@@ -16,3 +16,14 @@ menu "Nearic voice"
             microphone stream for classification by the service.
             Wake-word interruptions, touch and follow-up are independent.
 endmenu
+
+menu "Nearic display"
+    config NEARIC_BOX3_LCD_SPI_MHZ
+        int "ESP32-S3-BOX-3 LCD SPI clock (MHz)"
+        range 20 80
+        default 40
+        help
+            SPI3 pixel clock for the BOX-3/BOX-3B 320x240 LCD. 40 MHz is the
+            verified safe rate for ILI9342C over OTA; higher values are for
+            bench testing only.
+endmenu

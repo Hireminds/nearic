@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "display.c" "network.c" "setup_dns.c" "setup_dns_packet.c" "provisioning.c" "wifi_settings.c" "device_access.c"
+    SRCS "main.c" "display.c" "display_port_box3.c" "touch_filter.c" "network.c" "setup_dns.c" "setup_dns_packet.c" "provisioning.c" "wifi_settings.c" "device_access.c"
          "fonts/nearic_setup_caption.c" "fonts/nearic_wifi_action.c"
          "device_https.c" "device_bootstrap.c" "service_sync.c" "update.c" "update_journal.c" "update_download.c"
          "clock_sync.c" "roughtime_packet.c" "registration.c" "json_object.c" "service_runtime.c" "service_status.c"
@@ -12,16 +12,16 @@ idf_component_register(
          "box_ui/box_font_heading.c" "box_ui/box_font_label.c" "box_ui/box_font_title.c"
          "fonts/nearic_setup_regular.c" "fonts/nearic_setup_bold.c"
     INCLUDE_DIRS "." "box_ui"
-    PRIV_REQUIRES app_update bootloader_support esp_app_format esp_driver_gpio esp_driver_usb_serial_jtag
+    PRIV_REQUIRES app_update bootloader_support esp_app_format esp_driver_gpio esp_driver_spi esp_driver_usb_serial_jtag
                   esp_event esp_hw_support
-                  esp_http_client esp_http_server esp_netif esp_partition esp_timer esp_wifi esphome__libsodium
+                  esp_http_client esp_http_server esp_lcd esp_netif esp_partition esp_timer esp_wifi esphome__libsodium
+                  espressif__esp_lcd_ili9341 espressif__esp_lcd_touch espressif__esp_lcd_touch_tt21100
                   espressif__esp-nn espressif__esp-sr espressif__esp-tflite-micro espressif__esp_websocket_client
                   json lwip mbedtls nvs_flash spi_flash
     EMBED_FILES "setup/index.html" "setup/setup.css" "setup/setup.js" "models/wake_nearic_default.tflite"
     LDFRAGMENTS "linker.lf"
 )
 
-target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=lv_display_flush_ready")
 if(CONFIG_IDF_TARGET_ESP32S3)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_nn_conv_s8_esp32s3")
 endif()
