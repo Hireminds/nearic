@@ -40,13 +40,10 @@ enum {
     NEARIC_BOX3_BAND_BYTES = NEARIC_BOX3_BAND_PIXELS * (int)sizeof(uint16_t),
     NEARIC_LVGL_FRAME_MS = 16,
     NEARIC_DMA_QUEUE_CAP = 4,
-    NEARIC_LCD_CMD_CASET = 0x2A,
-    NEARIC_LCD_CMD_RASET = 0x2B,
-    NEARIC_LCD_CMD_RAMWR = 0x2C,
-    NEARIC_LCD_CMD_RAMWRC = 0x3C,
 };
 
-/* Exact ILI9342C vendor init table matching ESP-BOX-3 / BOX-3B BSP. */
+#if CONFIG_NEARIC_BOX3_LCD_SPI_MHZ != 40
+/* Exact ILI9342C vendor init table matching ESP-BOX-3 / BOX-3B BSP (SLPOUT/DISPON handled by driver). */
 static const ili9341_lcd_init_cmd_t s_ili9342c_init[] = {
     {0xC8, (uint8_t[]){0xFF, 0x93, 0x42}, 3, 0},
     {0xC0, (uint8_t[]){0x0E, 0x0E}, 2, 0},
@@ -59,9 +56,8 @@ static const ili9341_lcd_init_cmd_t s_ili9342c_init[] = {
     {0x36, (uint8_t[]){0x08}, 1, 0},
     {0x3A, (uint8_t[]){0x55}, 1, 0},
     {0xB7, (uint8_t[]){0x06}, 1, 0},
-    {0x11, NULL, 0, 0},
-    {0x29, NULL, 0, 0},
 };
+#endif
 
 static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t s_panel;
@@ -77,12 +73,6 @@ static uint8_t s_inflight_head;
 static uint8_t s_inflight_tail;
 static uint8_t s_inflight_count;
 static SemaphoreHandle_t s_dma_done_sem;
-
-/* Contiguous window streaming state (MIPI DCS 0x2C RAMWR + 0x3C RAMWRC). */
-static bool s_win_valid;
-static int32_t s_last_x1;
-static int32_t s_last_x2;
-static int32_t s_next_y;
 
 /* Frame-synchronized touch state. */
 static atomic_bool s_touch_irq_pending;
@@ -201,51 +191,26 @@ static void display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t 
     const int32_t y1 = area->y1;
     const int32_t x2 = area->x2;
     const int32_t y2 = area->y2;
+    const int cur_idx = (px_map == (uint8_t *)s_bufs[1]) ? 1 : 0;
+    const int other_idx = 1 - cur_idx;
     if (x2 < x1 || y2 < y1) {
+        wait_buf_idle(other_idx);
         lv_display_flush_ready(disp);
         return;
     }
 
     const size_t pixel_count = (size_t)(x2 - x1 + 1) * (size_t)(y2 - y1 + 1);
-    const int cur_idx = (px_map == (uint8_t *)s_bufs[1]) ? 1 : 0;
-    const int other_idx = 1 - cur_idx;
 
     /* Normally already free; ensures we never touch a buffer still in SPI DMA. */
     wait_buf_idle(cur_idx);
 
-    /* Byte-swap RGB565 on CPU while the previous band may still stream over SPI DMA. */
+    /* Byte-swap RGB565 on CPU in IRAM while the previous band streams over SPI3 DMA. */
     swap_rgb565_fast((uint16_t *)px_map, pixel_count);
 
-    const bool cont = s_win_valid &&
-                      x1 == s_last_x1 &&
-                      x2 == s_last_x2 &&
-                      y1 == s_next_y;
-
-    if (!cont) {
-        /* Sleep on semaphore before polled CASET/RASET so spi_device never busy-waits. */
-        wait_buf_idle(other_idx);
-
-        const uint8_t caset[4] = {
-            (uint8_t)((x1 >> 8) & 0xFF),
-            (uint8_t)(x1 & 0xFF),
-            (uint8_t)((x2 >> 8) & 0xFF),
-            (uint8_t)(x2 & 0xFF),
-        };
-        const int32_t y_bottom = BSP_LCD_V_RES - 1;
-        const uint8_t raset[4] = {
-            (uint8_t)((y1 >> 8) & 0xFF),
-            (uint8_t)(y1 & 0xFF),
-            (uint8_t)((y_bottom >> 8) & 0xFF),
-            (uint8_t)(y_bottom & 0xFF),
-        };
-
-        if (esp_lcd_panel_io_tx_param(s_io, NEARIC_LCD_CMD_CASET, caset, sizeof(caset)) != ESP_OK ||
-            esp_lcd_panel_io_tx_param(s_io, NEARIC_LCD_CMD_RASET, raset, sizeof(raset)) != ESP_OK) {
-            s_win_valid = false;
-            lv_display_flush_ready(disp);
-            return;
-        }
-    }
+    /* Sleep on semaphore until the previous band's SPI3 DMA finishes (yielding Core 0 to
+     * nearic_spotter and WSS) so CASET/RASET never busy-wait inside spi_device and other_idx is
+     * guaranteed idle before lv_display_flush_ready hands it back to LVGL for the next band. */
+    wait_buf_idle(other_idx);
 
     portENTER_CRITICAL(&s_dma_lock);
     if (s_inflight_count < NEARIC_DMA_QUEUE_CAP) {
@@ -256,16 +221,7 @@ static void display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t 
     s_buf_in_dma[cur_idx] = true;
     portEXIT_CRITICAL(&s_dma_lock);
 
-    s_last_x1 = x1;
-    s_last_x2 = x2;
-    s_next_y = y2 + 1;
-    s_win_valid = !lv_display_flush_is_last(disp);
-
-    const esp_err_t err = esp_lcd_panel_io_tx_color(
-        s_io,
-        cont ? NEARIC_LCD_CMD_RAMWRC : NEARIC_LCD_CMD_RAMWR,
-        px_map,
-        pixel_count * sizeof(uint16_t));
+    const esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, x1, y1, x2 + 1, y2 + 1, px_map);
     if (err != ESP_OK) {
         portENTER_CRITICAL(&s_dma_lock);
         if (s_inflight_count > 0U) {
@@ -277,11 +233,8 @@ static void display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t 
         }
         s_buf_in_dma[cur_idx] = false;
         portEXIT_CRITICAL(&s_dma_lock);
-        s_win_valid = false;
     }
 
-    /* Wait until the alternate buffer is idle before handing it back to LVGL to draw. */
-    wait_buf_idle(other_idx);
     lv_display_flush_ready(disp);
 }
 
@@ -382,6 +335,24 @@ esp_err_t nearic_display_port_init(lv_display_t **out_disp)
     ESP_GOTO_ON_ERROR(lvgl_port_init(&lvgl_cfg), err, TAG, "lvgl_port_init failed");
     lvgl_started = true;
 
+#if CONFIG_NEARIC_BOX3_LCD_SPI_MHZ == 40
+    const bsp_display_config_t bsp_disp_cfg = {
+        .max_transfer_sz = NEARIC_BOX3_BAND_BYTES,
+    };
+    ret = bsp_display_new(&bsp_disp_cfg, &s_panel, &s_io);
+    if (ret != ESP_OK) {
+        s_panel = NULL;
+        s_io = NULL;
+        goto err;
+    }
+    spi_ready = true;
+    const esp_lcd_panel_io_callbacks_t io_cbs = {
+        .on_color_trans_done = on_color_trans_done_isr,
+    };
+    ESP_GOTO_ON_ERROR(esp_lcd_panel_io_register_event_callbacks(s_io, &io_cbs, NULL), err, TAG,
+                      "Panel IO callback registration failed");
+    ESP_GOTO_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), err, TAG, "Panel display on failed");
+#else
     ESP_GOTO_ON_ERROR(bsp_display_brightness_init(), err, TAG, "Brightness init failed");
     ESP_GOTO_ON_ERROR(bsp_i2c_init(), err, TAG, "I2C init failed");
 
@@ -436,6 +407,7 @@ esp_err_t nearic_display_port_init(lv_display_t **out_disp)
     ESP_GOTO_ON_ERROR(esp_lcd_panel_init(s_panel), err, TAG, "Panel init failed");
     ESP_GOTO_ON_ERROR(esp_lcd_panel_mirror(s_panel, true, true), err, TAG, "Panel mirror failed");
     ESP_GOTO_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), err, TAG, "Panel display on failed");
+#endif
 
     /* Touch shares reset with LCD on BOX-3: initialize after esp_lcd_panel_reset(). */
     ESP_GOTO_ON_ERROR(bsp_touch_new(NULL, &s_tp), err, TAG, "Touch init failed");
@@ -455,7 +427,6 @@ esp_err_t nearic_display_port_init(lv_display_t **out_disp)
     s_inflight_head = 0U;
     s_inflight_tail = 0U;
     s_inflight_count = 0U;
-    s_win_valid = false;
 
     ESP_GOTO_ON_FALSE(lvgl_port_lock(0), ESP_ERR_TIMEOUT, err, TAG, "LVGL lock failed");
 
