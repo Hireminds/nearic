@@ -204,6 +204,84 @@ static void test_followup_echo_holdoff(void)
     assert(nearic_voice_followup_speech_step(streak, &grace, true, true, true, 950) == 0 && !grace);
 }
 
+static void test_ambient_floor(void)
+{
+    nearic_voice_ambient_floor_t floor;
+    nearic_voice_ambient_floor_reset(&floor);
+
+    /* Only quiet-speaker frames build a bucket. A single low sample wins over peaks. */
+    for (unsigned i = 0; i < 24; ++i) {
+        assert(nearic_voice_ambient_floor_step(&floor, i == 7 ? 60 : 1100, false, false) == 0);
+    }
+    for (unsigned i = 0; i < 100; ++i) {
+        assert(nearic_voice_ambient_floor_step(&floor, 900, true, false) == 0);
+    }
+    assert(nearic_voice_ambient_floor_step(&floor, 1100, false, false) == 60);
+    for (unsigned i = 0; i < 100; ++i) {
+        assert(nearic_voice_ambient_floor_step(&floor, 900, true, false) == 60);
+    }
+
+    /* The fifth completed bucket evicts the first. A quieter room recovers in 160 ms. */
+    for (unsigned i = 1; i <= 100; ++i) {
+        assert(nearic_voice_ambient_floor_step(&floor, 1100, false, false) == (i < 100 ? 60 : 1100));
+    }
+    for (unsigned i = 1; i <= 8; ++i) {
+        assert(nearic_voice_ambient_floor_step(&floor, 60, false, false) == (i < 8 ? 1100 : 60));
+    }
+    assert(nearic_voice_ambient_floor_step(&floor, 40, true, false) == 40);
+    assert(nearic_voice_ambient_floor_step(&floor, 900, true, false) == 40);
+    for (unsigned i = 0; i < 4; ++i) assert(floor.buckets[i] == 40);
+
+    /* Mute forgets both partial and completed buckets. */
+    assert(nearic_voice_ambient_floor_step(&floor, 0, true, true) == 0);
+    for (unsigned i = 1; i <= 25; ++i) {
+        assert(nearic_voice_ambient_floor_step(&floor, UINT16_MAX, false, false) == (i < 25 ? 0 : 4000));
+    }
+    assert(nearic_voice_ambient_floor_step(&floor, 0, true, false) == 0);
+}
+
+static void expect_barge_threshold(uint16_t ambient, uint16_t ref, uint16_t threshold, unsigned frames)
+{
+    uint16_t streak = 0;
+    bool grace = false;
+    for (unsigned i = 0; i < frames; ++i) {
+        assert(!nearic_voice_soft_barge_step_ambient(&streak, &grace, true, true, false,
+                                                     threshold - 1U, ref, false, ambient));
+        assert(streak == 0);
+    }
+    for (unsigned i = 1; i <= frames; ++i) {
+        assert(nearic_voice_soft_barge_step_ambient(&streak, &grace, true, true, false,
+                                                    threshold, ref, false, ambient) == (i == frames));
+    }
+}
+
+static void test_ambient_thresholds(void)
+{
+    nearic_voice_ambient_floor_t floor = {0};
+    uint16_t ambient = 0;
+    for (unsigned i = 0; i < 25; ++i) {
+        ambient = nearic_voice_ambient_floor_step(&floor, i % 2 ? 40 : 80, false, false);
+    }
+    assert(ambient == 40 && nearic_voice_followup_min_rms(ambient) == 110);
+    expect_barge_threshold(ambient, 219, 220, 8);
+    expect_barge_threshold(ambient, 220, 600, 9);
+
+    assert(nearic_voice_followup_min_rms(0) == 110);
+    assert(nearic_voice_followup_min_rms(60) == 110);
+    assert(nearic_voice_followup_min_rms(67) == 110);
+    assert(nearic_voice_followup_min_rms(68) == 112);
+    assert(nearic_voice_followup_min_rms(80) == 132);
+    assert(nearic_voice_followup_min_rms(1100) == 1815);
+    assert(nearic_voice_followup_min_rms(4000) == 4000);
+    assert(nearic_voice_followup_min_rms(UINT16_MAX) == 4000);
+    expect_barge_threshold(80, 219, 220, 8);
+    expect_barge_threshold(80, 220, 600, 9);
+    expect_barge_threshold(1100, 0, 1925, 8);
+    expect_barge_threshold(1100, 1500, 1925, 9);
+    expect_barge_threshold(1100, 3600, 2160, 9); /* Speaker ratio still wins. */
+    expect_barge_threshold(4000, 0, 7000, 8);
+}
+
 static void test_soft_barge_double_talk(void)
 {
     int16_t frame[320];
@@ -313,6 +391,8 @@ int main(void)
     test_mic_recovery();
     test_playback();
     test_followup_echo_holdoff();
+    test_ambient_floor();
+    test_ambient_thresholds();
     test_soft_barge_double_talk();
     test_ref_envelope();
     test_peak_limiter();

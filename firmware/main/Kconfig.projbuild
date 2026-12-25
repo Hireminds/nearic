@@ -10,7 +10,7 @@ endmenu
 menu "Nearic voice"
     config NEARIC_VOICE_SOFT_BARGE
         bool "Enable voice interruptions without the wake word"
-        default n
+        default y
         help
             Allow nearby speech during playback to open a background
             microphone stream for classification by the service.

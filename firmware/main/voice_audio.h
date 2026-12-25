@@ -12,6 +12,12 @@
 #define VOICE_FOLLOWUP_MIN_VOICE_Q2 44U    /* +11.0 dB above per-band room noise floor in speech formants */
 #define VOICE_FOLLOWUP_MIN_PCM_RMS 110U    /* -49.4 dBFS floor rejects post-playback AFE VAD hangover on silence */
 
+#define VOICE_AMBIENT_BUCKET_FRAMES 25U    /* 500 ms of 20 ms frames without speaker output */
+#define VOICE_AMBIENT_BUCKETS 4U           /* 2 s of completed minima */
+#define VOICE_AMBIENT_MAX_FLOOR_RMS 4000U
+#define VOICE_FOLLOWUP_AMBIENT_RATIO_PCT 165U   /* +4.35 dB over stationary room noise */
+#define VOICE_SOFT_BARGE_AMBIENT_RATIO_PCT 175U /* +4.86 dB */
+
 #define VOICE_SOFT_BARGE_QUIET_REF_RMS 220U    /* Inter-phrase TTS pause or low-volume playback reference */
 #define VOICE_SOFT_BARGE_QUIET_CLEAN_RMS 220U  /* Near-end RMS floor when speaker output is quiet */
 #define VOICE_SOFT_BARGE_QUIET_FRAMES 8U       /* Eight 20 ms frames (160 ms) during inter-phrase TTS pauses */
@@ -138,6 +144,62 @@ static inline uint32_t nearic_voice_played_ms(uint32_t stream_id, uint32_t track
     return stream_id != 0 && stream_id == tracked_id ? played_ms : 0;
 }
 
+typedef struct {
+    uint16_t buckets[VOICE_AMBIENT_BUCKETS];
+    uint16_t cur_min;
+    uint8_t frame_in_bucket;
+    uint8_t idx;
+    uint8_t filled;
+} nearic_voice_ambient_floor_t;
+
+static inline void nearic_voice_ambient_floor_reset(nearic_voice_ambient_floor_t *st)
+{
+    *st = (nearic_voice_ambient_floor_t){.cur_min = UINT16_MAX};
+}
+
+/* Minimum Statistics on post-AEC RMS, independent of the spotter's per-band noise estimate. */
+static inline uint16_t nearic_voice_ambient_floor_step(nearic_voice_ambient_floor_t *st,
+                                                       uint16_t clean_rms,
+                                                       bool speaker_active,
+                                                       bool hw_muted)
+{
+    if (hw_muted) {
+        nearic_voice_ambient_floor_reset(st);
+        return 0;
+    }
+    if (!speaker_active) {
+        if (!st->frame_in_bucket || clean_rms < st->cur_min) st->cur_min = clean_rms;
+        if (++st->frame_in_bucket == VOICE_AMBIENT_BUCKET_FRAMES) {
+            st->buckets[st->idx] = st->cur_min < VOICE_AMBIENT_MAX_FLOOR_RMS
+                ? st->cur_min : VOICE_AMBIENT_MAX_FLOOR_RMS;
+            st->idx = (st->idx + 1U) % VOICE_AMBIENT_BUCKETS;
+            if (st->filled < VOICE_AMBIENT_BUCKETS) ++st->filled;
+            st->frame_in_bucket = 0;
+            st->cur_min = UINT16_MAX;
+        }
+    }
+    if (!st->filled) return 0;
+
+    uint16_t minimum = VOICE_AMBIENT_MAX_FLOOR_RMS;
+    for (unsigned i = 0; i < st->filled; ++i) {
+        /* Echo cannot raise the estimate, but a return to silence can lower it immediately. */
+        if (speaker_active && clean_rms < st->buckets[i]) st->buckets[i] = clean_rms;
+        if (st->buckets[i] < minimum) minimum = st->buckets[i];
+    }
+    if (!speaker_active && st->frame_in_bucket >= 8U && st->cur_min < minimum) {
+        minimum = st->cur_min;
+    }
+    return minimum;
+}
+
+static inline uint16_t nearic_voice_followup_min_rms(uint16_t ambient_rms)
+{
+    const uint32_t threshold = (uint32_t)ambient_rms * VOICE_FOLLOWUP_AMBIENT_RATIO_PCT / 100U;
+    if (threshold < VOICE_FOLLOWUP_MIN_PCM_RMS) return VOICE_FOLLOWUP_MIN_PCM_RMS;
+    if (threshold > VOICE_AMBIENT_MAX_FLOOR_RMS) return VOICE_AMBIENT_MAX_FLOOR_RMS;
+    return (uint16_t)threshold;
+}
+
 static inline uint16_t nearic_voice_followup_vad_streak(uint16_t streak, bool speech, uint64_t elapsed_ms)
 {
     if (!speech || elapsed_ms < VOICE_FOLLOWUP_ECHO_HOLDOFF_MS) return 0;
@@ -215,17 +277,16 @@ static inline uint32_t nearic_voice_ref_envelope_step(uint32_t envelope, uint32_
     return block_rms > decayed ? block_rms : decayed;
 }
 
-/* Advances background soft barge-in streak during SPEAK only when post-AEC voice energy clearly
- * exceeds the residual speaker echo envelope (clean_rms >= 0.58 * ref_rms during loud playback),
- * bridging at most a single 20 ms stop-consonant dip once speech onset is underway. */
-static inline bool nearic_voice_soft_barge_step(uint16_t *streak,
-                                                bool *grace_used,
-                                                bool vad_speech,
-                                                bool voice_energy,
-                                                bool hw_muted,
-                                                uint16_t clean_rms,
-                                                uint16_t ref_rms,
-                                                bool in_cooldown)
+/* Require voice above both room noise and speaker echo, allowing one 20 ms consonant dip. */
+static inline bool nearic_voice_soft_barge_step_ambient(uint16_t *streak,
+                                                        bool *grace_used,
+                                                        bool vad_speech,
+                                                        bool voice_energy,
+                                                        bool hw_muted,
+                                                        uint16_t clean_rms,
+                                                        uint16_t ref_rms,
+                                                        bool in_cooldown,
+                                                        uint16_t ambient_rms)
 {
     if (streak == NULL) return false;
     if (hw_muted || in_cooldown) {
@@ -234,10 +295,10 @@ static inline bool nearic_voice_soft_barge_step(uint16_t *streak,
         return false;
     }
     const bool quiet_ref = ref_rms < VOICE_SOFT_BARGE_QUIET_REF_RMS;
-    const bool double_talk = quiet_ref
-        ? (clean_rms >= VOICE_SOFT_BARGE_QUIET_CLEAN_RMS)
-        : (clean_rms >= VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS &&
-           (uint32_t)clean_rms * 100U >= (uint32_t)ref_rms * VOICE_SOFT_BARGE_MIN_RATIO_PCT);
+    const uint32_t ambient_min = (uint32_t)ambient_rms * VOICE_SOFT_BARGE_AMBIENT_RATIO_PCT / 100U;
+    const uint16_t base_min = quiet_ref ? VOICE_SOFT_BARGE_QUIET_CLEAN_RMS : VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS;
+    const bool double_talk = clean_rms >= base_min && clean_rms >= ambient_min &&
+        (quiet_ref || (uint32_t)clean_rms * 100U >= (uint32_t)ref_rms * VOICE_SOFT_BARGE_MIN_RATIO_PCT);
     const uint16_t needed = quiet_ref ? VOICE_SOFT_BARGE_QUIET_FRAMES : VOICE_SOFT_BARGE_ACTIVE_FRAMES;
 
     if (vad_speech && voice_energy && double_talk) {
@@ -251,4 +312,17 @@ static inline bool nearic_voice_soft_barge_step(uint16_t *streak,
     *streak = 0;
     if (grace_used != NULL) *grace_used = false;
     return false;
+}
+
+static inline bool nearic_voice_soft_barge_step(uint16_t *streak,
+                                                bool *grace_used,
+                                                bool vad_speech,
+                                                bool voice_energy,
+                                                bool hw_muted,
+                                                uint16_t clean_rms,
+                                                uint16_t ref_rms,
+                                                bool in_cooldown)
+{
+    return nearic_voice_soft_barge_step_ambient(streak, grace_used, vad_speech, voice_energy,
+                                                hw_muted, clean_rms, ref_rms, in_cooldown, 0);
 }

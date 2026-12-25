@@ -209,6 +209,7 @@ typedef struct {
 } soft_barge_state_t;
 
 static soft_barge_state_t g_soft_barge;
+static nearic_voice_ambient_floor_t g_ambient_floor;
 static bool active_playback_is_cue;
 #ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
 static const bool soft_barge_enabled = true;
@@ -522,7 +523,7 @@ static void voice_ws_tx_worker(void *arg)
     }
 }
 
-static void clear_soft_barge_locked(bool reset_cooldown)
+static void clear_soft_barge_locked(bool reset_session)
 {
     g_soft_barge.active = false;
     memset(g_soft_barge.turn_id, 0, sizeof(g_soft_barge.turn_id));
@@ -531,8 +532,9 @@ static void clear_soft_barge_locked(bool reset_cooldown)
     g_soft_barge.streak = 0;
     g_soft_barge.grace_used = false;
     g_soft_barge.heard = false;
-    if (reset_cooldown) {
+    if (reset_session) {
         g_soft_barge.cooldown_until_ms = 0;
+        nearic_voice_ambient_floor_reset(&g_ambient_floor);
     }
 }
 
@@ -751,6 +753,7 @@ static void on_duplex_frame(const int16_t pcm[320], bool vad_speech, uint32_t pe
         ++g_presence.detection_epoch;
         spotter_count = 0;
         spotter_reset_pending = true;
+        nearic_voice_ambient_floor_reset(&g_ambient_floor);
         g_soft_barge.streak = 0;
         g_soft_barge.grace_used = false;
         nearic_voice_preroll_reset(&g_preroll);
@@ -965,9 +968,11 @@ static uint32_t apply_meta_token_locked(const spotter_meta_t *meta,
 {
     ++processed_frames;
     retire_detection_locked(meta);
-    if (meta->epoch != g_presence.detection_epoch || nearic_audio_volume_is_hw_muted()) {
+    if (nearic_audio_volume_is_hw_muted()) {
+        nearic_voice_ambient_floor_reset(&g_ambient_floor);
         return 0;
     }
+    if (meta->epoch != g_presence.detection_epoch) return 0;
 
     if (meta->meta_gap) {
         g_presence.followup_vad_streak = 0;
@@ -997,14 +1002,16 @@ static uint32_t apply_meta_token_locked(const spotter_meta_t *meta,
     const bool vad_speech = meta->vad_speech;
     const uint16_t clean_rms = meta->clean_rms;
     const uint16_t ref_rms = meta->ref_rms;
-    const bool followup_voice_energy = clean_rms >= VOICE_FOLLOWUP_MIN_PCM_RMS &&
-        (!spotter_ready || meta->voice_q2 >= VOICE_FOLLOWUP_MIN_VOICE_Q2);
+    const bool voice_energy = !spotter_ready || meta->voice_q2 >= VOICE_FOLLOWUP_MIN_VOICE_Q2;
     const uint32_t ahead = captured_frames - meta->sequence;
 
     const nearic_presence_state_t cur_st = g_presence.state;
+    const bool speaker_active = cur_st == NEARIC_PRESENCE_SPEAK || ref_rms >= VOICE_SOFT_BARGE_QUIET_REF_RMS;
+    const uint16_t ambient_rms = nearic_voice_ambient_floor_step(&g_ambient_floor, clean_rms, speaker_active, false);
     if (cur_st == NEARIC_PRESENCE_FOLLOW_UP) {
         /* Only an onset that began inside the window can finish after its deadline. */
         if (meta->in_window || g_presence.followup_vad_streak) {
+            const bool followup_voice_energy = voice_energy && clean_rms >= nearic_voice_followup_min_rms(ambient_rms);
             const uint64_t elapsed = meta->captured_ms > g_presence.state_entered_ms
                 ? meta->captured_ms - g_presence.state_entered_ms : 0;
             g_presence.followup_vad_streak = nearic_voice_followup_speech_step(
@@ -1019,7 +1026,7 @@ static uint32_t apply_meta_token_locked(const spotter_meta_t *meta,
             }
         }
     } else if (cur_st == NEARIC_PRESENCE_SPEAK) {
-        if (vad_speech && followup_voice_energy) {
+        if (vad_speech && voice_energy && clean_rms >= VOICE_FOLLOWUP_MIN_PCM_RMS) {
             const uint32_t pct = ref_rms > 0 ? ((uint32_t)clean_rms * 100U) / ref_rms : 999U;
             const uint32_t capped = pct > 999U ? 999U : pct;
             if (capped > sb_stat_max_pct) sb_stat_max_pct = capped;
@@ -1032,15 +1039,16 @@ static uint32_t apply_meta_token_locked(const spotter_meta_t *meta,
             /* Short system cues (wait reactions) are interrupted only by the wake word or tap; agent speech,
              * including progress lead-ins, accepts a voice barge-in. */
             const bool in_cooldown = meta->captured_ms < g_soft_barge.cooldown_until_ms;
-            if (nearic_voice_soft_barge_step(
+            if (nearic_voice_soft_barge_step_ambient(
                     &g_soft_barge.streak,
                     &g_soft_barge.grace_used,
                     vad_speech,
-                    followup_voice_energy,
+                    voice_energy,
                     false,
                     clean_rms,
                     ref_rms,
-                    in_cooldown)) {
+                    in_cooldown,
+                    ambient_rms)) {
                 char turn_id[37];
                 generate_uuid_v4(turn_id);
                 start_soft_barge_locked(turn_id, ahead);
@@ -2249,6 +2257,7 @@ esp_err_t nearic_voice_stream_client_init(void)
     }
     nearic_voice_preroll_init(&g_preroll, g_preroll_storage, NEARIC_VOICE_PREROLL_CAPACITY_FRAMES);
     nearic_presence_init(&g_presence);
+    nearic_voice_ambient_floor_reset(&g_ambient_floor);
 
     /* Reserve the shared VAD worker before allocating optional wake-word weights. */
     if (xTaskCreatePinnedToCoreWithCaps(spotter_worker, "nearic_spotter", SPOTTER_STACK_BYTES,
