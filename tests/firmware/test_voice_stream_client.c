@@ -815,6 +815,110 @@ static void stall_spotter(bool expect_uplink)
     assert(frontend_resets == resets);
 }
 
+static void feed_rms(uint16_t rms, bool vad, unsigned frames)
+{
+    int16_t pcm[320];
+    for (size_t i = 0; i < 320; ++i) pcm[i] = (i & 1U) ? rms : -rms;
+    for (unsigned i = 0; i < frames; ++i) {
+        now_ms += 20;
+        on_frame(pcm, vad, rms, NULL);
+    }
+    tick();
+}
+
+static void test_ambient_gates(void)
+{
+    spotter_matches = false;
+    stub_voice_q2 = 44;
+    const unsigned initial_starts = turn_start_count, initial_sent = bin_sent_count;
+    feed_rms(1100, true, 25);
+    assert(state() == NEARIC_PRESENCE_SLEEP);
+    assert(turn_start_count == initial_starts && bin_sent_count == initial_sent);
+
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":38}");
+    frame(38, 5, false);
+    /* Both references would admit the noise under the fixed thresholds alone. */
+    for (unsigned active = 0; active <= 1; ++active) {
+        stub_ref_rms = active ? 1500 : 0;
+        const unsigned starts = turn_start_count, sent = bin_sent_count;
+        const unsigned needed = active ? VOICE_SOFT_BARGE_ACTIVE_FRAMES : VOICE_SOFT_BARGE_QUIET_FRAMES;
+        now_ms += VOICE_SOFT_BARGE_COOLDOWN_MS;
+        feed_rms(1100, true, 25);
+        feed_rms(1924, true, needed); /* Above the follow-up threshold, below the barge threshold. */
+        stub_voice_q2 = 43;
+        feed_rms(2000, true, needed);
+        stub_voice_q2 = 44;
+        feed_rms(2000, true, needed - 1);
+        assert(turn_start_count == starts && bin_sent_count == sent);
+        feed_rms(2000, true, 1);
+#ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
+        assert(turn_start_count == starts + 1 && !last_turn_start_has_interrupted);
+        assert(last_turn_start_preroll_ms == 500 && bin_sent_count == sent + 25);
+        json("{\"type\":\"voice.turn.cancelled\"}");
+#else
+        assert(turn_start_count == starts && bin_sent_count == sent);
+#endif
+        assert(state() == NEARIC_PRESENCE_SPEAK && nearic_audio_player_voice_stream_busy(38));
+    }
+
+    frame(38, 6, true);
+    drain();
+    tick();
+    const unsigned starts = turn_start_count, sent = bin_sent_count;
+    now_ms += VOICE_FOLLOWUP_ECHO_HOLDOFF_MS;
+    feed_rms(1100, true, 25);
+    feed_rms(1814, true, VOICE_FOLLOWUP_SPEECH_FRAMES);
+    feed_rms(2000, true, VOICE_FOLLOWUP_SPEECH_FRAMES - 1);
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP && turn_start_count == starts && bin_sent_count == sent);
+    feed_rms(2000, true, 1);
+    assert(state() == NEARIC_PRESENCE_LISTEN && turn_start_count == starts + 1);
+    json("{\"type\":\"voice.turn.cancelled\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+
+    /* After the vacuum stops, quiet speech works again without waiting for four buckets. */
+    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":39}");
+    frame(39, 5, true);
+    drain();
+    tick();
+    feed_rms(1100, true, 25);
+    feed_rms(60, false, 8);
+    feed_rms(110, true, VOICE_FOLLOWUP_SPEECH_FRAMES);
+    assert(state() == NEARIC_PRESENCE_LISTEN && turn_start_count == starts + 2);
+    json("{\"type\":\"voice.turn.cancelled\"}");
+    expect_cue(NEARIC_EARCON_LISTEN_END);
+
+    /* Mute and reconnect each discard the loud history. Neither playback nor its pauses
+     * may then teach the detector a new floor from residual echo. */
+    for (unsigned reconnect = 0; reconnect <= 1; ++reconnect) {
+        feed_rms(1100, true, 125);
+        if (reconnect) {
+            ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+            ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
+            tick();
+        } else {
+            hw_muted = true;
+            feed_rms(0, false, 1);
+            hw_muted = false;
+        }
+        json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":40}");
+        frame(40, 5, true);
+        stub_ref_rms = 3600;
+        feed_rms(900, true, 100);
+        stub_ref_rms = 0;
+        feed_rms(900, false, 25);
+        drain();
+        tick();
+        assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
+        now_ms += VOICE_FOLLOWUP_ECHO_HOLDOFF_MS;
+        feed_rms(110, true, VOICE_FOLLOWUP_SPEECH_FRAMES);
+        assert(state() == NEARIC_PRESENCE_LISTEN);
+        json("{\"type\":\"voice.turn.cancelled\"}");
+        expect_cue(NEARIC_EARCON_LISTEN_END);
+    }
+    stub_voice_q2 = 64;
+    spotter_matches = true;
+}
+
 #ifdef CONFIG_NEARIC_VOICE_SOFT_BARGE
 static void open_soft_barge(const int16_t pcm[320])
 {
@@ -1313,6 +1417,7 @@ int main(int argc, char **argv)
      * closes with one OFF chime on empty turn, and exits immediately if Hardware Mute is pressed. */
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_CONNECTED, NULL);
     tick();
+    test_ambient_gates();
     json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":13}");
     frame(13, 9, true);
     /* Frames pushed during SPEAK must be scrubbed from g_preroll on SPEAK -> FOLLOW_UP! */
