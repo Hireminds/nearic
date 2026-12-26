@@ -53,6 +53,7 @@ typedef struct {
     uint32_t interrupted_stream_id;
     uint32_t interrupted_at_ms;
     bool playback_is_final;
+    bool playback_is_cue; /* System wait reaction: keeps hero in WORK and starts work_keys_loop on finish. */
     bool soft_barge; /* Promoted from background capture without an explicit wake. */
     nearic_voice_turn_outcome_t outcome;
 } nearic_voice_turn_state_t;
@@ -156,6 +157,7 @@ bool nearic_presence_on_playback_audio_start_ex(nearic_presence_sm_t *sm,
                                                 uint32_t playback_stream_id,
                                                 bool is_final_playback,
                                                 bool *out_stop_wait_cue);
+void nearic_presence_set_playback_cue(nearic_presence_sm_t *sm, bool is_cue);
 
 /* Update exact DAC-counted playedMs and check whether stream_id matches active playback. */
 bool nearic_presence_accept_downlink_frame(nearic_presence_sm_t *sm, uint16_t frame_turn_slot);

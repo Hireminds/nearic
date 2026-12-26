@@ -264,7 +264,7 @@ static void test_ambient_thresholds(void)
     }
     assert(ambient == 40 && nearic_voice_followup_min_rms(ambient) == 110);
     expect_barge_threshold(ambient, 219, 220, 8);
-    expect_barge_threshold(ambient, 220, 600, 9);
+    expect_barge_threshold(ambient, 220, 260, 9);
 
     assert(nearic_voice_followup_min_rms(0) == 110);
     assert(nearic_voice_followup_min_rms(60) == 110);
@@ -275,10 +275,12 @@ static void test_ambient_thresholds(void)
     assert(nearic_voice_followup_min_rms(4000) == 4000);
     assert(nearic_voice_followup_min_rms(UINT16_MAX) == 4000);
     expect_barge_threshold(80, 219, 220, 8);
-    expect_barge_threshold(80, 220, 600, 9);
+    expect_barge_threshold(80, 220, 260, 9);
+    expect_barge_threshold(80, 3600, 360, 9); /* Speaker ratio wins over 260 floor above ref_rms=2600. */
     expect_barge_threshold(1100, 0, 1925, 8);
     expect_barge_threshold(1100, 1500, 1925, 9);
-    expect_barge_threshold(1100, 3600, 2160, 9); /* Speaker ratio still wins. */
+    expect_barge_threshold(1100, 3600, 1925, 9); /* Ambient floor wins over 10% speaker ratio in noisy rooms. */
+    expect_barge_threshold(1100, 20000, 2000, 9); /* Speaker ratio wins when 10% ref exceeds ambient floor. */
     expect_barge_threshold(4000, 0, 7000, 8);
 }
 
@@ -292,32 +294,41 @@ static void test_soft_barge_double_talk(void)
     uint16_t streak = 0;
     bool grace = false;
 
-    /* Pure BOX-3B loudspeaker echo during TTS (ref_rms = 3631, clean_rms = 1135 -> 0.31x < 0.60x) never triggers. */
+    /* Pure BOX-3B RMNN/SR loudspeaker echo residue during TTS (ref_rms = 3631, clean_rms = 250 -> 6.9% < 10%,
+     * or ref_rms = 2200, clean_rms = 259 < 260 floor) never triggers. */
     for (unsigned f = 0; f < 25; ++f) {
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 1135, 3631, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 250, 3631, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 259, 2200, false));
         assert(streak == 0);
     }
 
-    /* Live echo residue at high volume (held ref 7374, clean 2568 -> 0.35x) and 0.53x never trigger. */
+    /* Live echo residue at high volume (held ref 7374, clean 720 -> 9.76% < 10%) and 9.97% never trigger. */
     for (unsigned f = 0; f < 25; ++f) {
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2568, 7374, false));
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 1900, 3600, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 720, 7374, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 359, 3600, false));
         assert(streak == 0);
     }
 
-    /* Near-end double-talk (clean_rms = 2900 vs ref_rms = 3600 -> 0.81x >= 0.60x) triggers in 9 frames,
-     * bridging a single 20 ms stop-consonant dip once streak >= 3. */
+    /* Real near-end RMNN/SR double-talk (clean_rms = 420 vs ref_rms = 3600 -> 11.7% >= 10%) triggers in 9 frames,
+     * bridging one 20 ms stop-consonant dip (even when VAD drops on a voiceless stop) between syllables. */
     for (unsigned f = 0; f < 4; ++f) {
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2900, 3600, false));
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 420, 3600, false));
     }
     assert(streak == 4 && !grace);
-    assert(!nearic_voice_soft_barge_step(&streak, &grace, true, false, false, 900, 3600, false));
+    assert(!nearic_voice_soft_barge_step(&streak, &grace, false, false, false, 120, 3600, false));
     assert(streak == 4 && grace);
-    for (unsigned f = 0; f < 4; ++f) {
-        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2900, 3600, false));
+    for (unsigned f = 0; f < 2; ++f) {
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 420, 3600, false));
     }
-    assert(streak == 8);
-    assert(nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 2900, 3600, false));
+    assert(streak == 6 && !grace);
+    /* Second syllable stop-consonant dip also bridges cleanly after voiced frames reset grace. */
+    assert(!nearic_voice_soft_barge_step(&streak, &grace, false, false, false, 120, 3600, false));
+    assert(streak == 6 && grace);
+    for (unsigned f = 0; f < 2; ++f) {
+        assert(!nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 420, 3600, false));
+    }
+    assert(streak == 8 && !grace);
+    assert(nearic_voice_soft_barge_step(&streak, &grace, true, true, false, 420, 3600, false));
     assert(streak == VOICE_SOFT_BARGE_ACTIVE_FRAMES);
 
     /* Cooldown and Hardware Mute both reset and block soft barge-in immediately. */

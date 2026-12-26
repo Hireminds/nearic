@@ -1630,13 +1630,13 @@ int main(int argc, char **argv)
     stub_ref_rms = 3600;
     int16_t echo_only[320], double_talk[320];
     for (size_t i = 0; i < 320U; ++i) {
-        echo_only[i] = (i & 1U) ? 1135 : -1135;
-        double_talk[i] = (i & 1U) ? 2900 : -2900;
+        echo_only[i] = (i & 1U) ? 240 : -240;
+        double_talk[i] = (i & 1U) ? 450 : -450;
     }
     const unsigned bin_echo_before = bin_sent_count;
     const unsigned starts_echo_before = turn_start_count;
     for (unsigned f = 0; f < 14; ++f) {
-        on_frame(echo_only, true, 1135, NULL);
+        on_frame(echo_only, true, 240, NULL);
     }
     tick();
     assert(bin_sent_count == bin_echo_before && turn_start_count == starts_echo_before);
@@ -1771,17 +1771,36 @@ int main(int argc, char **argv)
     assert(state() == NEARIC_PRESENCE_SLEEP && !nearic_audio_player_voice_stream_busy(21));
     assert(turn_start_count == starts_before_tap);
 
-    /* Short system cues (cue=true) never open a voice barge-in at all. */
-    json("{\"type\":\"voice.playback.start\",\"playbackStreamId\":17,\"final\":false,\"cue\":true}");
+    /* Short system cues (cue=true) never open a voice barge-in, keep hero in WORK, skip EARCON_REPLY,
+     * and automatically start work_keys_loop upon finishing while the agent continues working. */
+    json("{\"type\":\"voice.playback.start\",\"turnId\":\"turn-cue-keys-17\",\"playbackStreamId\":17,\"final\":false,\"cue\":true}");
     frame(17, 9, false);
     assert(state() == NEARIC_PRESENCE_SPEAK);
+    nearic_demo_mode_t cue_hero_mode = NEARIC_DEMO_MODE_IDLE;
+    assert(nearic_voice_stream_client_get_ui_state(NULL, &cue_hero_mode, NULL, NULL));
+    assert(cue_hero_mode == NEARIC_DEMO_MODE_WORK);
     now_ms += 2000;
     const unsigned starts_before_cue = turn_start_count;
     for (unsigned f = 0; f < 3U * VOICE_SOFT_BARGE_ACTIVE_FRAMES; ++f) {
-        on_frame(double_talk, true, 2900, NULL);
+        on_frame(double_talk, true, 450, NULL);
     }
     tick();
     assert(turn_start_count == starts_before_cue);
+    frame(17, 10, true);
+    drain();
+    assert(!cue_samples && output[0] == 0x909);
+    tick();
+    assert(state() == NEARIC_PRESENCE_WORK);
+    drain();
+    assert(!cue_samples && written > 1200 * 16);
+    /* First real speech stream of the same turn replaces work_keys_loop, plays EARCON_REPLY once, and enters SPEAK. */
+    json("{\"type\":\"voice.playback.start\",\"turnId\":\"turn-cue-keys-17\",\"playbackStreamId\":18,\"final\":true}");
+    frame(18, 11, true);
+    assert(nearic_voice_stream_client_get_ui_state(NULL, &cue_hero_mode, NULL, NULL) && cue_hero_mode == NEARIC_DEMO_MODE_SPEAK);
+    drain();
+    assert(cue_samples == 1600 && output[1600] == 0xB0B);
+    tick();
+    assert(state() == NEARIC_PRESENCE_FOLLOW_UP);
     stub_ref_rms = 0;
     spotter_matches = true;
     ws_handler(NULL, NULL, WEBSOCKET_EVENT_DISCONNECTED, NULL);

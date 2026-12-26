@@ -232,6 +232,7 @@ void nearic_presence_on_tap(nearic_presence_sm_t *sm,
     if (sm->state == NEARIC_PRESENCE_SPEAK || sm->state == NEARIC_PRESENCE_WORK) {
         sm->turn.outcome = NEARIC_TURN_OUTCOME_CANCELLED_BY_TAP;
         sm->turn.playback_stream_id = 0;
+        sm->turn.playback_is_cue = false;
         sm->wait_cue_armed = false;
         sm->wait_cue_playing = false;
         sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
@@ -257,6 +258,7 @@ bool nearic_presence_cancel_turn(nearic_presence_sm_t *sm)
         sm->turn.outcome = NEARIC_TURN_OUTCOME_CANCELLED_BY_TAP;
     }
     sm->turn.playback_stream_id = 0;
+    sm->turn.playback_is_cue = false;
     sm->wait_cue_armed = false;
     sm->wait_cue_playing = false;
     sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
@@ -327,11 +329,19 @@ bool nearic_presence_on_playback_audio_start_ex(nearic_presence_sm_t *sm,
         sm->turn.played_ms = 0;
     }
     sm->turn.playback_is_final = is_final_playback;
+    sm->turn.playback_is_cue = false;
     sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
     sm->duck_restore_deadline_ms = 0;
     sm->state = NEARIC_PRESENCE_SPEAK;
     refresh_ota_lock(sm);
     return true;
+}
+
+void nearic_presence_set_playback_cue(nearic_presence_sm_t *sm, bool is_cue)
+{
+    if (sm != NULL && sm->state == NEARIC_PRESENCE_SPEAK) {
+        sm->turn.playback_is_cue = is_cue;
+    }
 }
 
 bool nearic_presence_on_playback_audio_start(nearic_presence_sm_t *sm,
@@ -415,6 +425,7 @@ bool nearic_presence_on_playback_finished(nearic_presence_sm_t *sm,
     }
     const bool is_final = sm->turn.playback_is_final;
     sm->turn.playback_stream_id = 0;
+    sm->turn.playback_is_cue = false;
     sm->duck_gain_permille = NEARIC_VOICE_DUCK_GAIN_FULL;
     sm->duck_restore_deadline_ms = 0;
 
@@ -471,6 +482,7 @@ void nearic_presence_tick(nearic_presence_sm_t *sm,
                 sm->wait_cue_armed = false;
                 sm->wait_cue_playing = false;
                 sm->turn.playback_stream_id = 0;
+                sm->turn.playback_is_cue = false;
                 sm->state = NEARIC_PRESENCE_SLEEP;
                 refresh_ota_lock(sm);
                 act.watchdog_timed_out = true;
@@ -522,7 +534,7 @@ nearic_demo_mode_t nearic_presence_to_hero_mode(const nearic_presence_sm_t *sm)
     case NEARIC_PRESENCE_WORK:
         return NEARIC_DEMO_MODE_WORK;
     case NEARIC_PRESENCE_SPEAK:
-        return NEARIC_DEMO_MODE_SPEAK;
+        return sm->turn.playback_is_cue ? NEARIC_DEMO_MODE_WORK : NEARIC_DEMO_MODE_SPEAK;
     case NEARIC_PRESENCE_OFFLINE:
         return NEARIC_DEMO_MODE_OFFLINE;
     case NEARIC_PRESENCE_SLEEP:

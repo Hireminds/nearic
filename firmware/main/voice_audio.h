@@ -21,8 +21,8 @@
 #define VOICE_SOFT_BARGE_QUIET_REF_RMS 220U    /* Inter-phrase TTS pause or low-volume playback reference */
 #define VOICE_SOFT_BARGE_QUIET_CLEAN_RMS 220U  /* Near-end RMS floor when speaker output is quiet */
 #define VOICE_SOFT_BARGE_QUIET_FRAMES 8U       /* Eight 20 ms frames (160 ms) during inter-phrase TTS pauses */
-#define VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS 600U /* Near-end post-AEC RMS floor during active TTS playback */
-#define VOICE_SOFT_BARGE_MIN_RATIO_PCT 60U     /* clean_rms >= 0.60 * held ref; residual echo is suppressed by FD AEC */
+#define VOICE_SOFT_BARGE_ACTIVE_CLEAN_RMS 260U /* Near-end post-AEC RMS floor during active RMNN/SR TTS playback */
+#define VOICE_SOFT_BARGE_MIN_RATIO_PCT 10U     /* clean_rms >= 0.10 * held MIC3 ref; RMNN/SR AEC suppresses speaker echo */
 #define VOICE_REF_ENVELOPE_DECAY_NUM 3U        /* Held speaker level decays to 3/4 per 32 ms block (~390 ms to quiet) */
 #define VOICE_REF_ENVELOPE_DECAY_DEN 4U
 #define VOICE_PEAK_LIMIT_THRESHOLD 23170   /* -3 dBFS: only short speech peaks above it are softened */
@@ -303,9 +303,10 @@ static inline bool nearic_voice_soft_barge_step_ambient(uint16_t *streak,
 
     if (vad_speech && voice_energy && double_talk) {
         *streak = (uint16_t)(*streak + 1U);
+        if (grace_used != NULL) *grace_used = false;
         return *streak >= needed;
     }
-    if (*streak >= 3U && vad_speech && grace_used != NULL && !*grace_used) {
+    if (*streak >= 3U && grace_used != NULL && !*grace_used) {
         *grace_used = true;
         return false;
     }
