@@ -946,6 +946,7 @@ static uint32_t apply_spotter_hit_locked(uint32_t eval_client_seq)
                     enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(
                         g_presence.turn.playback_stream_id, exact_played_ms, false));
                     g_presence.turn.playback_stream_id = 0;
+                g_presence.turn.playback_is_cue = false;
                 }
                 promote_soft_barge_to_listen_locked(now_monotonic_ms(), true);
                 return turn_generation;
@@ -1339,6 +1340,7 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(
                     stream_id, nearic_voice_played_ms(stream_id, sid, played), false));
                 g_presence.turn.playback_stream_id = 0;
+                g_presence.turn.playback_is_cue = false;
             }
             promote_soft_barge_to_listen_locked(now_ms, false);
         }
@@ -1440,6 +1442,7 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
             bool stop_wait = false;
             (void)nearic_presence_on_playback_audio_start_ex(
                 &g_presence, ev.playback_stream_id, ev.is_final_playback, &stop_wait);
+            nearic_presence_set_playback_cue(&g_presence, ev.is_cue_playback);
             active_downlink_stream_id = ev.playback_stream_id;
             if (ignored_downlink_slot == (uint16_t)(ev.playback_stream_id & 0xFFFFU)) {
                 ignored_downlink_slot = 0;
@@ -1480,6 +1483,7 @@ static void handle_server_json_locked(const char *json_text, server_json_effects
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(
                     stream_id, nearic_voice_played_ms(stream_id, sid, played), false));
                 g_presence.turn.playback_stream_id = 0;
+                g_presence.turn.playback_is_cue = false;
             }
             if (g_presence.state == NEARIC_PRESENCE_SPEAK) {
                 if (g_soft_barge.active) {
@@ -1508,7 +1512,8 @@ static void apply_server_json_effects(const server_json_effects_t *fx)
     if (fx->begin_voice_stream_id != 0) {
         xSemaphoreTake(voice_lock, portMAX_DELAY);
         if (active_downlink_stream_id == fx->begin_voice_stream_id) {
-            active_player_token = nearic_audio_player_voice_stream_begin(fx->begin_voice_stream_id, reply_turn);
+            active_player_token = nearic_audio_player_voice_stream_begin(
+                fx->begin_voice_stream_id, active_playback_is_cue ? 0U : reply_turn);
             if (downlink_eof_seen) nearic_audio_player_stream_end(active_player_token, true);
         }
         xSemaphoreGive(voice_lock);
@@ -2164,9 +2169,11 @@ static void voice_control_worker(void *arg)
             }
             if (downlink_eof_seen && !nearic_audio_player_voice_stream_busy(current_stream_id)) {
                 const uint32_t final_ms = g_presence.turn.played_ms;
-                const bool start_keyboard = document_work_pending;
-                const bool had_soft_barge = g_soft_barge.active;
                 const bool finished_was_final = g_presence.turn.playback_is_final;
+                const bool finished_was_cue = g_presence.turn.playback_is_cue;
+                const bool start_keyboard =
+                    (document_work_pending || (finished_was_cue && !finished_was_final)) && !dictation.question[0];
+                const bool had_soft_barge = g_soft_barge.active;
                 reset_downlink_locked();
                 (void)nearic_presence_on_playback_finished(&g_presence, current_stream_id, final_ms, now_ms);
                 enqueue_tx_json_owned(nearic_voice_wire_encode_playback_progress(current_stream_id, final_ms, true));

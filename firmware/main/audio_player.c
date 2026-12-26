@@ -357,7 +357,7 @@ static void play_stream(esp_codec_dev_handle_t speaker,
         /* Wait for real downlink data, even on a short EOF or prebuffer timeout.
          * Keep the first PCM chunk intact in mono. Only its subsequent DAC write
          * advances playedMs, so an interruption during the prefix reports zero. */
-        if (count_voice_samples && voice_turn != last_cued_turn) {
+        if (count_voice_samples && voice_turn != 0U && voice_turn != last_cued_turn) {
             last_cued_turn = voice_turn;
             if (!play_earcon(speaker, NEARIC_EARCON_REPLY, &cur_duck)) break;
         }

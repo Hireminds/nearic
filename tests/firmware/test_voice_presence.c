@@ -156,10 +156,18 @@ int main(void)
     assert(ended && sm.state == NEARIC_PRESENCE_WORK);
     assert(!nearic_presence_cue_listen(&sm, false));
 
-    /* 11. Non-final voice_progress playback (final=false) returns SPEAK -> WORK instead of closing the turn! */
+    /* 11. Non-final voice_progress playback (final=false) returns SPEAK -> WORK instead of closing the turn,
+     * while system wait cues (playback_is_cue=true) keep hero mode in WORK throughout playback! */
     assert(nearic_presence_set_activation_mode(&sm, NEARIC_VOICE_MODE_SPOTTER_FOLLOWUP));
+    assert(nearic_presence_on_playback_audio_start_ex(&sm, 20, false, &stop_wait));
+    nearic_presence_set_playback_cue(&sm, true);
+    assert(sm.state == NEARIC_PRESENCE_SPEAK && sm.turn.playback_is_cue);
+    assert(nearic_presence_to_hero_mode(&sm) == NEARIC_DEMO_MODE_WORK);
+    assert(nearic_presence_on_playback_finished(&sm, 20, 400, 31800));
+    assert(sm.state == NEARIC_PRESENCE_WORK && !sm.turn.playback_is_cue);
     assert(nearic_presence_on_playback_audio_start_ex(&sm, 21, false, &stop_wait));
-    assert(sm.state == NEARIC_PRESENCE_SPEAK && !sm.turn.playback_is_final);
+    assert(sm.state == NEARIC_PRESENCE_SPEAK && !sm.turn.playback_is_final && !sm.turn.playback_is_cue);
+    assert(nearic_presence_to_hero_mode(&sm) == NEARIC_DEMO_MODE_SPEAK);
     nearic_presence_sm_t tap_stop = sm;
     nearic_presence_on_tap(&tap_stop, NULL, 0, 32000, &started, &ended, &stopped);
     assert(stopped && !started && !nearic_presence_cue_listen(&tap_stop, false));

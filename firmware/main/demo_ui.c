@@ -363,9 +363,17 @@ static void format_session_count(char *buf, size_t cap, int n)
     snprintf(buf, cap, "%d %s", n, word);
 }
 
+static bool is_speech_ui_playing(nearic_demo_mode_t mode, bool raw_playing)
+{
+    if (!ui.state.active && !ui.local_cycle_active && mode == NEARIC_DEMO_MODE_WORK) {
+        return false;
+    }
+    return raw_playing;
+}
+
 static void update_hero_pose_and_motion(nearic_demo_mode_t mode, bool audio_playing)
 {
-    nearic_hero_player_set_state(mode, audio_playing);
+    nearic_hero_player_set_state(mode, is_speech_ui_playing(mode, audio_playing));
 }
 
 static void fill_status_badge(lv_obj_t *wrap, bool online)
@@ -1044,7 +1052,7 @@ static void rebuild_home_dynamic(void)
 {
     const nearic_demo_mode_t mode = ui.effective_mode;
     const bool online = is_online_display();
-    const bool audio_playing = nearic_audio_player_is_playing();
+    const bool audio_playing = is_speech_ui_playing(mode, nearic_audio_player_is_playing());
     const uint8_t unread = compute_unread_count(mode);
     const uint8_t qcount = compute_question_count(mode);
 
@@ -1350,7 +1358,7 @@ static void rebuild_chat(void)
         }
     }
 
-    const bool audio_playing = nearic_audio_player_is_playing();
+    const bool audio_playing = is_speech_ui_playing(ui.effective_mode, nearic_audio_player_is_playing());
     const bool show_voice = is_active && (audio_playing || ui.effective_mode == NEARIC_DEMO_MODE_SPEAK);
     const char *work_caption = NULL;
     if (sess == 2 && (ui.effective_mode == NEARIC_DEMO_MODE_BUSY || ui.effective_mode == NEARIC_DEMO_MODE_OFFLINE)) {
